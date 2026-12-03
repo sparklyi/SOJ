@@ -167,12 +167,15 @@ func runJudgeAgentLoop(ctx context.Context, agent judgeRequestProcessor, request
 			return err
 		default:
 		}
+
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+
+		wakeups := slots.Wakeups()
 		available := slots.Available()
 		if available <= 0 {
-			woke, err := waitForJudgeAgentSlot(ctx, errCh, slots.Wakeups())
+			woke, err := waitForJudgeAgentSlot(ctx, errCh, wakeups)
 			if err != nil {
 				return err
 			}
