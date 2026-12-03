@@ -173,11 +173,12 @@ func TestJudgeAgentSlotLimiterNotifiesWhenGlobalSlotReleased(t *testing.T) {
 		t.Fatalf("Acquire returned error: %v", err)
 	}
 
+	wakeups := limiter.Wakeups()
 	release()
 
 	select {
-	case <-limiter.Wakeups():
-		// Expected: releasing the global slot sends a notification.
+	case <-wakeups:
+		// Expected: releasing the global slot wakes waiters.
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for global slot release notification")
 	}
@@ -191,7 +192,9 @@ func TestJudgeAgentSlotLimiterDoesNotLoseReleaseNotification(t *testing.T) {
 		t.Fatalf("Acquire returned error: %v", err)
 	}
 
-	// Simulate the loop checking availability before it starts waiting.
+	// Capture the notification channel before checking availability.
+	wakeups := limiter.Wakeups()
+
 	if got := limiter.Available(); got != 0 {
 		t.Fatalf("available = %d, want 0 while slot is held", got)
 	}
@@ -203,10 +206,9 @@ func TestJudgeAgentSlotLimiterDoesNotLoseReleaseNotification(t *testing.T) {
 		t.Fatalf("available = %d, want 1 after release", got)
 	}
 
-	// The buffered notification must still be available.
 	select {
-	case <-limiter.Wakeups():
-		// Expected: notification was not lost.
+	case <-wakeups:
+		// Expected: the captured channel was closed on release.
 	default:
 		t.Fatal("release notification was lost between availability check and wait")
 	}
@@ -266,7 +268,34 @@ func TestRunJudgeAgentLoopProcessesMessagesConcurrentlyWithinSlots(t *testing.T)
 		t.Fatalf("slot metrics did not record occupied global slots: %+v", metrics.observations)
 	}
 }
+func TestJudgeAgentSlotLimiterWakesAllWaiters(t *testing.T) {
+	limiter := newJudgeAgentSlotLimiter(1, nil)
 
+	release, err := limiter.Acquire(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Acquire returned error: %v", err)
+	}
+
+	wakeups := limiter.Wakeups()
+	done := make(chan struct{}, 2)
+
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-wakeups
+			done <- struct{}{}
+		}()
+	}
+
+	release()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatalf("waiter %d was not notified", i+1)
+		}
+	}
+}
 func TestRunJudgeAgentLoopWaitForSlotHonorsCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

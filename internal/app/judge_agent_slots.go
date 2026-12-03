@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type judgeAgentSlotLimiter struct {
 	global    chan struct{}
 	languages map[string]chan struct{}
-	wakeups   chan struct{}
+
+	wakeMu  sync.Mutex
+	wakeups chan struct{}
 }
 
 type judgeAgentSlotUsage struct {
@@ -53,14 +56,19 @@ func (l *judgeAgentSlotLimiter) Wakeups() <-chan struct{} {
 	if l == nil {
 		return nil
 	}
+
+	l.wakeMu.Lock()
+	defer l.wakeMu.Unlock()
+
 	return l.wakeups
 }
 
 func (l *judgeAgentSlotLimiter) notifyGlobalSlotReleased() {
-	select {
-	case l.wakeups <- struct{}{}:
-	default:
-	}
+	l.wakeMu.Lock()
+	defer l.wakeMu.Unlock()
+
+	close(l.wakeups)
+	l.wakeups = make(chan struct{})
 }
 
 func (l *judgeAgentSlotLimiter) ForEachUsage(visit func(judgeAgentSlotUsage)) {
