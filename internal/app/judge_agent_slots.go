@@ -5,11 +5,15 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type judgeAgentSlotLimiter struct {
 	global    chan struct{}
 	languages map[string]chan struct{}
+
+	wakeMu  sync.Mutex
+	wakeups chan struct{}
 }
 
 type judgeAgentSlotUsage struct {
@@ -27,6 +31,7 @@ func newJudgeAgentSlotLimiter(global int, languages map[string]int) *judgeAgentS
 	limiter := &judgeAgentSlotLimiter{
 		global:    make(chan struct{}, global),
 		languages: make(map[string]chan struct{}, len(languages)),
+		wakeups:   make(chan struct{}, 1),
 	}
 
 	for language, slots := range languages {
@@ -45,6 +50,25 @@ func (l *judgeAgentSlotLimiter) Available() int {
 		return 1
 	}
 	return cap(l.global) - len(l.global)
+}
+
+func (l *judgeAgentSlotLimiter) Wakeups() <-chan struct{} {
+	if l == nil {
+		return nil
+	}
+
+	l.wakeMu.Lock()
+	defer l.wakeMu.Unlock()
+
+	return l.wakeups
+}
+
+func (l *judgeAgentSlotLimiter) notifyGlobalSlotReleased() {
+	l.wakeMu.Lock()
+	defer l.wakeMu.Unlock()
+
+	close(l.wakeups)
+	l.wakeups = make(chan struct{})
 }
 
 func (l *judgeAgentSlotLimiter) ForEachUsage(visit func(judgeAgentSlotUsage)) {
@@ -90,6 +114,7 @@ func (l *judgeAgentSlotLimiter) Acquire(ctx context.Context, language string) (f
 		return l.release(languageSlots), nil
 	case <-ctx.Done():
 		<-l.global
+		l.notifyGlobalSlotReleased()
 		return nil, ctx.Err()
 	}
 }
@@ -107,6 +132,7 @@ func (l *judgeAgentSlotLimiter) release(languageSlots chan struct{}) func() {
 			<-languageSlots
 		}
 		<-l.global
+		l.notifyGlobalSlotReleased()
 	}
 }
 
