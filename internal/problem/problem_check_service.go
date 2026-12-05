@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -90,17 +91,23 @@ func (s *ProblemCheckService) RunProblemCheck(ctx context.Context, actor auth.Ac
 		}
 		storageReadable = true
 		manifest, archiveFindings := VerifyArchive(bytes.NewReader(data), int64(len(data)), set.ChecksumSHA256)
-		for _, finding := range archiveFindings {
-			findings = append(findings, problemCheckFindingDraft{
-				severity:    finding.Severity,
-				code:        finding.Code,
-				message:     finding.Message,
-				testcaseKey: finding.File,
-				details:     problemCheckDetails(map[string]any{"storage_key": set.StorageKey}),
-			})
-		}
 		zipReadable = !archiveUnreadable(archiveFindings)
 		caseCount = len(manifest.Cases)
+		if len(archiveFindings) > 0 {
+			// Every archive finding shares the same storage key, so encode its
+			// details once. Each draft gets its own copy of the bytes so that
+			// no two drafts alias the same backing array.
+			archiveDetails := problemCheckDetails(map[string]any{"storage_key": set.StorageKey})
+			for _, finding := range archiveFindings {
+				findings = append(findings, problemCheckFindingDraft{
+					severity:    finding.Severity,
+					code:        finding.Code,
+					message:     finding.Message,
+					testcaseKey: finding.File,
+					details:     slices.Clone(archiveDetails),
+				})
+			}
+		}
 		if zipReadable && int32(caseCount) != set.CaseCount {
 			findings = append(findings, problemCheckFindingDraft{
 				severity: ProblemCheckSeverityError,
