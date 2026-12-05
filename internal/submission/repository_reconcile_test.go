@@ -3,6 +3,7 @@ package submission
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"SOJ/internal/language"
@@ -17,6 +18,7 @@ type reconcileStore struct {
 	applied     []string
 	failSlug    string
 	failDisable bool
+	lockTaken   bool
 }
 
 // reconcileDBTX writes straight to the store when pending is nil (the pool),
@@ -26,7 +28,11 @@ type reconcileDBTX struct {
 	pending *[]string
 }
 
-func (d reconcileDBTX) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+func (d reconcileDBTX) Exec(_ context.Context, query string, _ ...any) (pgconn.CommandTag, error) {
+	if strings.Contains(query, "pg_advisory_xact_lock") {
+		d.store.lockTaken = true
+		return pgconn.CommandTag{}, nil
+	}
 	// The only Exec reconciliation issues is the missing-entry disable.
 	if d.store.failDisable {
 		return pgconn.CommandTag{}, errors.New("simulated disable failure")
@@ -39,6 +45,9 @@ func (d reconcileDBTX) Query(context.Context, string, ...any) (pgx.Rows, error) 
 }
 
 func (d reconcileDBTX) QueryRow(_ context.Context, _ string, args ...any) pgx.Row {
+	if d.pending != nil && !d.store.lockTaken {
+		return reconcileRow{err: errors.New("catalog reconciliation lock was not acquired")}
+	}
 	slug := args[1].(string)
 	if slug == d.store.failSlug {
 		return reconcileRow{err: errors.New("simulated upsert failure")}

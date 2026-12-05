@@ -248,6 +248,9 @@ func (r *SQLRepository) ReconcileLanguages(ctx context.Context, profiles []langu
 		return errors.New("submission: transaction runner is required")
 	}
 	return postgres.WithTx(ctx, r.txRunner, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('soj.language_catalog'))`); err != nil {
+			return fmt.Errorf("lock language catalog reconciliation: %w", err)
+		}
 		q := r.q.WithTx(tx)
 		slugs := make([]string, 0, len(profiles))
 		for _, profile := range profiles {
