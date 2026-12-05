@@ -165,6 +165,55 @@ func TestJudgeAgentSlotLimiterReleasesGlobalAndLanguageSlots(t *testing.T) {
 	}
 }
 
+func TestJudgeAgentSlotLimiterNotifiesWhenGlobalSlotReleased(t *testing.T) {
+	limiter := newJudgeAgentSlotLimiter(1, nil)
+
+	release, err := limiter.Acquire(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Acquire returned error: %v", err)
+	}
+
+	wakeups := limiter.Wakeups()
+	release()
+
+	select {
+	case <-wakeups:
+		// Expected: releasing the global slot wakes waiters.
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for global slot release notification")
+	}
+}
+
+func TestJudgeAgentSlotLimiterDoesNotLoseReleaseNotification(t *testing.T) {
+	limiter := newJudgeAgentSlotLimiter(1, nil)
+
+	release, err := limiter.Acquire(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Acquire returned error: %v", err)
+	}
+
+	// Capture the notification channel before checking availability.
+	wakeups := limiter.Wakeups()
+
+	if got := limiter.Available(); got != 0 {
+		t.Fatalf("available = %d, want 0 while slot is held", got)
+	}
+
+	// Release happens between the availability check and the wait.
+	release()
+
+	if got := limiter.Available(); got != 1 {
+		t.Fatalf("available = %d, want 1 after release", got)
+	}
+
+	select {
+	case <-wakeups:
+		// Expected: the captured channel was closed on release.
+	default:
+		t.Fatal("release notification was lost between availability check and wait")
+	}
+}
+
 func TestJudgeAgentSlotLimiterHonorsLanguageLimitAndCancellation(t *testing.T) {
 	limiter := newJudgeAgentSlotLimiter(2, map[string]int{"go": 1})
 	ctx := context.Background()
@@ -219,11 +268,121 @@ func TestRunJudgeAgentLoopProcessesMessagesConcurrentlyWithinSlots(t *testing.T)
 		t.Fatalf("slot metrics did not record occupied global slots: %+v", metrics.observations)
 	}
 }
+func TestJudgeAgentSlotLimiterWakesAllWaiters(t *testing.T) {
+	limiter := newJudgeAgentSlotLimiter(1, nil)
+
+	release, err := limiter.Acquire(context.Background(), "")
+	if err != nil {
+		t.Fatalf("Acquire returned error: %v", err)
+	}
+
+	wakeups := limiter.Wakeups()
+	done := make(chan struct{}, 2)
+
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-wakeups
+			done <- struct{}{}
+		}()
+	}
+
+	release()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatalf("waiter %d was not notified", i+1)
+		}
+	}
+}
+func TestRunJudgeAgentLoopWaitForSlotHonorsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error)
+	wakeups := make(chan struct{})
+
+	started := make(chan struct{})
+	done := make(chan struct {
+		woke bool
+		err  error
+	}, 1)
+
+	go func() {
+		close(started)
+		woke, err := waitForJudgeAgentSlot(ctx, errCh, wakeups)
+		done <- struct {
+			woke bool
+			err  error
+		}{woke: woke, err: err}
+	}()
+
+	<-started
+	cancel()
+
+	select {
+	case result := <-done:
+		if result.woke {
+			t.Fatal("wait unexpectedly received a slot notification")
+		}
+		if !errors.Is(result.err, context.Canceled) {
+			t.Fatalf("wait error = %v, want context.Canceled", result.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("wait did not return after context cancellation")
+	}
+}
+
+func TestRunJudgeAgentLoopReturnsWorkerDeadLetterError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	workerErr := errors.New("worker dead-letter failed")
+
+	queue := &scriptedJudgeQueue{
+		batches: [][]queue.Message{
+			{{ID: "1", Payload: []byte(`{"language_slug":"go"}`)}},
+		},
+		deadLetterErr: workerErr,
+	}
+
+	processor := &failingJudgeProcessor{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		err:     errors.New("processing failed"),
+	}
+
+	limiter := newJudgeAgentSlotLimiter(1, nil)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runJudgeAgentLoop(ctx, processor, queue, 1, time.Millisecond, limiter, nil)
+	}()
+
+	select {
+	case <-processor.entered:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not start")
+	}
+
+	close(processor.release)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, workerErr) {
+			t.Fatalf("runJudgeAgentLoop error = %v, want %v", err, workerErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runJudgeAgentLoop did not return after worker error")
+	}
+}
 
 type scriptedJudgeQueue struct {
-	mu      sync.Mutex
-	batches [][]queue.Message
-	acked   []string
+	mu            sync.Mutex
+	batches       [][]queue.Message
+	acked         []string
+	deadLetterErr error
 }
 
 func (q *scriptedJudgeQueue) Ensure(context.Context) error { return nil }
@@ -265,7 +424,7 @@ func (q *scriptedJudgeQueue) Ack(_ context.Context, messageID string) error {
 }
 
 func (q *scriptedJudgeQueue) DeadLetter(context.Context, queue.Message, string) error {
-	return nil
+	return q.deadLetterErr
 }
 
 func (q *scriptedJudgeQueue) Close() error { return nil }
@@ -274,7 +433,23 @@ type blockingJudgeProcessor struct {
 	entered chan string
 	release chan struct{}
 }
+type failingJudgeProcessor struct {
+	entered chan struct{}
+	release chan struct{}
+	err     error
+}
 
+func (p *failingJudgeProcessor) ProcessRequestMessage(ctx context.Context, message queue.Message, requestQueue submission.MessageAcker) error {
+	close(p.entered)
+
+	select {
+	case <-p.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	return p.err
+}
 func (p *blockingJudgeProcessor) ProcessRequestMessage(ctx context.Context, message queue.Message, requestQueue submission.MessageAcker) error {
 	p.entered <- message.ID
 	select {
