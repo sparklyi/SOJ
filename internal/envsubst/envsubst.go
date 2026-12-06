@@ -59,12 +59,39 @@ func Expand(data string) (string, error) {
 // start of the line or preceded by whitespace, so a # inside a plain scalar
 // such as prefix#value is part of the value.
 type yamlLexState struct {
-	quote     byte
-	flowDepth int
+	quote              byte
+	flowDepth          int
+	blockScalar        bool
+	blockParentIndent  int
+	blockContentIndent int
 }
 
 func splitComment(line string, state *yamlLexState) (code, comment string) {
+	if state.blockScalar {
+		indent, blank := lineIndent(line)
+		if blank {
+			return line, ""
+		}
+		if state.blockContentIndent == 0 && indent > state.blockParentIndent {
+			state.blockContentIndent = indent
+			return line, ""
+		}
+		if state.blockContentIndent > 0 && indent >= state.blockContentIndent {
+			return line, ""
+		}
+		state.blockScalar = false
+		state.blockParentIndent = 0
+		state.blockContentIndent = 0
+	}
+
+	code, comment = line, ""
 	for i := 0; i < len(line); i++ {
+		if line[i] == '$' {
+			if match := refPattern.FindStringIndex(line[i:]); match != nil && match[0] == 0 {
+				i += match[1] - 1
+				continue
+			}
+		}
 		switch c := line[i]; {
 		case state.quote != 0:
 			if c == '\\' && state.quote == '"' {
@@ -80,29 +107,101 @@ func splitComment(line string, state *yamlLexState) (code, comment string) {
 			}
 		case (c == '"' || c == '\'') && startsQuotedScalar(line, i, state.flowDepth):
 			state.quote = c
-		case (c == '[' || c == '{') && startsFlowCollection(line, i):
+		case (c == '[' || c == '{') && startsFlowCollection(line, i, state.flowDepth):
 			state.flowDepth++
 		case (c == ']' || c == '}') && state.flowDepth > 0:
 			state.flowDepth--
 		case c == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t'):
-			return line[:i], line[i:]
+			code, comment = line[:i], line[i:]
+			i = len(line)
 		}
 	}
-	return line, ""
+	if indent, ok := blockScalarHeader(code); ok {
+		state.blockScalar = true
+		state.blockParentIndent = indent
+		state.blockContentIndent = 0
+	}
+	return code, comment
 }
 
 // startsFlowCollection reports whether an opening bracket begins a collection
 // rather than appearing as content inside a plain scalar.
-func startsFlowCollection(line string, i int) bool {
-	if i == 0 {
+
+func startsFlowCollection(line string, i, flowDepth int) bool {
+	prefix := strings.TrimRight(line[:i], " \t")
+	if prefix == "" {
 		return true
 	}
-	switch line[i-1] {
-	case ' ', '\t', ':', ',', '[', '{':
-		return true
-	default:
-		return false
+	if flowDepth > 0 {
+		switch prefix[len(prefix)-1] {
+		case ',', '[', '{':
+			return true
+		}
 	}
+	if colon := strings.LastIndexByte(prefix, ':'); colon >= 0 && onlyNodeProperties(prefix[colon+1:]) {
+		return true
+	}
+	fields := strings.Fields(prefix)
+	if len(fields) > 0 && (fields[0] == "-" || fields[0] == "?") && onlyNodeProperties(strings.Join(fields[1:], " ")) {
+		return true
+	}
+	return false
+}
+
+func onlyNodeProperties(text string) bool {
+	for _, token := range strings.Fields(text) {
+		if token[0] != '&' && token[0] != '!' {
+			return false
+		}
+	}
+	return true
+}
+
+func lineIndent(line string) (indent int, blank bool) {
+	line = strings.TrimRight(line, "\r\n")
+	for indent < len(line) && line[indent] == ' ' {
+		indent++
+	}
+	return indent, strings.TrimSpace(line[indent:]) == ""
+}
+
+func blockScalarHeader(code string) (int, bool) {
+	line := strings.TrimRight(code, "\r\n \t")
+	marker := strings.LastIndexAny(line, "|>")
+	if marker < 0 || (marker > 0 && line[marker-1] != ' ' && line[marker-1] != '\t') {
+		return 0, false
+	}
+	if !validBlockScalarIndicators(line[marker+1:]) {
+		return 0, false
+	}
+	prefix := strings.TrimRight(line[:marker], " \t")
+	if prefix != "" {
+		if colon := strings.LastIndexByte(prefix, ':'); colon >= 0 && onlyNodeProperties(prefix[colon+1:]) {
+			indent, _ := lineIndent(line)
+			return indent, true
+		}
+		fields := strings.Fields(prefix)
+		if len(fields) > 0 && (fields[0] == "-" || fields[0] == "?") && onlyNodeProperties(strings.Join(fields[1:], " ")) {
+			indent, _ := lineIndent(line)
+			return indent, true
+		}
+	} else {
+		indent, _ := lineIndent(line)
+		return indent, true
+	}
+	return 0, false
+}
+
+func validBlockScalarIndicators(indicators string) bool {
+	if indicators == "" || indicators == "+" || indicators == "-" {
+		return true
+	}
+	if len(indicators) == 1 && indicators[0] >= '1' && indicators[0] <= '9' {
+		return true
+	}
+	return len(indicators) == 2 &&
+		((indicators[0] >= '1' && indicators[0] <= '9' && (indicators[1] == '+' || indicators[1] == '-')) ||
+			((indicators[0] == '+' || indicators[0] == '-') && indicators[1] >= '1' && indicators[1] <= '9'))
 }
 
 // isBlank reports whether line[i] is a space or tab.
