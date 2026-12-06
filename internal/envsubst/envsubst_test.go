@@ -105,12 +105,53 @@ func TestExpandResolvesQuotedKeyAfterExplicitFlowMappingIndicator(t *testing.T) 
 func TestExpandResolvesQuotedValueInMultilineFlowMapping(t *testing.T) {
 	t.Setenv("SOJ_TEST_MULTILINE_FLOW", "expanded")
 
-	input := "value: {\n  key:\"prefix # ${SOJ_TEST_MULTILINE_FLOW}\"\n}\n"
+	input := "value: {\n  key: \"prefix # ${SOJ_TEST_MULTILINE_FLOW}\"\n}\n"
 	expanded, err := Expand(input)
 	if err != nil {
 		t.Fatalf("Expand() error = %v", err)
 	}
-	want := "value: {\n  key:\"prefix # expanded\"\n}\n"
+	want := "value: {\n  key: \"prefix # expanded\"\n}\n"
+	if expanded != want {
+		t.Fatalf("Expand() = %q, want %q", expanded, want)
+	}
+}
+
+func TestExpandSkipsQuotesInBlockScalarWhenFindingComments(t *testing.T) {
+	t.Setenv("SOJ_TEST_BLOCK_COMMENT", "")
+
+	input := "text: |\n  \"unclosed\n# ${SOJ_TEST_BLOCK_COMMENT}\na: 1\n"
+	expanded, err := Expand(input)
+	if err != nil {
+		t.Fatalf("Expand() error = %v, variable in comment must not be expanded", err)
+	}
+	if expanded != input {
+		t.Fatalf("Expand() = %q, want block scalar and comment preserved as %q", expanded, input)
+	}
+}
+
+func TestExpandPreservesCommentAfterBracketInPlainScalar(t *testing.T) {
+	t.Setenv("SOJ_TEST_MISSING_AFTER_BRACKET", "")
+
+	input := "a: foo [bar\nb: prefix#a:'b # ${SOJ_TEST_MISSING_AFTER_BRACKET}\n"
+	expanded, err := Expand(input)
+	if err != nil {
+		t.Fatalf("Expand() error = %v, variable in comment must not be expanded", err)
+	}
+	if expanded != input {
+		t.Fatalf("Expand() = %q, want comment preserved as %q", expanded, input)
+	}
+}
+
+func TestExpandDefaultsInsideFlowCollectionDoNotChangeCollectionDepth(t *testing.T) {
+	t.Setenv("SOJ_TEST_FLOW_DEFAULT_ONE", "")
+	t.Setenv("SOJ_TEST_FLOW_DEFAULT_TWO", "")
+
+	input := "key: [${SOJ_TEST_FLOW_DEFAULT_ONE:-one},'prefix # ${SOJ_TEST_FLOW_DEFAULT_TWO:-two}']\n"
+	expanded, err := Expand(input)
+	if err != nil {
+		t.Fatalf("Expand() error = %v", err)
+	}
+	want := "key: [one,'prefix # two']\n"
 	if expanded != want {
 		t.Fatalf("Expand() = %q, want %q", expanded, want)
 	}
