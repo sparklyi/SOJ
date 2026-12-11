@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"slices"
 	"testing"
 	"time"
 
@@ -192,10 +193,11 @@ func (s *cleanupDeadlineSandbox) Cleanup(ctx context.Context, _ sandbox.Workspac
 // scriptedSandbox returns the configured compile result and replays one
 // RunResult per Run call, in order, recording the requests it saw.
 type scriptedSandbox struct {
-	compiled sandbox.CompileResult
-	runs     []sandbox.RunResult
-	requests []sandbox.RunRequest
-	cleanups int
+	compileLimits sandbox.Limits
+	compiled      sandbox.CompileResult
+	runs          []sandbox.RunResult
+	requests      []sandbox.RunRequest
+	cleanups      int
 }
 
 func (s *scriptedSandbox) Name() string    { return "scripted" }
@@ -205,11 +207,12 @@ func (s *scriptedSandbox) Probe(context.Context) (sandbox.Capabilities, error) {
 	return sandbox.Capabilities{}, nil
 }
 
-func (s *scriptedSandbox) Prepare(context.Context, sandbox.PrepareRequest) (sandbox.Workspace, error) {
-	return sandbox.Workspace{}, nil
+func (s *scriptedSandbox) Prepare(_ context.Context, req sandbox.PrepareRequest) (sandbox.Workspace, error) {
+	return sandbox.Workspace{Limits: req.Limits}, nil
 }
 
-func (s *scriptedSandbox) Compile(context.Context, sandbox.Workspace, language.Profile) (sandbox.CompileResult, error) {
+func (s *scriptedSandbox) Compile(_ context.Context, workspace sandbox.Workspace, _ language.Profile) (sandbox.CompileResult, error) {
+	s.compileLimits = workspace.Limits
 	return s.compiled, nil
 }
 
@@ -368,5 +371,36 @@ func TestCoreAggregatesCaseResults(t *testing.T) {
 	}
 	if backend.cleanups != 1 {
 		t.Fatalf("cleanups = %d, want 1", backend.cleanups)
+	}
+}
+
+func TestCoreForwardsLimitsForEachCase(t *testing.T) {
+	defaults := sandbox.Limits{TimeLimit: 3 * time.Second, MemoryKB: 8192, OutputLimitBytes: 512}
+	cases := []Case{
+		{Input: "time", TimeLimit: time.Second},
+		{Input: "memory", MemoryKB: 4096},
+		{Input: "defaults"},
+	}
+	backend := &scriptedSandbox{compiled: sandbox.CompileResult{Verdict: judge.VerdictAccepted}}
+	for range cases {
+		backend.runs = append(backend.runs, sandbox.RunResult{Verdict: judge.VerdictAccepted})
+	}
+	_, err := New(Options{Sandbox: backend}).Judge(t.Context(), Request{
+		Language: testGoProfile(), Source: []byte("sample"), Cases: cases,
+		Timeout: defaults.TimeLimit, MemoryKB: defaults.MemoryKB, OutputLimitBytes: defaults.OutputLimitBytes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if backend.compileLimits != defaults {
+		t.Errorf("compile workspace limits = %+v, want %+v", backend.compileLimits, defaults)
+	}
+	want := []sandbox.RunRequest{
+		{Stdin: "time", Limits: sandbox.Limits{TimeLimit: time.Second, MemoryKB: 8192, OutputLimitBytes: 512}},
+		{Stdin: "memory", Limits: sandbox.Limits{TimeLimit: 3 * time.Second, MemoryKB: 4096, OutputLimitBytes: 512}},
+		{Stdin: "defaults", Limits: defaults},
+	}
+	if !slices.Equal(backend.requests, want) {
+		t.Errorf("run requests = %+v, want %+v", backend.requests, want)
 	}
 }
