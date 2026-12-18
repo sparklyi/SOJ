@@ -77,6 +77,54 @@ func TestCreateRunWithoutProblemSkipsProblemCheck(t *testing.T) {
 	}
 }
 
+func TestCreateRunSurvivesRequestCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		repo := runTestRepo()
+		engine := newBlockingRunJudge()
+		defer engine.unblock()
+		service := newServiceForTest(serviceTestOptions{
+			Repository: repo, ProblemReader: fakeProblemReader{}, SourceStore: NewMemorySourceStore(),
+			Judge: engine, RunWait: time.Minute, RunTimeout: time.Minute,
+		})
+		requestCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		response := make(chan error, 1)
+		go func() {
+			_, err := service.CreateRun(requestCtx, auth.Actor{UserID: 5, Role: auth.RoleUser},
+				CreateRunInput{LanguageID: 71, Source: []byte("package main")})
+			response <- err
+		}()
+
+		runCtx := engine.waitStarted(t)
+		cancel()
+		select {
+		case err := <-response:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("CreateRun returned %v, want context.Canceled", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("CreateRun waited for the runner after the request was canceled")
+		}
+		if err := runCtx.Err(); err != nil {
+			t.Fatalf("canceling the caller canceled the admitted run: %v", err)
+		}
+		if len(repo.runs) != 1 {
+			t.Fatalf("admitted %d runs, want one", len(repo.runs))
+		}
+		var runID int64
+		for id := range repo.runs {
+			runID = id
+		}
+
+		engine.unblock()
+		synctest.Wait()
+		run, err := repo.GetRun(t.Context(), runID)
+		if err != nil || run.Status != StatusAccepted {
+			t.Fatalf("GetRun(%d) after release = %+v, %v; want accepted", runID, run, err)
+		}
+	})
+}
+
 func TestCreateRunWithProblemStillValidates(t *testing.T) {
 	repo := runTestRepo()
 	problems := &unreadyProblemReader{}

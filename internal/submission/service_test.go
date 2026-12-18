@@ -505,13 +505,13 @@ func waitForRunStatus(t *testing.T, repo *memoryRepo, runID int64, status string
 }
 
 type blockingRunJudge struct {
-	started chan struct{}
+	started chan context.Context
 	release chan struct{}
 	once    sync.Once
 }
 
 func newBlockingRunJudge() *blockingRunJudge {
-	return &blockingRunJudge{started: make(chan struct{}, 2), release: make(chan struct{})}
+	return &blockingRunJudge{started: make(chan context.Context, 2), release: make(chan struct{})}
 }
 
 func (e *blockingRunJudge) Judge(ctx context.Context, request judge.Request) (judge.Result, error) {
@@ -526,7 +526,7 @@ func (e *blockingRunJudge) Run(ctx context.Context, request judge.RunRequest) (j
 
 func (e *blockingRunJudge) block(ctx context.Context) (judge.Result, error) {
 	select {
-	case e.started <- struct{}{}:
+	case e.started <- ctx:
 	default:
 	}
 	select {
@@ -537,12 +537,14 @@ func (e *blockingRunJudge) block(ctx context.Context) (judge.Result, error) {
 	}
 }
 
-func (e *blockingRunJudge) waitStarted(t *testing.T) {
+func (e *blockingRunJudge) waitStarted(t *testing.T) context.Context {
 	t.Helper()
 	select {
-	case <-e.started:
+	case ctx := <-e.started:
+		return ctx
 	case <-time.After(time.Second):
 		t.Fatal("judge did not start")
+		return nil
 	}
 }
 
