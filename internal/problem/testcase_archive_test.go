@@ -3,6 +3,8 @@ package problem
 import (
 	"archive/zip"
 	"bytes"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -259,5 +261,31 @@ func TestSortTestcaseKeysIsDeterministicTotalOrder(t *testing.T) {
 	sortTestcaseKeys(keys)
 	if got := strings.Join(keys, ","); got != "1,2,10,a2,a10" {
 		t.Fatalf("sorted keys = %s", got)
+	}
+}
+
+func TestSortTestcaseKeysTextTiesAndLongDigitRuns(t *testing.T) {
+	long := strings.Repeat("9", 40)
+	longer := "1" + strings.Repeat("0", 40)
+	keys := []string{"K1", "a1", longer, "k1", long, "A2", "001", "01", "1", "", "K1", "00", "0", "A2"}
+	want := []string{"", "0", "00", "001", "01", "1", long, longer, "A2", "A2", "a1", "K1", "k1", "K1"}
+	sortTestcaseKeys(keys)
+	if !slices.Equal(keys, want) {
+		t.Fatalf("sorted keys = %q, want %q", keys, want)
+	}
+}
+
+func BenchmarkSortTestcaseKeys(b *testing.B) {
+	const size = 1024
+	fixture := make([]string, size)
+	for i := range fixture {
+		n := (i * 613) % size
+		fixture[i] = fmt.Sprintf("Group-%02d/Case-%04d-part-%d", n%16, n, n%4)
+	}
+	work := make([]string, len(fixture))
+	b.ReportAllocs()
+	for b.Loop() {
+		copy(work, fixture)
+		sortTestcaseKeys(work)
 	}
 }
