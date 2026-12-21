@@ -178,6 +178,20 @@ func RunWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 
 	err = <-errCh
 	cancel()
+	// Wait for the other goroutine too, so the deferred Redis and PostgreSQL
+	// closes do not run while the HTTP server or worker loops are still active.
+	// The wait is bounded by the configured shutdown timeout so a loop that
+	// ignores cancellation cannot hang the process forever.
+	shutdownTimer := time.NewTimer(cfg.Worker.ShutdownTimeout)
+	defer shutdownTimer.Stop()
+	select {
+	case shutdownErr := <-errCh:
+		if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			err = shutdownErr
+		}
+	case <-shutdownTimer.C:
+		return fmt.Errorf("worker shutdown: sibling goroutines did not stop within %s", cfg.Worker.ShutdownTimeout)
+	}
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		if ctx.Err() != nil {
 			return nil
@@ -206,22 +220,41 @@ type runRetentionSweeper interface {
 }
 
 func runWorkerLoops(ctx context.Context, worker *submission.Worker, resultConsumer *submission.ResultConsumer, requestQueue, runQueue, resultQueue queue.TaskQueue, reconciler workerReconciler, retention runRetentionSweeper, snapshots scoreSnapshotGenerator, metrics workerLoopMetrics, batchSize int, block time.Duration, reconcileEvery time.Duration) error {
+	// loopCtx is cancelled as soon as any loop exits, so the siblings stop.
+	// The supervisor then waits for every started loop before returning,
+	// because the caller closes the shared Redis and PostgreSQL clients
+	// as soon as this function returns.
+	loopCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	errCh := make(chan error, 4)
-	go func() {
-		errCh <- runDispatchLoop(ctx, worker, requestQueue, runQueue, batchSize, dispatchInterval(block), metrics)
-	}()
-	go func() {
-		errCh <- runResultConsumerLoop(ctx, resultConsumer, resultQueue, batchSize, block, metrics)
-	}()
-	go func() {
-		errCh <- runReconcilerLoop(ctx, reconciler, snapshots, reconcileEvery)
-	}()
-	if retention != nil && retention.Enabled() {
+	started := 0
+	start := func(run func(context.Context) error) {
+		started++
 		go func() {
-			errCh <- runRunRetentionLoop(ctx, retention)
+			errCh <- run(loopCtx)
 		}()
 	}
+	start(func(c context.Context) error {
+		return runDispatchLoop(c, worker, requestQueue, runQueue, batchSize, dispatchInterval(block), metrics)
+	})
+	start(func(c context.Context) error {
+		return runResultConsumerLoop(c, resultConsumer, resultQueue, batchSize, block, metrics)
+	})
+	start(func(c context.Context) error {
+		return runReconcilerLoop(c, reconciler, snapshots, reconcileEvery)
+	})
+	if retention != nil && retention.Enabled() {
+		start(func(c context.Context) error {
+			return runRunRetentionLoop(c, retention)
+		})
+	}
+	// The first loop to exit decides the result. Its error is kept even
+	// though the siblings it cancels return context errors afterwards.
 	err := <-errCh
+	cancel()
+	for i := 1; i < started; i++ {
+		<-errCh
+	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil
 	}

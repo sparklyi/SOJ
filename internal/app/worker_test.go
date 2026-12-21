@@ -109,3 +109,124 @@ func hasMetricLine(body, want string) bool {
 	}
 	return false
 }
+
+// blockingQueue reports nothing and returns only when its context is done.
+type blockingQueue struct {
+	queue.TaskQueue
+}
+
+func (blockingQueue) Consume(ctx context.Context, _ int, _ time.Duration) ([]queue.Message, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// blockingReconciler acknowledges cancellation, then holds its loop open until
+// release is closed, so a supervisor that returns early is visible.
+type blockingReconciler struct {
+	acked   chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingReconciler) ClaimStaleTasks(ctx context.Context, _ time.Duration, _ int) (int, error) {
+	<-ctx.Done()
+	close(r.acked)
+	<-r.release
+	return 0, ctx.Err()
+}
+func (*blockingReconciler) ResetStaleTasks(context.Context, time.Duration) (int, error) {
+	return 0, nil
+}
+func (*blockingReconciler) MarkStaleRuns(context.Context, time.Duration) (int, error) {
+	return 0, nil
+}
+
+// emptyDispatchStore has no pending work, so the dispatch loop just waits.
+type emptyDispatchStore struct {
+	failingDispatchStore
+}
+
+func (emptyDispatchStore) ClaimPendingJudgeTasks(context.Context, int32) ([]submission.JudgeTaskRecord, error) {
+	return nil, nil
+}
+func (emptyDispatchStore) ClaimPendingRunTasks(context.Context, int32) ([]submission.JudgeTaskRecord, error) {
+	return nil, nil
+}
+
+func TestWorkerLoopShutdown(t *testing.T) {
+	run := func(ctx context.Context, dispatcher *submission.TaskDispatcher, reconciler workerReconciler) <-chan error {
+		done := make(chan error, 1)
+		worker := submission.NewWorker(dispatcher, nil, nil)
+		go func() {
+			done <- runWorkerLoops(ctx, worker, nil, blockingQueue{}, blockingQueue{}, blockingQueue{}, reconciler, nil, nil, nil, 16, time.Hour, time.Hour)
+		}()
+		return done
+	}
+
+	t.Run("sentinel error waits for siblings", func(t *testing.T) {
+		reconciler := &blockingReconciler{acked: make(chan struct{}), release: make(chan struct{})}
+		done := run(context.Background(), submission.NewTaskDispatcher(submission.TaskDispatcherOptions{Store: failingDispatchStore{}}), reconciler)
+
+		select {
+		case err := <-done:
+			t.Fatalf("runWorkerLoops() returned before sibling was released: err = %v", err)
+		case <-reconciler.acked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("sibling never observed cancellation")
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("runWorkerLoops() returned before sibling was released: err = %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(reconciler.release)
+		select {
+		case err := <-done:
+			if !errors.Is(err, errDispatchSentinel) {
+				t.Fatalf("runWorkerLoops() error = %v, want %v", err, errDispatchSentinel)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("runWorkerLoops() did not return after sibling was released")
+		}
+	})
+
+	t.Run("omitted optional loop", func(t *testing.T) {
+		// A nil retention sweeper must not start a retention loop, so the
+		// dispatch sentinel is the only exit and it is returned unchanged.
+		reconciler := &blockingReconciler{acked: make(chan struct{}), release: make(chan struct{})}
+		close(reconciler.release)
+		done := run(context.Background(), submission.NewTaskDispatcher(submission.TaskDispatcherOptions{Store: failingDispatchStore{}}), reconciler)
+
+		select {
+		case err := <-done:
+			if !errors.Is(err, errDispatchSentinel) {
+				t.Fatalf("runWorkerLoops() error = %v, want %v", err, errDispatchSentinel)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("runWorkerLoops() did not return with nil retention")
+		}
+	})
+
+	t.Run("parent cancellation waits for siblings", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		reconciler := &blockingReconciler{acked: make(chan struct{}), release: make(chan struct{})}
+		done := run(ctx, submission.NewTaskDispatcher(submission.TaskDispatcherOptions{Store: emptyDispatchStore{}}), reconciler)
+
+		cancel()
+		select {
+		case err := <-done:
+			t.Fatalf("runWorkerLoops() returned before sibling was released after parent cancellation: err = %v", err)
+		case <-reconciler.acked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("sibling never observed parent cancellation")
+		}
+		close(reconciler.release)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("runWorkerLoops() error = %v, want nil after parent cancellation", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("runWorkerLoops() did not return after sibling was released")
+		}
+	})
+}
