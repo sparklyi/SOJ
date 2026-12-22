@@ -298,3 +298,35 @@ func TestExpandResolvesQuotedFlowItemAfterComma(t *testing.T) {
 		})
 	}
 }
+
+func TestExpandHonorsExplicitBlockScalarIndentation(t *testing.T) {
+	for _, tc := range []struct{ name, input string }{
+		{"top level", "text: |2\n # note ${SOJ_TEST_UNSET}\nnext: x\n"},
+		{"sequence item", "- |2\n # note ${SOJ_TEST_UNSET}\n- x\n"},
+		{"keyed sequence item", "- key: |2\n   # note ${SOJ_TEST_UNSET}\n  next: x\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expanded, err := Expand(tc.input)
+			if err != nil {
+				t.Fatalf("Expand() error = %v, comment at less than the explicit indentation must not be expanded", err)
+			}
+			if expanded != tc.input {
+				t.Fatalf("Expand() = %q, want %q", expanded, tc.input)
+			}
+		})
+	}
+}
+
+func TestExpandExpandsExplicitBlockScalarContent(t *testing.T) {
+	t.Setenv("SOJ_TEST_BLOCK_CONTENT", "expanded")
+
+	input := "text: |2\n  line ${SOJ_TEST_BLOCK_CONTENT}\n # note\nnext: x\n"
+	want := "text: |2\n  line expanded\n # note\nnext: x\n"
+	expanded, err := Expand(input)
+	if err != nil {
+		t.Fatalf("Expand() error = %v", err)
+	}
+	if expanded != want {
+		t.Fatalf("Expand() = %q, want %q", expanded, want)
+	}
+}
