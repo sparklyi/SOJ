@@ -1141,6 +1141,50 @@ func TestCreateStatementSampleFieldByteLimits(t *testing.T) {
 	assertAppCode(t, err, "statement.sample_too_large")
 }
 
+func TestValidateTags(t *testing.T) {
+	cases := []struct {
+		name     string
+		tags     []TagInput
+		wantCode string
+	}{
+		{
+			name:     "blank display name",
+			tags:     []TagInput{{Name: "   ", Slug: "graph"}},
+			wantCode: "tag.name_required",
+		},
+		{
+			name:     "invalid slug",
+			tags:     []TagInput{{Name: "Graph Theory", Slug: "graph theory"}},
+			wantCode: "tag.slug_invalid",
+		},
+		{
+			name: "different names with the same slug",
+			tags: []TagInput{
+				{Name: "Graph Theory", Slug: "graph"},
+				{Name: "Graphs", Slug: "graph"},
+			},
+			wantCode: "tag.duplicate",
+		},
+		{
+			name: "valid pair",
+			tags: []TagInput{
+				{Name: "Graph Theory", Slug: "graph-theory"},
+				{Name: "Shortest Path", Slug: "shortest-path"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateTags(tc.tags)
+			if tc.wantCode != "" {
+				assertAppCode(t, err, tc.wantCode)
+			} else if err != nil {
+				t.Fatalf("validateTags() returned unexpected error: %v", err)
+			}
+		})
+	}
+}
+
 // Direct cases for generateProblemSlug: an ASCII title slugifies into the
 // prefix, a padded ASCII title is trimmed first, and a title with no ASCII
 // slug base (e.g. CJK) falls back to "problem". The suffix is always six
