@@ -483,31 +483,31 @@ type naturalToken struct {
 // with a byte-order tie-break. Digit runs always sort before non-digit runs at
 // the same position, which keeps the relation transitive.
 func naturalLess(a, b string) bool {
-	left := naturalTokens(a)
-	right := naturalTokens(b)
-	for i := 0; i < len(left) && i < len(right); i++ {
-		if comparison := compareNaturalTokens(left[i], right[i]); comparison != 0 {
+	for a != "" && b != "" {
+		left, right := firstNaturalToken(a), firstNaturalToken(b)
+		if comparison := compareNaturalTokens(left, right); comparison != 0 {
 			return comparison < 0
 		}
+		a, b = a[len(left.text):], b[len(right.text):]
 	}
-	return len(left) < len(right)
+	return a == "" && b != ""
 }
 
-func naturalTokens(value string) []naturalToken {
-	tokens := make([]naturalToken, 0, 4)
-	for index := 0; index < len(value); {
-		isDigit := value[index] >= '0' && value[index] <= '9'
-		end := index + 1
-		for end < len(value) && (value[end] >= '0' && value[end] <= '9') == isDigit {
-			end++
-		}
-		tokens = append(tokens, naturalToken{digit: isDigit, text: value[index:end]})
-		index = end
+// firstNaturalToken returns a view of the first run in a nonempty key.
+// Only scan as far as the comparator needs; no token slice is needed.
+func firstNaturalToken(value string) naturalToken {
+	isDigit := value[0] >= '0' && value[0] <= '9'
+	end := 1
+	for end < len(value) && (value[end] >= '0' && value[end] <= '9') == isDigit {
+		end++
 	}
-	return tokens
+	return naturalToken{digit: isDigit, text: value[:end]}
 }
 
 func compareNaturalTokens(a, b naturalToken) int {
+	if a.text == b.text {
+		return 0
+	}
 	if a.digit != b.digit {
 		if a.digit {
 			return -1
