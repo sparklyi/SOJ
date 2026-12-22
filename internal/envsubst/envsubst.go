@@ -116,10 +116,13 @@ func splitComment(line string, state *yamlLexState) (code, comment string) {
 			i = len(line)
 		}
 	}
-	if indent, ok := blockScalarHeader(code); ok {
+	if indent, explicit, ok := blockScalarHeader(code); ok {
 		state.blockScalar = true
 		state.blockParentIndent = indent
 		state.blockContentIndent = 0
+		if explicit > 0 {
+			state.blockContentIndent = indent + explicit
+		}
 	}
 	return code, comment
 }
@@ -165,30 +168,47 @@ func lineIndent(line string) (indent int, blank bool) {
 	return indent, strings.TrimSpace(line[indent:]) == ""
 }
 
-func blockScalarHeader(code string) (int, bool) {
+// blockScalarHeader reports whether code opens a block scalar. It returns the
+// indentation of the owning node and the explicit indentation indicator (0 when
+// absent). With an indicator, content starts at parent indent + indicator, so a
+// shallower line is a comment or the end of the scalar, not content.
+func blockScalarHeader(code string) (parent, explicit int, ok bool) {
 	line := strings.TrimRight(code, "\r\n \t")
 	marker := strings.LastIndexAny(line, "|>")
 	if marker < 0 || (marker > 0 && line[marker-1] != ' ' && line[marker-1] != '\t') {
-		return 0, false
+		return 0, 0, false
 	}
-	if !validBlockScalarIndicators(line[marker+1:]) {
-		return 0, false
+	indicators := line[marker+1:]
+	if !validBlockScalarIndicators(indicators) {
+		return 0, 0, false
 	}
+	explicit = explicitBlockIndent(indicators)
 	prefix := strings.TrimRight(line[:marker], " \t")
 	if prefix != "" {
 		if colon := strings.LastIndexByte(prefix, ':'); colon >= 0 && onlyNodeProperties(prefix[colon+1:]) {
-			return mappingIndent(line), true
+			return mappingIndent(line), explicit, true
 		}
 		fields := strings.Fields(prefix)
 		if len(fields) > 0 && (fields[0] == "-" || fields[0] == "?") && onlyNodeProperties(strings.Join(fields[1:], " ")) {
 			indent, _ := lineIndent(line)
-			return indent, true
+			return indent, explicit, true
 		}
 	} else {
 		indent, _ := lineIndent(line)
-		return indent, true
+		return indent, explicit, true
 	}
-	return 0, false
+	return 0, 0, false
+}
+
+// explicitBlockIndent returns the digit of a block scalar indentation indicator
+// such as 2 in "|2" or "|+2", or 0 when there is none.
+func explicitBlockIndent(indicators string) int {
+	for i := 0; i < len(indicators); i++ {
+		if indicators[i] >= '1' && indicators[i] <= '9' {
+			return int(indicators[i] - '0')
+		}
+	}
+	return 0
 }
 
 // mappingIndent returns the column of the mapping that owns a key on line. For
