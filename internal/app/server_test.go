@@ -144,3 +144,77 @@ func TestRunHTTPServerDrainsInflightRequest(t *testing.T) {
 		t.Fatal("server did not finish shutting down")
 	}
 }
+
+func TestRunHTTPServerReturnsShutdownDeadlineExceeded(t *testing.T) {
+	watchdog, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	listening := make(chan string, 1)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server := &http.Server{
+		Addr: "127.0.0.1:0",
+		BaseContext: func(l net.Listener) context.Context {
+			listening <- l.Addr().String()
+			return context.Background()
+		},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(started)
+			<-release
+			w.WriteHeader(http.StatusNoContent)
+		}),
+	}
+	// Keep the handler active until after the assertion, including on failure.
+	defer func() {
+		close(release)
+		_ = server.Close()
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runHTTPServer(ctx, server, 50*time.Millisecond)
+	}()
+
+	var addr string
+	select {
+	case addr = <-listening:
+	case err := <-done:
+		t.Fatalf("server exited before listening: %v", err)
+	case <-watchdog.Done():
+		t.Fatal("server did not start")
+	}
+	req, err := http.NewRequestWithContext(watchdog, http.MethodGet, "http://"+addr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := make(chan error, 1)
+	go func() {
+		client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+		resp, err := client.Do(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		response <- err
+	}()
+
+	select {
+	case <-started:
+	case err := <-response:
+		t.Fatalf("request ended before the handler started: %v", err)
+	case err := <-done:
+		t.Fatalf("server exited before the handler started: %v", err)
+	case <-watchdog.Done():
+		t.Fatal("handler did not start")
+	}
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("runHTTPServer() = %v, want context.DeadlineExceeded", err)
+		}
+	case <-watchdog.Done():
+		t.Fatal("runHTTPServer did not return by the outer deadline")
+	}
+}
