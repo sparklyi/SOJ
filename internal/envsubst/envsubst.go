@@ -177,8 +177,7 @@ func blockScalarHeader(code string) (int, bool) {
 	prefix := strings.TrimRight(line[:marker], " \t")
 	if prefix != "" {
 		if colon := strings.LastIndexByte(prefix, ':'); colon >= 0 && onlyNodeProperties(prefix[colon+1:]) {
-			indent, _ := lineIndent(line)
-			return indent, true
+			return mappingIndent(line), true
 		}
 		fields := strings.Fields(prefix)
 		if len(fields) > 0 && (fields[0] == "-" || fields[0] == "?") && onlyNodeProperties(strings.Join(fields[1:], " ")) {
@@ -190,6 +189,23 @@ func blockScalarHeader(code string) (int, bool) {
 		return indent, true
 	}
 	return 0, false
+}
+
+// mappingIndent returns the column of the mapping that owns a key on line. For
+// "- key: |" the mapping starts at the key, after the sequence dashes, so a
+// comment at the key's column is not block content.
+func mappingIndent(line string) int {
+	column, _ := lineIndent(line)
+	rest := line[column:]
+	for strings.HasPrefix(rest, "- ") || strings.HasPrefix(rest, "-\t") {
+		skip := 1
+		for skip < len(rest) && (rest[skip] == ' ' || rest[skip] == '\t') {
+			skip++
+		}
+		column += skip
+		rest = rest[skip:]
+	}
+	return column
 }
 
 func validBlockScalarIndicators(indicators string) bool {

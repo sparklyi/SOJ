@@ -142,6 +142,19 @@ func TestExpandPreservesCommentAfterBracketInPlainScalar(t *testing.T) {
 	}
 }
 
+func TestExpandPreservesCommentAfterSequenceItemEmptyBlockScalar(t *testing.T) {
+	t.Setenv("SOJ_TEST_SEQ_BLOCK_COMMENT", "")
+
+	input := "items:\n  - key: |\n    # same-level comment ${SOJ_TEST_SEQ_BLOCK_COMMENT}\n  - next\n"
+	expanded, err := Expand(input)
+	if err != nil {
+		t.Fatalf("Expand() error = %v, comment at the key's column must not be expanded", err)
+	}
+	if expanded != input {
+		t.Fatalf("Expand() = %q, want comment preserved as %q", expanded, input)
+	}
+}
+
 func TestExpandDefaultsInsideFlowCollectionDoNotChangeCollectionDepth(t *testing.T) {
 	t.Setenv("SOJ_TEST_FLOW_DEFAULT_ONE", "")
 	t.Setenv("SOJ_TEST_FLOW_DEFAULT_TWO", "")
