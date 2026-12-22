@@ -166,39 +166,101 @@ func RunWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		ReadTimeout:  cfg.HTTP.ReadTimeout,
 		WriteTimeout: cfg.HTTP.WriteTimeout,
 	}
+	return superviseWorker(ctx, cfg.Worker.ShutdownTimeout,
+		func(runCtx context.Context) error {
+			return runHTTPServer(runCtx, server, cfg.Worker.ShutdownTimeout)
+		},
+		func(runCtx context.Context, onFirstExit func(error)) error {
+			return runWorkerLoops(runCtx, worker, resultConsumer, taskQueue, runQueue, resultQueue, reconciler, retention, scoreboardService, metrics, cfg.Redis.BatchSize, cfg.Redis.Block, cfg.Worker.ReconcileInterval, onFirstExit)
+		},
+	)
+}
+
+// errWorkerShutdownForced is returned by superviseWorker when the HTTP server
+// or the worker loops were still running when shutdownTimeout expired. A
+// forced return does not prove the components stopped: they may still be
+// running when the caller closes the shared clients. Callers that need that
+// guarantee must check for this error and treat it as a failed shutdown.
+var errWorkerShutdownForced = errors.New("worker shutdown forced")
+
+// superviseWorker runs the HTTP server and the worker loops until one of them
+// exits, then drains the other within shutdownTimeout.
+//
+// The first exit cancels the shared context immediately, before the worker
+// loops finish joining their own siblings. That lets HTTP shutdown start while
+// a held loop is still draining. The initiating error is kept in the result,
+// and a context error from the cancellation is not reported as a failure.
+//
+// A nil return means every component finished within the bound. An error that
+// wraps errWorkerShutdownForced means the bound expired first. Components that
+// did not finish are still running in that case.
+func superviseWorker(ctx context.Context, shutdownTimeout time.Duration, runServer func(context.Context) error, runLoops func(context.Context, func(error)) error) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errCh := make(chan error, 2)
+
+	type exit struct {
+		fromServer bool
+		err        error
+	}
+	// Buffered for both possible first-exit sends, so neither sender blocks
+	// if the coordinator has already taken the other one.
+	exits := make(chan exit, 2)
+	serverDone := make(chan error, 1)
+	loopsDone := make(chan error, 1)
+
 	go func() {
-		errCh <- runHTTPServer(runCtx, server, cfg.Worker.ShutdownTimeout)
+		err := runServer(runCtx)
+		exits <- exit{fromServer: true, err: err}
+		serverDone <- err
 	}()
 	go func() {
-		errCh <- runWorkerLoops(runCtx, worker, resultConsumer, taskQueue, runQueue, resultQueue, reconciler, retention, scoreboardService, metrics, cfg.Redis.BatchSize, cfg.Redis.Block, cfg.Worker.ReconcileInterval)
+		// runWorkerLoops calls onFirstExit once, before its loops join.
+		loopsDone <- runLoops(runCtx, func(err error) {
+			exits <- exit{err: err}
+		})
 	}()
 
-	err = <-errCh
+	first := <-exits
 	cancel()
-	// Wait for the other goroutine too, so the deferred Redis and PostgreSQL
-	// closes do not run while the HTTP server or worker loops are still active.
-	// The wait is bounded by the configured shutdown timeout so a loop that
-	// ignores cancellation cannot hang the process forever.
-	shutdownTimer := time.NewTimer(cfg.Worker.ShutdownTimeout)
+
+	// Both components must finish, including the loop join, which only ends
+	// after every loop returns. The initiating component's own result is the
+	// error already held in first, so it is not counted twice.
+	shutdownTimer := time.NewTimer(shutdownTimeout)
 	defer shutdownTimer.Stop()
-	select {
-	case shutdownErr := <-errCh:
+	var results []error
+	pendingServer, pendingLoops := serverDone, loopsDone
+	for pendingServer != nil || pendingLoops != nil {
+		select {
+		case err := <-pendingServer:
+			pendingServer = nil
+			if !first.fromServer {
+				results = append(results, err)
+			}
+		case err := <-pendingLoops:
+			pendingLoops = nil
+			if first.fromServer {
+				results = append(results, err)
+			}
+		case <-shutdownTimer.C:
+			forced := fmt.Errorf("%w: components did not stop within %s", errWorkerShutdownForced, shutdownTimeout)
+			return joinWorkerErrors(append([]error{first.err}, append(results, forced)...)...)
+		}
+	}
+	return joinWorkerErrors(append([]error{first.err}, results...)...)
+}
+
+// joinWorkerErrors combines the errors that are real failures and drops
+// context cancellation, which is the normal result of a shutdown.
+func joinWorkerErrors(errs ...error) error {
+	var real []error
+	for _, err := range errs {
 		if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			err = shutdownErr
+			continue
 		}
-	case <-shutdownTimer.C:
-		return fmt.Errorf("worker shutdown: sibling goroutines did not stop within %s", cfg.Worker.ShutdownTimeout)
+		real = append(real, err)
 	}
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return err
-	}
-	return err
+	return errors.Join(real...)
 }
 
 type workerReconciler interface {
@@ -219,7 +281,11 @@ type runRetentionSweeper interface {
 	Sweep(context.Context) (submission.RunRetentionResult, error)
 }
 
-func runWorkerLoops(ctx context.Context, worker *submission.Worker, resultConsumer *submission.ResultConsumer, requestQueue, runQueue, resultQueue queue.TaskQueue, reconciler workerReconciler, retention runRetentionSweeper, snapshots scoreSnapshotGenerator, metrics workerLoopMetrics, batchSize int, block time.Duration, reconcileEvery time.Duration) error {
+// runWorkerLoops runs the worker loops until the first one exits, then waits
+// for every loop to return. onFirstExit, when non-nil, is called once with the
+// first loop's result as soon as that loop exits, before the join. Callers use
+// it to start shutdown of the rest of the process without waiting for the join.
+func runWorkerLoops(ctx context.Context, worker *submission.Worker, resultConsumer *submission.ResultConsumer, requestQueue, runQueue, resultQueue queue.TaskQueue, reconciler workerReconciler, retention runRetentionSweeper, snapshots scoreSnapshotGenerator, metrics workerLoopMetrics, batchSize int, block time.Duration, reconcileEvery time.Duration, onFirstExit func(error)) error {
 	// loopCtx is cancelled as soon as any loop exits, so the siblings stop.
 	// The supervisor then waits for every started loop before returning,
 	// because the caller closes the shared Redis and PostgreSQL clients
@@ -252,6 +318,9 @@ func runWorkerLoops(ctx context.Context, worker *submission.Worker, resultConsum
 	// though the siblings it cancels return context errors afterwards.
 	err := <-errCh
 	cancel()
+	if onFirstExit != nil {
+		onFirstExit(err)
+	}
 	for i := 1; i < started; i++ {
 		<-errCh
 	}

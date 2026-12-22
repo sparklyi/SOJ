@@ -110,6 +110,80 @@ func hasMetricLine(body, want string) bool {
 	return false
 }
 
+// heldWorkerLoops returns a loops function for superviseWorker. Its dispatch
+// loop fails with errDispatchSentinel at once, and its reconciler loop is held
+// by reconciler until that is released.
+func heldWorkerLoops(reconciler workerReconciler) func(context.Context, func(error)) error {
+	return func(ctx context.Context, onFirstExit func(error)) error {
+		worker := submission.NewWorker(submission.NewTaskDispatcher(submission.TaskDispatcherOptions{Store: failingDispatchStore{}}), nil, nil)
+		return runWorkerLoops(ctx, worker, nil, blockingQueue{}, blockingQueue{}, blockingQueue{}, reconciler, nil, nil, nil, 16, time.Hour, time.Hour, onFirstExit)
+	}
+}
+
+func TestSuperviseWorkerShutdown(t *testing.T) {
+	t.Run("loop error starts shutdown before held sibling is released", func(t *testing.T) {
+		parent, cancelParent := context.WithCancel(context.Background())
+		defer cancelParent()
+		reconciler := &blockingReconciler{acked: make(chan struct{}), release: make(chan struct{})}
+		serverStopping := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- superviseWorker(parent, 5*time.Second,
+				func(ctx context.Context) error {
+					<-ctx.Done()
+					close(serverStopping)
+					return nil
+				},
+				heldWorkerLoops(reconciler),
+			)
+		}()
+
+		select {
+		case <-serverStopping:
+		case err := <-done:
+			t.Fatalf("superviseWorker() returned before HTTP shutdown started: err = %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("HTTP shutdown did not start after loop error")
+		}
+		// The reconciler is still held, so the loop join must still be pending.
+		select {
+		case err := <-done:
+			t.Fatalf("superviseWorker() returned before sibling was released: err = %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(reconciler.release)
+		select {
+		case err := <-done:
+			if !errors.Is(err, errDispatchSentinel) {
+				t.Fatalf("superviseWorker() error = %v, want %v", err, errDispatchSentinel)
+			}
+			if errors.Is(err, errWorkerShutdownForced) {
+				t.Fatalf("superviseWorker() reported forced shutdown after graceful drain: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("superviseWorker() did not return after sibling was released")
+		}
+	})
+
+	t.Run("held sibling past the bound is a forced shutdown that keeps the loop error", func(t *testing.T) {
+		reconciler := &blockingReconciler{acked: make(chan struct{}), release: make(chan struct{})}
+		defer close(reconciler.release)
+		err := superviseWorker(context.Background(), 50*time.Millisecond,
+			func(ctx context.Context) error {
+				<-ctx.Done()
+				return nil
+			},
+			heldWorkerLoops(reconciler),
+		)
+		if !errors.Is(err, errWorkerShutdownForced) {
+			t.Fatalf("superviseWorker() error = %v, want forced shutdown", err)
+		}
+		if !errors.Is(err, errDispatchSentinel) {
+			t.Fatalf("superviseWorker() error = %v, want initiating error %v preserved", err, errDispatchSentinel)
+		}
+	})
+}
+
 // blockingQueue reports nothing and returns only when its context is done.
 type blockingQueue struct {
 	queue.TaskQueue
@@ -157,7 +231,7 @@ func TestWorkerLoopShutdown(t *testing.T) {
 		done := make(chan error, 1)
 		worker := submission.NewWorker(dispatcher, nil, nil)
 		go func() {
-			done <- runWorkerLoops(ctx, worker, nil, blockingQueue{}, blockingQueue{}, blockingQueue{}, reconciler, nil, nil, nil, 16, time.Hour, time.Hour)
+			done <- runWorkerLoops(ctx, worker, nil, blockingQueue{}, blockingQueue{}, blockingQueue{}, reconciler, nil, nil, nil, 16, time.Hour, time.Hour, nil)
 		}()
 		return done
 	}
