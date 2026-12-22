@@ -12,6 +12,7 @@ import (
 
 type retryWriteStoreRecorder struct {
 	calls     *[]string
+	retryAt   *[]time.Time
 	retryErr  error
 	queuedErr error
 }
@@ -19,10 +20,13 @@ type retryWriteStoreRecorder struct {
 func (s *retryWriteStoreRecorder) RetryJudgeTask(
 	_ context.Context,
 	_ int64,
-	_ time.Time,
+	nextAttemptAt time.Time,
 	_ string,
 ) (JudgeTaskRecord, error) {
 	*s.calls = append(*s.calls, "retry")
+	if s.retryAt != nil {
+		*s.retryAt = append(*s.retryAt, nextAttemptAt)
+	}
 	return JudgeTaskRecord{}, s.retryErr
 }
 
@@ -153,6 +157,129 @@ func TestTaskFailureHandlerRetryWriteOrder(t *testing.T) {
 				t.Errorf(
 					"call order = %v, want %v",
 					calls, tt.wantCalls,
+				)
+			}
+		})
+	}
+}
+
+func TestTaskFailureHandlerDefaultRetrySchedule(t *testing.T) {
+	fixed := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
+
+	tests := []struct {
+		name       string
+		attempts   int32
+		wantResult string
+		wantDelay  time.Duration
+		wantCalls  []string
+	}{
+		{
+			name:       "attempt 0",
+			attempts:   0,
+			wantResult: "retry",
+			wantDelay:  5 * time.Second,
+		},
+		{
+			name:       "attempt 1",
+			attempts:   1,
+			wantResult: "retry",
+			wantDelay:  30 * time.Second,
+		},
+		{
+			name:       "attempt 2",
+			attempts:   2,
+			wantResult: "retry",
+			wantDelay:  2 * time.Minute,
+		},
+		{
+			name:       "attempt 3",
+			attempts:   3,
+			wantResult: "retry",
+			wantDelay:  10 * time.Minute,
+		},
+		{
+			name:       "attempt 4",
+			attempts:   4,
+			wantResult: "retry",
+			wantDelay:  30 * time.Minute,
+		},
+		{
+			name:       "attempt 5 is terminal",
+			attempts:   5,
+			wantResult: "dead",
+			wantCalls:  []string{"dead", "dead-letter", "ack:1-0"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var calls []string
+			var retryAt []time.Time
+
+			store := &retryWriteStoreRecorder{
+				calls:   &calls,
+				retryAt: &retryAt,
+			}
+
+			taskQueue := &retryWriteQueueRecorder{
+				calls: &calls,
+			}
+
+			handler := NewTaskFailureHandler(
+				store, taskQueue, 0, nil,
+				func() time.Time { return fixed },
+			)
+
+			submissionID := int64(2)
+
+			message := queue.Message{
+				ID:     "1-0",
+				TaskID: 1,
+			}
+
+			task := JudgeTaskRecord{
+				ID:           1,
+				SubmissionID: &submissionID,
+				Attempts:     tt.attempts,
+			}
+
+			result, err := handler.retryOrDead(
+				t.Context(),
+				message,
+				task,
+				errors.New("judge unavailable"),
+			)
+			if err != nil {
+				t.Fatalf("retryOrDead() error = %v", err)
+			}
+
+			if result != tt.wantResult {
+				t.Errorf(
+					"retryOrDead() result = %q, want %q",
+					result, tt.wantResult,
+				)
+			}
+
+			// Write order on the retry path is covered by
+			// TestTaskFailureHandlerRetryWriteOrder.
+			if tt.wantCalls != nil && !slices.Equal(calls, tt.wantCalls) {
+				t.Errorf(
+					"call order = %v, want %v",
+					calls, tt.wantCalls,
+				)
+			}
+
+			var wantRetryAt []time.Time
+			if tt.wantResult == "retry" {
+				wantRetryAt = []time.Time{fixed.Add(tt.wantDelay)}
+			}
+
+			if !slices.EqualFunc(
+				retryAt, wantRetryAt, time.Time.Equal,
+			) {
+				t.Errorf(
+					"retry timestamps = %v, want %v",
+					retryAt, wantRetryAt,
 				)
 			}
 		})

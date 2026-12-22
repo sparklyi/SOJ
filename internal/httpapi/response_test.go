@@ -28,6 +28,14 @@ func (panicModule) RegisterRoutes(group *gin.RouterGroup) {
 	})
 }
 
+type itemModule struct{}
+
+func (itemModule) RegisterRoutes(group *gin.RouterGroup) {
+	group.GET("/items/:id", func(c *gin.Context) {
+		OK(c, gin.H{"id": c.Param("id")})
+	})
+}
+
 func TestResponseEnvelopeIncludesRequestID(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := NewRouter(RouterOptions{})
@@ -161,6 +169,43 @@ func TestHTTPMetricsRecordsRecoveredPanics(t *testing.T) {
 	got := metrics.requests[0]
 	if got.method != http.MethodGet || got.route != "/api/v1/panic" || got.status != http.StatusInternalServerError {
 		t.Fatalf("recorded metric = %+v", got)
+	}
+}
+
+func TestHTTPMetricsUsesRouteLabels(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	metrics := &recordingHTTPMetrics{}
+	router := NewRouter(RouterOptions{
+		Metrics: metrics,
+		Modules: []Module{itemModule{}},
+	})
+
+	cases := []struct {
+		method     string
+		path       string
+		wantRoute  string
+		wantStatus int
+	}{
+		{method: http.MethodGet, path: "/api/v1/items/1", wantRoute: "/api/v1/items/:id", wantStatus: http.StatusOK},
+		{method: http.MethodGet, path: "/api/v1/items/2", wantRoute: "/api/v1/items/:id", wantStatus: http.StatusOK},
+		{method: http.MethodGet, path: "/api/v1/missing", wantRoute: "unmatched", wantStatus: http.StatusNotFound},
+		{method: http.MethodPost, path: "/not-registered", wantRoute: "unmatched", wantStatus: http.StatusNotFound},
+	}
+
+	for i, tc := range cases {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+
+		if rec.Code != tc.wantStatus {
+			t.Fatalf("%s %s status = %d, want %d body=%s", tc.method, tc.path, rec.Code, tc.wantStatus, rec.Body.String())
+		}
+		if len(metrics.requests) != i+1 {
+			t.Fatalf("after %s %s recorded requests = %d, want %d", tc.method, tc.path, len(metrics.requests), i+1)
+		}
+		got := metrics.requests[i]
+		if got.method != tc.method || got.route != tc.wantRoute || got.status != tc.wantStatus {
+			t.Fatalf("%s %s recorded metric = %+v, want method %s route %q status %d", tc.method, tc.path, got, tc.method, tc.wantRoute, tc.wantStatus)
+		}
 	}
 }
 

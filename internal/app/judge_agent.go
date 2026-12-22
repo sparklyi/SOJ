@@ -167,17 +167,19 @@ func runJudgeAgentLoop(ctx context.Context, agent judgeRequestProcessor, request
 			return err
 		default:
 		}
+
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+
+		wakeups := slots.Wakeups()
 		available := slots.Available()
 		if available <= 0 {
-			select {
-			case err := <-errCh:
+			woke, err := waitForJudgeAgentSlot(ctx, errCh, wakeups)
+			if err != nil {
 				return err
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(10 * time.Millisecond):
+			}
+			if woke {
 				continue
 			}
 		}
@@ -246,7 +248,16 @@ func recordJudgeAgentSlotMetrics(metrics judgeAgentSlotMetrics, slots *judgeAgen
 		)
 	})
 }
-
+func waitForJudgeAgentSlot(ctx context.Context, errCh <-chan error, wakeups <-chan struct{}) (bool, error) {
+	select {
+	case err := <-errCh:
+		return false, err
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case <-wakeups:
+		return true, nil
+	}
+}
 func sendJudgeAgentLoopError(errCh chan<- error, err error) {
 	select {
 	case errCh <- err:

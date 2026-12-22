@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -751,6 +752,15 @@ func TestRunProblemCheckReportsArchiveFindings(t *testing.T) {
 			caseCount: 1,
 			wantCodes: []string{"testcase.compression_ratio_exceeded"},
 		},
+		{
+			name: "valid archive has no findings",
+			archive: zipArchive(t, map[string]string{
+				"1.in":  "1\n",
+				"1.ans": "1\n",
+			}),
+			caseCount: 1,
+			wantCodes: nil,
+		},
 	}
 
 	for _, tt := range tests {
@@ -775,7 +785,93 @@ func TestRunProblemCheckReportsArchiveFindings(t *testing.T) {
 			if len(repo.checkFindings[result.Run.ID]) != len(tt.wantCodes) {
 				t.Fatalf("persisted findings = %+v", repo.checkFindings)
 			}
+			for _, finding := range result.Findings {
+				details := decodeCheckDetails(t, finding.Details)
+				if finding.Code == codeCaseCountMismatch {
+					if got := details["expected_case_count"]; got != float64(tt.caseCount) {
+						t.Fatalf("mismatch expected_case_count = %v, want %d", got, tt.caseCount)
+					}
+					if _, ok := details["storage_key"]; ok {
+						t.Fatalf("case count mismatch details = %v, want only case counts", details)
+					}
+					continue
+				}
+				if got := details["storage_key"]; got != "cases.zip" {
+					t.Fatalf("finding %s storage_key = %v, want cases.zip", finding.Code, got)
+				}
+			}
 		})
+	}
+
+	t.Run("many archive findings share one storage key encoding", func(t *testing.T) {
+		// Each input without an output produces one archive finding.
+		files := map[string]string{}
+		for i := 1; i <= 60; i++ {
+			files[fmt.Sprintf("%d.in", i)] = "x\n"
+		}
+		repo := newFakeRepository()
+		store := &fakeStorage{}
+		seedProblemCheckData(t, repo, store, `[]`, zipArchive(t, files), 60)
+		service := newProblemService(repo, store)
+		actor := auth.Actor{UserID: 10, Roles: []auth.Role{auth.RoleAuthor}, Permissions: seededPermissions(auth.RoleAuthor)}
+
+		result, err := service.RunProblemCheck(context.Background(), actor, 1)
+		if err != nil {
+			t.Fatalf("RunProblemCheck returned error: %v", err)
+		}
+		if len(result.Findings) < 60 {
+			t.Fatalf("findings = %d, want at least 60", len(result.Findings))
+		}
+		for _, finding := range result.Findings {
+			if finding.Code == codeCaseCountMismatch {
+				continue
+			}
+			if got := decodeCheckDetails(t, finding.Details)["storage_key"]; got != "cases.zip" {
+				t.Fatalf("finding %s storage_key = %v, want cases.zip", finding.Code, got)
+			}
+		}
+
+		// Encoding the storage key per finding costs a map and a marshal for
+		// each one. Encoding it once leaves a small copy per draft. Measured
+		// with this 60-finding archive: about 1661 allocs per check before the
+		// change and 1302 after, so 1400 separates the two.
+		allocs := testing.AllocsPerRun(5, func() {
+			if _, err := service.RunProblemCheck(context.Background(), actor, 1); err != nil {
+				t.Fatalf("RunProblemCheck returned error: %v", err)
+			}
+		})
+		const maxAllocsPerCheck = 1400
+		if allocs > maxAllocsPerCheck {
+			t.Fatalf("allocs per check = %.0f, want at most %d", allocs, maxAllocsPerCheck)
+		}
+	})
+}
+
+func decodeCheckDetails(t *testing.T, raw json.RawMessage) map[string]any {
+	t.Helper()
+	var details map[string]any
+	if err := json.Unmarshal(raw, &details); err != nil {
+		t.Fatalf("decode finding details %s: %v", raw, err)
+	}
+	return details
+}
+
+func BenchmarkArchiveFindingDetails(b *testing.B) {
+	files := map[string]string{}
+	for i := 1; i <= 60; i++ {
+		files[fmt.Sprintf("%d.in", i)] = "x\n"
+	}
+	repo := newFakeRepository()
+	store := &fakeStorage{}
+	seedProblemCheckData(b, repo, store, `[]`, zipArchive(b, files), 60)
+	service := newProblemService(repo, store)
+	actor := auth.Actor{UserID: 10, Roles: []auth.Role{auth.RoleAuthor}, Permissions: seededPermissions(auth.RoleAuthor)}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := service.RunProblemCheck(context.Background(), actor, 1); err != nil {
+			b.Fatalf("RunProblemCheck returned error: %v", err)
+		}
 	}
 }
 
@@ -818,7 +914,7 @@ func TestGetProblemCheckReturnsCheckNotFoundForMissingRun(t *testing.T) {
 	assertAppCode(t, err, "problem_check.not_found")
 }
 
-func seedProblemCheckData(t *testing.T, repo *fakeRepository, store *fakeStorage, samples string, archive []byte, caseCount int32) {
+func seedProblemCheckData(t testing.TB, repo *fakeRepository, store *fakeStorage, samples string, archive []byte, caseCount int32) {
 	t.Helper()
 	repo.problems[1] = ProblemRecord{ID: 1, OwnerUserID: 10, Status: StatusDraft, Visibility: VisibilityPrivate, CurrentStatementID: 3, CurrentTestcaseSetID: 7}
 	repo.statements[3] = Statement{ID: 3, ProblemID: 1, Version: 1, Title: "A", Description: "desc", Samples: json.RawMessage(samples), IsCurrent: true}
@@ -1043,6 +1139,50 @@ func TestCreateStatementSampleFieldByteLimits(t *testing.T) {
 		Samples:     []SampleInput{{Input: "1", Output: "1", Explanation: over}},
 	})
 	assertAppCode(t, err, "statement.sample_too_large")
+}
+
+func TestValidateTags(t *testing.T) {
+	cases := []struct {
+		name     string
+		tags     []TagInput
+		wantCode string
+	}{
+		{
+			name:     "blank display name",
+			tags:     []TagInput{{Name: "   ", Slug: "graph"}},
+			wantCode: "tag.name_required",
+		},
+		{
+			name:     "invalid slug",
+			tags:     []TagInput{{Name: "Graph Theory", Slug: "graph theory"}},
+			wantCode: "tag.slug_invalid",
+		},
+		{
+			name: "different names with the same slug",
+			tags: []TagInput{
+				{Name: "Graph Theory", Slug: "graph"},
+				{Name: "Graphs", Slug: "graph"},
+			},
+			wantCode: "tag.duplicate",
+		},
+		{
+			name: "valid pair",
+			tags: []TagInput{
+				{Name: "Graph Theory", Slug: "graph-theory"},
+				{Name: "Shortest Path", Slug: "shortest-path"},
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateTags(tc.tags)
+			if tc.wantCode != "" {
+				assertAppCode(t, err, tc.wantCode)
+			} else if err != nil {
+				t.Fatalf("validateTags() returned unexpected error: %v", err)
+			}
+		})
+	}
 }
 
 // Direct cases for generateProblemSlug: an ASCII title slugifies into the
@@ -1687,7 +1827,7 @@ func (s *fakeStorage) Stat(ctx context.Context, key string) (storage.ObjectInfo,
 	return storage.ObjectInfo{}, errors.New("not implemented")
 }
 
-func zipArchive(t *testing.T, files map[string]string) []byte {
+func zipArchive(t testing.TB, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	writer := zip.NewWriter(&buf)
