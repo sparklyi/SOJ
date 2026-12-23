@@ -222,10 +222,11 @@ func superviseWorker(ctx context.Context, shutdownTimeout time.Duration, runServ
 
 	first := <-exits
 	cancel()
+	firstErr := workerFailure(first.fromServer, first.err)
 
 	// Both components must finish, including the loop join, which only ends
 	// after every loop returns. The initiating component's own result is the
-	// error already held in first, so it is not counted twice.
+	// error already held in firstErr, so it is not counted twice.
 	shutdownTimer := time.NewTimer(shutdownTimeout)
 	defer shutdownTimer.Stop()
 	var results []error
@@ -235,32 +236,34 @@ func superviseWorker(ctx context.Context, shutdownTimeout time.Duration, runServ
 		case err := <-pendingServer:
 			pendingServer = nil
 			if !first.fromServer {
-				results = append(results, err)
+				results = append(results, workerFailure(true, err))
 			}
 		case err := <-pendingLoops:
 			pendingLoops = nil
 			if first.fromServer {
-				results = append(results, err)
+				results = append(results, workerFailure(false, err))
 			}
 		case <-shutdownTimer.C:
 			forced := fmt.Errorf("%w: components did not stop within %s", errWorkerShutdownForced, shutdownTimeout)
-			return joinWorkerErrors(append([]error{first.err}, append(results, forced)...)...)
+			return errors.Join(append([]error{firstErr}, append(results, forced)...)...)
 		}
 	}
-	return joinWorkerErrors(append([]error{first.err}, results...)...)
+	return errors.Join(append([]error{firstErr}, results...)...)
 }
 
-// joinWorkerErrors combines the errors that are real failures and drops
-// context cancellation, which is the normal result of a shutdown.
-func joinWorkerErrors(errs ...error) error {
-	var real []error
-	for _, err := range errs {
-		if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			continue
-		}
-		real = append(real, err)
+// workerFailure returns err when it is a real failure of a component, and nil
+// when it is ordinary context cancellation from a loop that stopped during a
+// normal shutdown. Server errors are never treated as cancellation: runHTTPServer
+// returns nil after a clean shutdown, so a drain timeout that wraps
+// context.DeadlineExceeded is still reported.
+func workerFailure(fromServer bool, err error) error {
+	if err == nil {
+		return nil
 	}
-	return errors.Join(real...)
+	if !fromServer && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return nil
+	}
+	return err
 }
 
 type workerReconciler interface {

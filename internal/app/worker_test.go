@@ -182,6 +182,37 @@ func TestSuperviseWorkerShutdown(t *testing.T) {
 			t.Fatalf("superviseWorker() error = %v, want initiating error %v preserved", err, errDispatchSentinel)
 		}
 	})
+
+	t.Run("HTTP drain timeout is reported when loops finish normally", func(t *testing.T) {
+		// The loops exit first with no error. The server then fails to drain
+		// and returns context.DeadlineExceeded, the error runHTTPServer
+		// returns when Shutdown hits its deadline. That failure must not be
+		// dropped as ordinary cancellation.
+		done := make(chan error, 1)
+		go func() {
+			done <- superviseWorker(context.Background(), 5*time.Second,
+				func(ctx context.Context) error {
+					<-ctx.Done()
+					return context.DeadlineExceeded
+				},
+				func(_ context.Context, onFirstExit func(error)) error {
+					onFirstExit(nil)
+					return nil
+				},
+			)
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("superviseWorker() returned nil after HTTP drain timeout")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("superviseWorker() error = %v, want HTTP drain timeout", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("superviseWorker() did not return")
+		}
+	})
 }
 
 // blockingQueue reports nothing and returns only when its context is done.
