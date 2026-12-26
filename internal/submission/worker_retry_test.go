@@ -1,287 +1,55 @@
 package submission
 
 import (
-	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
-	"SOJ/internal/queue"
+	"SOJ/internal/postgres/db"
 )
 
-type retryWriteStoreRecorder struct {
-	calls     *[]string
-	retryAt   *[]time.Time
-	retryErr  error
-	queuedErr error
-}
-
-func (s *retryWriteStoreRecorder) RetryJudgeTask(
-	_ context.Context,
-	_ int64,
-	nextAttemptAt time.Time,
-	_ string,
-) (JudgeTaskRecord, error) {
-	*s.calls = append(*s.calls, "retry")
-	if s.retryAt != nil {
-		*s.retryAt = append(*s.retryAt, nextAttemptAt)
+func TestDispatcherRetriesEachFailureWithoutStrandingClaimedRows(t *testing.T) {
+	now := time.Unix(500, 0)
+	store := &dispatchStoreStub{attempts: []db.ClaimPendingJudgeAttemptsRow{dispatchAttempt(4), dispatchAttempt(5), dispatchAttempt(6)}}
+	store.attempts[0].RetryCount = 1
+	queue := &dispatchQueue{failID: 4}
+	metrics := &dispatchMetrics{}
+	d := NewTaskDispatcher(TaskDispatcherOptions{Store: store, Queue: queue, Metrics: metrics, Now: func() time.Time { return now }})
+	n, err := d.DispatchPending(t.Context(), 3)
+	if n != 2 || err != nil || !slices.Equal(store.dispatched, []int64{5, 6}) || !slices.Equal(store.retried, []int64{4}) ||
+		store.retryCount != 1 || !store.retryAt.Equal(now.Add(30*time.Second)) || !slices.Equal(metrics.results, []string{"error", "success", "success"}) {
+		t.Fatalf("n=%d, err=%v, dispatched=%v, retried=%v, at=%v, metrics=%v", n, err, store.dispatched, store.retried, store.retryAt, metrics.results)
 	}
-	return JudgeTaskRecord{}, s.retryErr
-}
-
-func (s *retryWriteStoreRecorder) MarkSubmissionQueued(
-	_ context.Context,
-	_ int64,
-) (SubmissionRecord, error) {
-	*s.calls = append(*s.calls, "queued")
-	return SubmissionRecord{}, s.queuedErr
-}
-
-func (s *retryWriteStoreRecorder) MarkJudgeTaskDead(
-	_ context.Context,
-	_ int64,
-	_ string,
-) (JudgeTaskRecord, error) {
-	*s.calls = append(*s.calls, "dead")
-	return JudgeTaskRecord{}, nil
-}
-
-type retryWriteQueueRecorder struct {
-	calls *[]string
-}
-
-func (q *retryWriteQueueRecorder) Ack(
-	_ context.Context,
-	messageID string,
-) error {
-	*q.calls = append(*q.calls, "ack:"+messageID)
-	return nil
-}
-
-func (q *retryWriteQueueRecorder) DeadLetter(
-	_ context.Context,
-	_ queue.Message,
-	_ string,
-) error {
-	*q.calls = append(*q.calls, "dead-letter")
-	return nil
-}
-
-func TestTaskFailureHandlerRetryWriteOrder(t *testing.T) {
-	retryErr := errors.New("retry write failed")
-	queuedErr := errors.New("submission status write failed")
-
-	tests := []struct {
-		name       string
-		retryErr   error
-		queuedErr  error
-		wantResult string
-		wantErr    error
-		wantCalls  []string
-	}{
-		{
-			name:       "successful retry",
-			wantResult: "retry",
-			wantCalls:  []string{"retry", "queued", "ack:1-0"},
-		},
-		{
-			name:       "retry write failure",
-			retryErr:   retryErr,
-			wantResult: "error",
-			wantErr:    retryErr,
-			wantCalls:  []string{"retry"},
-		},
-		{
-			name:       "submission status write failure",
-			queuedErr:  queuedErr,
-			wantResult: "error",
-			wantErr:    queuedErr,
-			wantCalls:  []string{"retry", "queued"},
-		},
+	if strings.Contains(store.lastReason, "private") || store.lastReason == "" {
+		t.Fatal("retry reason unsafe or missing")
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var calls []string
-
-			store := &retryWriteStoreRecorder{
-				calls:     &calls,
-				retryErr:  tt.retryErr,
-				queuedErr: tt.queuedErr,
-			}
-
-			taskQueue := &retryWriteQueueRecorder{
-				calls: &calls,
-			}
-
-			handler := NewTaskFailureHandler(
-				store, taskQueue, 3, nil, nil,
-			)
-
-			submissionID := int64(2)
-
-			message := queue.Message{
-				ID:     "1-0",
-				TaskID: 1,
-			}
-
-			task := JudgeTaskRecord{
-				ID:           1,
-				SubmissionID: &submissionID,
-				Attempts:     1,
-			}
-
-			result, err := handler.retryOrDead(
-				t.Context(),
-				message,
-				task,
-				errors.New("judge unavailable"),
-			)
-
-			if !errors.Is(err, tt.wantErr) {
-				t.Errorf(
-					"retryOrDead() error = %v, want %v",
-					err, tt.wantErr,
-				)
-			}
-
-			if result != tt.wantResult {
-				t.Errorf(
-					"retryOrDead() result = %q, want %q",
-					result, tt.wantResult,
-				)
-			}
-
-			if !slices.Equal(calls, tt.wantCalls) {
-				t.Errorf(
-					"call order = %v, want %v",
-					calls, tt.wantCalls,
-				)
-			}
-		})
+	first := queue.events[0]
+	store.attempts = store.attempts[:1]
+	store.attempts[0].RetryCount++
+	queue.failID = 0
+	n, err = d.DispatchPending(t.Context(), 1)
+	if n != 1 || err != nil || queue.events[3].AttemptID != first.AttemptID || queue.events[3].EventID != first.EventID {
+		t.Fatal("retry did not preserve request and attempt IDs")
 	}
 }
 
-func TestTaskFailureHandlerDefaultRetrySchedule(t *testing.T) {
-	fixed := time.Date(2025, time.January, 2, 3, 4, 5, 0, time.UTC)
-
-	tests := []struct {
-		name       string
-		attempts   int32
-		wantResult string
-		wantDelay  time.Duration
-		wantCalls  []string
-	}{
-		{
-			name:       "attempt 0",
-			attempts:   0,
-			wantResult: "retry",
-			wantDelay:  5 * time.Second,
-		},
-		{
-			name:       "attempt 1",
-			attempts:   1,
-			wantResult: "retry",
-			wantDelay:  30 * time.Second,
-		},
-		{
-			name:       "attempt 2",
-			attempts:   2,
-			wantResult: "retry",
-			wantDelay:  2 * time.Minute,
-		},
-		{
-			name:       "attempt 3",
-			attempts:   3,
-			wantResult: "retry",
-			wantDelay:  10 * time.Minute,
-		},
-		{
-			name:       "attempt 4",
-			attempts:   4,
-			wantResult: "retry",
-			wantDelay:  30 * time.Minute,
-		},
-		{
-			name:       "attempt 5 is terminal",
-			attempts:   5,
-			wantResult: "dead",
-			wantCalls:  []string{"dead", "dead-letter", "ack:1-0"},
-		},
+func TestDispatcherReportsRetryAndAcknowledgementPersistenceFailures(t *testing.T) {
+	retryErr, ackErr := errors.New("retry failed"), errors.New("ack failed")
+	store := &dispatchStoreStub{attempts: []db.ClaimPendingJudgeAttemptsRow{dispatchAttempt(1), dispatchAttempt(2)}, retryErr: retryErr, ackErr: ackErr}
+	store.attempts[0].CaseCount = 0
+	queue := &dispatchQueue{}
+	n, err := NewTaskDispatcher(TaskDispatcherOptions{Store: store, Queue: queue}).DispatchPending(t.Context(), 2)
+	if n != 0 || !errors.Is(err, retryErr) || !errors.Is(err, ackErr) || len(queue.events) != 1 || !slices.Equal(store.retried, []int64{1}) {
+		t.Fatalf("n=%d, err=%v, published=%d, retried=%v", n, err, len(queue.events), store.retried)
 	}
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var calls []string
-			var retryAt []time.Time
-
-			store := &retryWriteStoreRecorder{
-				calls:   &calls,
-				retryAt: &retryAt,
-			}
-
-			taskQueue := &retryWriteQueueRecorder{
-				calls: &calls,
-			}
-
-			handler := NewTaskFailureHandler(
-				store, taskQueue, 0, nil,
-				func() time.Time { return fixed },
-			)
-
-			submissionID := int64(2)
-
-			message := queue.Message{
-				ID:     "1-0",
-				TaskID: 1,
-			}
-
-			task := JudgeTaskRecord{
-				ID:           1,
-				SubmissionID: &submissionID,
-				Attempts:     tt.attempts,
-			}
-
-			result, err := handler.retryOrDead(
-				t.Context(),
-				message,
-				task,
-				errors.New("judge unavailable"),
-			)
-			if err != nil {
-				t.Fatalf("retryOrDead() error = %v", err)
-			}
-
-			if result != tt.wantResult {
-				t.Errorf(
-					"retryOrDead() result = %q, want %q",
-					result, tt.wantResult,
-				)
-			}
-
-			// Write order on the retry path is covered by
-			// TestTaskFailureHandlerRetryWriteOrder.
-			if tt.wantCalls != nil && !slices.Equal(calls, tt.wantCalls) {
-				t.Errorf(
-					"call order = %v, want %v",
-					calls, tt.wantCalls,
-				)
-			}
-
-			var wantRetryAt []time.Time
-			if tt.wantResult == "retry" {
-				wantRetryAt = []time.Time{fixed.Add(tt.wantDelay)}
-			}
-
-			if !slices.EqualFunc(
-				retryAt, wantRetryAt, time.Time.Equal,
-			) {
-				t.Errorf(
-					"retry timestamps = %v, want %v",
-					retryAt, wantRetryAt,
-				)
-			}
-		})
+func TestDispatcherDefaultRetrySchedule(t *testing.T) {
+	for i, want := range []time.Duration{5 * time.Second, 30 * time.Second, 2 * time.Minute, 10 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
+		if got := defaultJudgeTaskBackoff(int32(i)); got != want {
+			t.Errorf("backoff %d = %v, want %v", i, got, want)
+		}
 	}
 }

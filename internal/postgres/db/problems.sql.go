@@ -13,11 +13,9 @@ import (
 
 const archiveProblem = `-- name: ArchiveProblem :one
 UPDATE problems
-SET archived_from_status = CASE WHEN status = 'archived' THEN archived_from_status ELSE status END,
-    status = 'archived',
-    updated_at = now()
-WHERE id = $1
-RETURNING id, owner_user_id, title, slug, difficulty, visibility, status, time_limit_ms, memory_limit_kb, created_at, updated_at, published_at, archived_from_status
+SET deleted_at = clock_timestamp(), updated_at = clock_timestamp()
+WHERE id = $1 AND deleted_at IS NULL
+RETURNING id, owner_user_id, title, difficulty, visibility, status, content, samples, source, time_limit_ms, memory_limit_kb, created_at, updated_at, deleted_at
 `
 
 func (q *Queries) ArchiveProblem(ctx context.Context, id int64) (Problem, error) {
@@ -27,37 +25,24 @@ func (q *Queries) ArchiveProblem(ctx context.Context, id int64) (Problem, error)
 		&i.ID,
 		&i.OwnerUserID,
 		&i.Title,
-		&i.Slug,
 		&i.Difficulty,
 		&i.Visibility,
 		&i.Status,
+		&i.Content,
+		&i.Samples,
+		&i.Source,
 		&i.TimeLimitMs,
 		&i.MemoryLimitKb,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.PublishedAt,
-		&i.ArchivedFromStatus,
+		&i.DeletedAt,
 	)
 	return i, err
 }
 
-const clearCurrentProblemStatement = `-- name: ClearCurrentProblemStatement :exec
-UPDATE problem_statements
-SET is_current = false
-WHERE problem_id = $1
-  AND is_current = true
-`
-
-func (q *Queries) ClearCurrentProblemStatement(ctx context.Context, problemID int64) error {
-	_, err := q.db.Exec(ctx, clearCurrentProblemStatement, problemID)
-	return err
-}
-
 const clearCurrentTestcaseSet = `-- name: ClearCurrentTestcaseSet :exec
-UPDATE testcase_sets
-SET is_current = false
-WHERE problem_id = $1
-  AND is_current = true
+UPDATE test_case_sets SET is_current = false
+WHERE problem_id = $1 AND is_current
 `
 
 func (q *Queries) ClearCurrentTestcaseSet(ctx context.Context, problemID int64) error {
@@ -66,8 +51,7 @@ func (q *Queries) ClearCurrentTestcaseSet(ctx context.Context, problemID int64) 
 }
 
 const clearProblemTags = `-- name: ClearProblemTags :exec
-DELETE FROM problem_tag_links
-WHERE problem_id = $1
+DELETE FROM problem_tags WHERE problem_id = $1
 `
 
 func (q *Queries) ClearProblemTags(ctx context.Context, problemID int64) error {
@@ -75,87 +59,31 @@ func (q *Queries) ClearProblemTags(ctx context.Context, problemID int64) error {
 	return err
 }
 
-const completeProblemCheckRun = `-- name: CompleteProblemCheckRun :one
-UPDATE problem_check_runs
-SET status = 'completed',
-    summary = $1,
-    error_message = NULL,
-    finished_at = coalesce($2, finished_at, now()),
-    updated_at = now()
-WHERE id = $3
-  AND status IN ('queued', 'running')
-RETURNING id, problem_id, testcase_set_id, requested_by, status, summary, error_message, started_at, finished_at, created_at, updated_at, statement_id
-`
-
-type CompleteProblemCheckRunParams struct {
-	Summary    []byte             `db:"summary" json:"summary"`
-	FinishedAt pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
-	ID         int64              `db:"id" json:"id"`
-}
-
-func (q *Queries) CompleteProblemCheckRun(ctx context.Context, arg CompleteProblemCheckRunParams) (ProblemCheckRun, error) {
-	row := q.db.QueryRow(ctx, completeProblemCheckRun, arg.Summary, arg.FinishedAt, arg.ID)
-	var i ProblemCheckRun
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.TestcaseSetID,
-		&i.RequestedBy,
-		&i.Status,
-		&i.Summary,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.StatementID,
-	)
-	return i, err
-}
-
 const countProblems = `-- name: CountProblems :one
 SELECT count(*)::bigint
-FROM problems
-WHERE ($1::text IS NULL OR difficulty = $1::text)
-  AND ($2::text IS NULL OR status = $2::text)
-  AND ($3::text IS NULL OR visibility = $3::text)
-  AND (
-      $4::text IS NULL
-      OR EXISTS (
-          SELECT 1
-          FROM problem_tag_links ptl
-          JOIN problem_tags pt ON pt.id = ptl.tag_id
-          WHERE ptl.problem_id = problems.id
-            AND pt.slug = $4::text
-      )
-  )
-  AND (
-      $5::text IS NULL
-      OR title ILIKE '%' || $5::text || '%'
-      OR slug ILIKE '%' || $5::text || '%'
-  )
-  AND (
-      $6::text IS NULL
-      OR EXISTS (
-          SELECT 1
-          FROM users u
-          WHERE u.id = problems.owner_user_id
-            AND u.username ILIKE '%' || $6::text || '%'
-      )
-  )
-  AND ($7::bigint = 0 OR owner_user_id = $7::bigint)
-  AND (
-      $8::boolean
-      OR (status = 'published' AND visibility = 'public')
-      OR ($9::bigint > 0 AND owner_user_id = $9::bigint)
-  )
+FROM problems p
+WHERE ($1::smallint IS NULL OR p.difficulty = $1::smallint)
+  AND ($2::smallint IS NULL OR p.status = $2::smallint)
+  AND ($3::smallint IS NULL OR p.visibility = $3::smallint)
+  AND ($4::bigint IS NULL OR EXISTS (
+      SELECT 1 FROM problem_tags pt WHERE pt.problem_id = p.id AND pt.tag_id = $4::bigint
+  ))
+  AND ($5::text IS NULL OR p.title ILIKE '%' || $5::text || '%')
+  AND ($6::text IS NULL OR EXISTS (
+      SELECT 1 FROM users u WHERE u.id = p.owner_user_id AND u.username ILIKE '%' || $6::text || '%'
+  ))
+  AND ($7::bigint = 0 OR p.owner_user_id = $7::bigint)
+  AND ($8::boolean OR (p.deleted_at IS NULL AND (
+      (p.status = 3 AND p.visibility = 1)
+      OR ($9::bigint > 0 AND p.owner_user_id = $9::bigint)
+  )))
 `
 
 type CountProblemsParams struct {
-	Difficulty   pgtype.Text `db:"difficulty" json:"difficulty"`
-	Status       pgtype.Text `db:"status" json:"status"`
-	Visibility   pgtype.Text `db:"visibility" json:"visibility"`
-	Tag          pgtype.Text `db:"tag" json:"tag"`
+	Difficulty   pgtype.Int2 `db:"difficulty" json:"difficulty"`
+	Status       pgtype.Int2 `db:"status" json:"status"`
+	Visibility   pgtype.Int2 `db:"visibility" json:"visibility"`
+	TagID        pgtype.Int8 `db:"tag_id" json:"tag_id"`
 	Keyword      pgtype.Text `db:"keyword" json:"keyword"`
 	Owner        pgtype.Text `db:"owner" json:"owner"`
 	OwnerUserID  int64       `db:"owner_user_id" json:"owner_user_id"`
@@ -168,7 +96,7 @@ func (q *Queries) CountProblems(ctx context.Context, arg CountProblemsParams) (i
 		arg.Difficulty,
 		arg.Status,
 		arg.Visibility,
-		arg.Tag,
+		arg.TagID,
 		arg.Keyword,
 		arg.Owner,
 		arg.OwnerUserID,
@@ -181,42 +109,26 @@ func (q *Queries) CountProblems(ctx context.Context, arg CountProblemsParams) (i
 }
 
 const createProblem = `-- name: CreateProblem :one
-
-INSERT INTO problems (
-    owner_user_id,
-    title,
-    slug,
-    difficulty,
-    visibility,
-    status,
-    time_limit_ms,
-    memory_limit_kb
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8
-)
-RETURNING id, owner_user_id, title, slug, difficulty, visibility, status, time_limit_ms, memory_limit_kb, created_at, updated_at, published_at, archived_from_status
+INSERT INTO problems (owner_user_id, title, difficulty, visibility, time_limit_ms, memory_limit_kb)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING id, owner_user_id, title, difficulty, visibility, status, content, samples, source, time_limit_ms, memory_limit_kb, created_at, updated_at, deleted_at
 `
 
 type CreateProblemParams struct {
 	OwnerUserID   int64  `db:"owner_user_id" json:"owner_user_id"`
 	Title         string `db:"title" json:"title"`
-	Slug          string `db:"slug" json:"slug"`
-	Difficulty    string `db:"difficulty" json:"difficulty"`
-	Visibility    string `db:"visibility" json:"visibility"`
-	Status        string `db:"status" json:"status"`
+	Difficulty    int16  `db:"difficulty" json:"difficulty"`
+	Visibility    int16  `db:"visibility" json:"visibility"`
 	TimeLimitMs   int32  `db:"time_limit_ms" json:"time_limit_ms"`
 	MemoryLimitKb int32  `db:"memory_limit_kb" json:"memory_limit_kb"`
 }
 
-// Owner: WP3 Problem/Storage
 func (q *Queries) CreateProblem(ctx context.Context, arg CreateProblemParams) (Problem, error) {
 	row := q.db.QueryRow(ctx, createProblem,
 		arg.OwnerUserID,
 		arg.Title,
-		arg.Slug,
 		arg.Difficulty,
 		arg.Visibility,
-		arg.Status,
 		arg.TimeLimitMs,
 		arg.MemoryLimitKb,
 	)
@@ -225,574 +137,186 @@ func (q *Queries) CreateProblem(ctx context.Context, arg CreateProblemParams) (P
 		&i.ID,
 		&i.OwnerUserID,
 		&i.Title,
-		&i.Slug,
 		&i.Difficulty,
 		&i.Visibility,
 		&i.Status,
+		&i.Content,
+		&i.Samples,
+		&i.Source,
 		&i.TimeLimitMs,
 		&i.MemoryLimitKb,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.PublishedAt,
-		&i.ArchivedFromStatus,
+		&i.DeletedAt,
 	)
-	return i, err
-}
-
-const createProblemCheckFindings = `-- name: CreateProblemCheckFindings :many
-INSERT INTO problem_check_findings (
-    run_id,
-    severity,
-    code,
-    message,
-    case_index,
-    testcase_key,
-    details
-)
-SELECT
-    (f->>'run_id')::bigint,
-    f->>'severity',
-    f->>'code',
-    f->>'message',
-    nullif(f->>'case_index', '')::integer,
-    nullif(f->>'testcase_key', ''),
-    coalesce(f->'details', '{}'::jsonb)
-FROM jsonb_array_elements($1::jsonb) AS f
-RETURNING id, run_id, severity, code, message, case_index, testcase_key, details, created_at
-`
-
-func (q *Queries) CreateProblemCheckFindings(ctx context.Context, findings []byte) ([]ProblemCheckFinding, error) {
-	rows, err := q.db.Query(ctx, createProblemCheckFindings, findings)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ProblemCheckFinding
-	for rows.Next() {
-		var i ProblemCheckFinding
-		if err := rows.Scan(
-			&i.ID,
-			&i.RunID,
-			&i.Severity,
-			&i.Code,
-			&i.Message,
-			&i.CaseIndex,
-			&i.TestcaseKey,
-			&i.Details,
-			&i.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const createProblemCheckRun = `-- name: CreateProblemCheckRun :one
-INSERT INTO problem_check_runs (
-    problem_id,
-    statement_id,
-    testcase_set_id,
-    requested_by,
-    status,
-    summary
-) VALUES (
-    $1,
-    $2,
-    $3,
-    $4,
-    $5,
-    $6
-)
-RETURNING id, problem_id, testcase_set_id, requested_by, status, summary, error_message, started_at, finished_at, created_at, updated_at, statement_id
-`
-
-type CreateProblemCheckRunParams struct {
-	ProblemID     int64       `db:"problem_id" json:"problem_id"`
-	StatementID   pgtype.Int8 `db:"statement_id" json:"statement_id"`
-	TestcaseSetID pgtype.Int8 `db:"testcase_set_id" json:"testcase_set_id"`
-	RequestedBy   pgtype.Int8 `db:"requested_by" json:"requested_by"`
-	Status        string      `db:"status" json:"status"`
-	Summary       []byte      `db:"summary" json:"summary"`
-}
-
-func (q *Queries) CreateProblemCheckRun(ctx context.Context, arg CreateProblemCheckRunParams) (ProblemCheckRun, error) {
-	row := q.db.QueryRow(ctx, createProblemCheckRun,
-		arg.ProblemID,
-		arg.StatementID,
-		arg.TestcaseSetID,
-		arg.RequestedBy,
-		arg.Status,
-		arg.Summary,
-	)
-	var i ProblemCheckRun
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.TestcaseSetID,
-		&i.RequestedBy,
-		&i.Status,
-		&i.Summary,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.StatementID,
-	)
-	return i, err
-}
-
-const createProblemStatement = `-- name: CreateProblemStatement :one
-INSERT INTO problem_statements (
-    problem_id,
-    version,
-    title,
-    description,
-    input_description,
-    output_description,
-    samples,
-    hint,
-    source,
-    is_current
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
-)
-RETURNING id, problem_id, version, title, description, input_description, output_description, samples, hint, source, is_current, created_at
-`
-
-type CreateProblemStatementParams struct {
-	ProblemID         int64       `db:"problem_id" json:"problem_id"`
-	Version           int32       `db:"version" json:"version"`
-	Title             string      `db:"title" json:"title"`
-	Description       string      `db:"description" json:"description"`
-	InputDescription  pgtype.Text `db:"input_description" json:"input_description"`
-	OutputDescription pgtype.Text `db:"output_description" json:"output_description"`
-	Samples           []byte      `db:"samples" json:"samples"`
-	Hint              pgtype.Text `db:"hint" json:"hint"`
-	Source            pgtype.Text `db:"source" json:"source"`
-	IsCurrent         bool        `db:"is_current" json:"is_current"`
-}
-
-func (q *Queries) CreateProblemStatement(ctx context.Context, arg CreateProblemStatementParams) (ProblemStatement, error) {
-	row := q.db.QueryRow(ctx, createProblemStatement,
-		arg.ProblemID,
-		arg.Version,
-		arg.Title,
-		arg.Description,
-		arg.InputDescription,
-		arg.OutputDescription,
-		arg.Samples,
-		arg.Hint,
-		arg.Source,
-		arg.IsCurrent,
-	)
-	var i ProblemStatement
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.Version,
-		&i.Title,
-		&i.Description,
-		&i.InputDescription,
-		&i.OutputDescription,
-		&i.Samples,
-		&i.Hint,
-		&i.Source,
-		&i.IsCurrent,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const createProblemTag = `-- name: CreateProblemTag :one
-INSERT INTO problem_tags (name, slug)
-VALUES ($1, $2)
-ON CONFLICT (slug) DO UPDATE
-SET name = EXCLUDED.name
-RETURNING id, name, slug
-`
-
-type CreateProblemTagParams struct {
-	Name string `db:"name" json:"name"`
-	Slug string `db:"slug" json:"slug"`
-}
-
-func (q *Queries) CreateProblemTag(ctx context.Context, arg CreateProblemTagParams) (ProblemTag, error) {
-	row := q.db.QueryRow(ctx, createProblemTag, arg.Name, arg.Slug)
-	var i ProblemTag
-	err := row.Scan(&i.ID, &i.Name, &i.Slug)
 	return i, err
 }
 
 const createTestcaseSet = `-- name: CreateTestcaseSet :one
-INSERT INTO testcase_sets (
-    problem_id,
-    version,
-    storage_key,
-    checksum_sha256,
-    size_bytes,
-    case_count,
-    is_current,
-    created_by
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8
-)
-RETURNING id, problem_id, version, storage_key, checksum_sha256, size_bytes, case_count, is_current, created_by, created_at
+INSERT INTO test_case_sets (
+    problem_id, storage_key, checksum_sha256, size_bytes, case_count, is_current, uploaded_by_user_id
+) VALUES ($1, $2, $3, $4, $5, true, $6)
+RETURNING id, problem_id, storage_key, checksum_sha256, size_bytes, case_count, is_current, uploaded_by_user_id, uploaded_at
 `
 
 type CreateTestcaseSetParams struct {
-	ProblemID      int64  `db:"problem_id" json:"problem_id"`
-	Version        int32  `db:"version" json:"version"`
-	StorageKey     string `db:"storage_key" json:"storage_key"`
-	ChecksumSha256 string `db:"checksum_sha256" json:"checksum_sha256"`
-	SizeBytes      int64  `db:"size_bytes" json:"size_bytes"`
-	CaseCount      int32  `db:"case_count" json:"case_count"`
-	IsCurrent      bool   `db:"is_current" json:"is_current"`
-	CreatedBy      int64  `db:"created_by" json:"created_by"`
+	ProblemID        int64  `db:"problem_id" json:"problem_id"`
+	StorageKey       string `db:"storage_key" json:"storage_key"`
+	ChecksumSha256   string `db:"checksum_sha256" json:"checksum_sha256"`
+	SizeBytes        int64  `db:"size_bytes" json:"size_bytes"`
+	CaseCount        int32  `db:"case_count" json:"case_count"`
+	UploadedByUserID int64  `db:"uploaded_by_user_id" json:"uploaded_by_user_id"`
 }
 
-func (q *Queries) CreateTestcaseSet(ctx context.Context, arg CreateTestcaseSetParams) (TestcaseSet, error) {
+func (q *Queries) CreateTestcaseSet(ctx context.Context, arg CreateTestcaseSetParams) (TestCaseSet, error) {
 	row := q.db.QueryRow(ctx, createTestcaseSet,
 		arg.ProblemID,
-		arg.Version,
 		arg.StorageKey,
 		arg.ChecksumSha256,
 		arg.SizeBytes,
 		arg.CaseCount,
-		arg.IsCurrent,
-		arg.CreatedBy,
+		arg.UploadedByUserID,
 	)
-	var i TestcaseSet
+	var i TestCaseSet
 	err := row.Scan(
 		&i.ID,
 		&i.ProblemID,
-		&i.Version,
 		&i.StorageKey,
 		&i.ChecksumSha256,
 		&i.SizeBytes,
 		&i.CaseCount,
 		&i.IsCurrent,
-		&i.CreatedBy,
-		&i.CreatedAt,
+		&i.UploadedByUserID,
+		&i.UploadedAt,
 	)
 	return i, err
 }
 
-const failProblemCheckRun = `-- name: FailProblemCheckRun :one
-UPDATE problem_check_runs
-SET status = 'failed',
-    summary = $1,
-    error_message = $2,
-    finished_at = coalesce($3, finished_at, now()),
-    updated_at = now()
-WHERE id = $4
-  AND status IN ('queued', 'running')
-RETURNING id, problem_id, testcase_set_id, requested_by, status, summary, error_message, started_at, finished_at, created_at, updated_at, statement_id
+const ensureProblemTags = `-- name: EnsureProblemTags :exec
+INSERT INTO tags (name)
+SELECT n.name FROM unnest($1::text[]) AS n(name)
+ORDER BY lower(n.name)
+ON CONFLICT (lower(name)) DO NOTHING
 `
 
-type FailProblemCheckRunParams struct {
-	Summary      []byte             `db:"summary" json:"summary"`
-	ErrorMessage pgtype.Text        `db:"error_message" json:"error_message"`
-	FinishedAt   pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
-	ID           int64              `db:"id" json:"id"`
-}
-
-func (q *Queries) FailProblemCheckRun(ctx context.Context, arg FailProblemCheckRunParams) (ProblemCheckRun, error) {
-	row := q.db.QueryRow(ctx, failProblemCheckRun,
-		arg.Summary,
-		arg.ErrorMessage,
-		arg.FinishedAt,
-		arg.ID,
-	)
-	var i ProblemCheckRun
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.TestcaseSetID,
-		&i.RequestedBy,
-		&i.Status,
-		&i.Summary,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.StatementID,
-	)
-	return i, err
-}
-
-const getCurrentProblemStatement = `-- name: GetCurrentProblemStatement :one
-SELECT id, problem_id, version, title, description, input_description, output_description, samples, hint, source, is_current, created_at
-FROM problem_statements
-WHERE problem_id = $1
-  AND is_current = true
-`
-
-func (q *Queries) GetCurrentProblemStatement(ctx context.Context, problemID int64) (ProblemStatement, error) {
-	row := q.db.QueryRow(ctx, getCurrentProblemStatement, problemID)
-	var i ProblemStatement
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.Version,
-		&i.Title,
-		&i.Description,
-		&i.InputDescription,
-		&i.OutputDescription,
-		&i.Samples,
-		&i.Hint,
-		&i.Source,
-		&i.IsCurrent,
-		&i.CreatedAt,
-	)
-	return i, err
+// Insert in a common order. A second statement sees concurrent winners under
+// READ COMMITTED without rewriting their original spelling.
+func (q *Queries) EnsureProblemTags(ctx context.Context, names []string) error {
+	_, err := q.db.Exec(ctx, ensureProblemTags, names)
+	return err
 }
 
 const getCurrentTestcaseSet = `-- name: GetCurrentTestcaseSet :one
-SELECT id, problem_id, version, storage_key, checksum_sha256, size_bytes, case_count, is_current, created_by, created_at
-FROM testcase_sets
+SELECT id, problem_id, storage_key, checksum_sha256, size_bytes, case_count, is_current, uploaded_by_user_id, uploaded_at FROM test_case_sets
 WHERE problem_id = $1
   AND is_current = true
 `
 
-func (q *Queries) GetCurrentTestcaseSet(ctx context.Context, problemID int64) (TestcaseSet, error) {
+func (q *Queries) GetCurrentTestcaseSet(ctx context.Context, problemID int64) (TestCaseSet, error) {
 	row := q.db.QueryRow(ctx, getCurrentTestcaseSet, problemID)
-	var i TestcaseSet
+	var i TestCaseSet
 	err := row.Scan(
 		&i.ID,
 		&i.ProblemID,
-		&i.Version,
 		&i.StorageKey,
 		&i.ChecksumSha256,
 		&i.SizeBytes,
 		&i.CaseCount,
 		&i.IsCurrent,
-		&i.CreatedBy,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const getLatestCompletedProblemCheckRun = `-- name: GetLatestCompletedProblemCheckRun :one
-SELECT id, problem_id, testcase_set_id, requested_by, status, summary, error_message, started_at, finished_at, created_at, updated_at, statement_id
-FROM problem_check_runs
-WHERE problem_id = $1
-  AND statement_id = $2
-  AND testcase_set_id = $3
-  AND status = 'completed'
-ORDER BY finished_at DESC NULLS LAST, id DESC
-LIMIT 1
-`
-
-type GetLatestCompletedProblemCheckRunParams struct {
-	ProblemID     int64       `db:"problem_id" json:"problem_id"`
-	StatementID   pgtype.Int8 `db:"statement_id" json:"statement_id"`
-	TestcaseSetID pgtype.Int8 `db:"testcase_set_id" json:"testcase_set_id"`
-}
-
-func (q *Queries) GetLatestCompletedProblemCheckRun(ctx context.Context, arg GetLatestCompletedProblemCheckRunParams) (ProblemCheckRun, error) {
-	row := q.db.QueryRow(ctx, getLatestCompletedProblemCheckRun, arg.ProblemID, arg.StatementID, arg.TestcaseSetID)
-	var i ProblemCheckRun
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.TestcaseSetID,
-		&i.RequestedBy,
-		&i.Status,
-		&i.Summary,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.StatementID,
+		&i.UploadedByUserID,
+		&i.UploadedAt,
 	)
 	return i, err
 }
 
 const getProblemByID = `-- name: GetProblemByID :one
-SELECT
-    p.id, p.owner_user_id, p.title, p.slug, p.difficulty, p.visibility, p.status, p.time_limit_ms, p.memory_limit_kb, p.created_at, p.updated_at, p.published_at, p.archived_from_status,
-    coalesce(ps.id, 0)::bigint AS current_statement_id,
-    coalesce(ts.id, 0)::bigint AS current_testcase_set_id
+SELECT p.id, p.owner_user_id, p.title, p.difficulty, p.visibility, p.status, p.content, p.samples, p.source, p.time_limit_ms, p.memory_limit_kb, p.created_at, p.updated_at, p.deleted_at,
+       coalesce(ts.id, 0)::bigint AS current_testcase_set_id,
+       coalesce(review.submit_id, 0)::bigint AS pending_review_id
 FROM problems p
-LEFT JOIN problem_statements ps ON ps.problem_id = p.id AND ps.is_current = true
-LEFT JOIN testcase_sets ts ON ts.problem_id = p.id AND ts.is_current = true
+LEFT JOIN test_case_sets ts ON ts.problem_id = p.id AND ts.is_current
+LEFT JOIN LATERAL (
+    SELECT CASE WHEN e.action = 1 THEN e.id ELSE 0 END AS submit_id
+    FROM problem_review_events e
+    WHERE e.problem_id = p.id
+    ORDER BY e.created_at DESC, e.id DESC
+    LIMIT 1
+) review ON p.status = 1
 WHERE p.id = $1
 `
 
 type GetProblemByIDRow struct {
-	ID                   int64              `db:"id" json:"id"`
-	OwnerUserID          int64              `db:"owner_user_id" json:"owner_user_id"`
-	Title                string             `db:"title" json:"title"`
-	Slug                 string             `db:"slug" json:"slug"`
-	Difficulty           string             `db:"difficulty" json:"difficulty"`
-	Visibility           string             `db:"visibility" json:"visibility"`
-	Status               string             `db:"status" json:"status"`
-	TimeLimitMs          int32              `db:"time_limit_ms" json:"time_limit_ms"`
-	MemoryLimitKb        int32              `db:"memory_limit_kb" json:"memory_limit_kb"`
-	CreatedAt            pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt            pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-	PublishedAt          pgtype.Timestamptz `db:"published_at" json:"published_at"`
-	ArchivedFromStatus   pgtype.Text        `db:"archived_from_status" json:"archived_from_status"`
-	CurrentStatementID   int64              `db:"current_statement_id" json:"current_statement_id"`
-	CurrentTestcaseSetID int64              `db:"current_testcase_set_id" json:"current_testcase_set_id"`
+	Problem              Problem `db:"problem" json:"problem"`
+	CurrentTestcaseSetID int64   `db:"current_testcase_set_id" json:"current_testcase_set_id"`
+	PendingReviewID      int64   `db:"pending_review_id" json:"pending_review_id"`
 }
 
+// Read content, current package and review identity from the same snapshot.
 func (q *Queries) GetProblemByID(ctx context.Context, id int64) (GetProblemByIDRow, error) {
 	row := q.db.QueryRow(ctx, getProblemByID, id)
 	var i GetProblemByIDRow
 	err := row.Scan(
-		&i.ID,
-		&i.OwnerUserID,
-		&i.Title,
-		&i.Slug,
-		&i.Difficulty,
-		&i.Visibility,
-		&i.Status,
-		&i.TimeLimitMs,
-		&i.MemoryLimitKb,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.PublishedAt,
-		&i.ArchivedFromStatus,
-		&i.CurrentStatementID,
+		&i.Problem.ID,
+		&i.Problem.OwnerUserID,
+		&i.Problem.Title,
+		&i.Problem.Difficulty,
+		&i.Problem.Visibility,
+		&i.Problem.Status,
+		&i.Problem.Content,
+		&i.Problem.Samples,
+		&i.Problem.Source,
+		&i.Problem.TimeLimitMs,
+		&i.Problem.MemoryLimitKb,
+		&i.Problem.CreatedAt,
+		&i.Problem.UpdatedAt,
+		&i.Problem.DeletedAt,
 		&i.CurrentTestcaseSetID,
-	)
-	return i, err
-}
-
-const getProblemBySlug = `-- name: GetProblemBySlug :one
-SELECT
-    p.id, p.owner_user_id, p.title, p.slug, p.difficulty, p.visibility, p.status, p.time_limit_ms, p.memory_limit_kb, p.created_at, p.updated_at, p.published_at, p.archived_from_status,
-    coalesce(ps.id, 0)::bigint AS current_statement_id,
-    coalesce(ts.id, 0)::bigint AS current_testcase_set_id
-FROM problems p
-LEFT JOIN problem_statements ps ON ps.problem_id = p.id AND ps.is_current = true
-LEFT JOIN testcase_sets ts ON ts.problem_id = p.id AND ts.is_current = true
-WHERE p.slug = $1
-`
-
-type GetProblemBySlugRow struct {
-	ID                   int64              `db:"id" json:"id"`
-	OwnerUserID          int64              `db:"owner_user_id" json:"owner_user_id"`
-	Title                string             `db:"title" json:"title"`
-	Slug                 string             `db:"slug" json:"slug"`
-	Difficulty           string             `db:"difficulty" json:"difficulty"`
-	Visibility           string             `db:"visibility" json:"visibility"`
-	Status               string             `db:"status" json:"status"`
-	TimeLimitMs          int32              `db:"time_limit_ms" json:"time_limit_ms"`
-	MemoryLimitKb        int32              `db:"memory_limit_kb" json:"memory_limit_kb"`
-	CreatedAt            pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt            pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-	PublishedAt          pgtype.Timestamptz `db:"published_at" json:"published_at"`
-	ArchivedFromStatus   pgtype.Text        `db:"archived_from_status" json:"archived_from_status"`
-	CurrentStatementID   int64              `db:"current_statement_id" json:"current_statement_id"`
-	CurrentTestcaseSetID int64              `db:"current_testcase_set_id" json:"current_testcase_set_id"`
-}
-
-func (q *Queries) GetProblemBySlug(ctx context.Context, slug string) (GetProblemBySlugRow, error) {
-	row := q.db.QueryRow(ctx, getProblemBySlug, slug)
-	var i GetProblemBySlugRow
-	err := row.Scan(
-		&i.ID,
-		&i.OwnerUserID,
-		&i.Title,
-		&i.Slug,
-		&i.Difficulty,
-		&i.Visibility,
-		&i.Status,
-		&i.TimeLimitMs,
-		&i.MemoryLimitKb,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.PublishedAt,
-		&i.ArchivedFromStatus,
-		&i.CurrentStatementID,
-		&i.CurrentTestcaseSetID,
-	)
-	return i, err
-}
-
-const getProblemCheckFindingByID = `-- name: GetProblemCheckFindingByID :one
-SELECT id, run_id, severity, code, message, case_index, testcase_key, details, created_at
-FROM problem_check_findings
-WHERE id = $1
-`
-
-func (q *Queries) GetProblemCheckFindingByID(ctx context.Context, id int64) (ProblemCheckFinding, error) {
-	row := q.db.QueryRow(ctx, getProblemCheckFindingByID, id)
-	var i ProblemCheckFinding
-	err := row.Scan(
-		&i.ID,
-		&i.RunID,
-		&i.Severity,
-		&i.Code,
-		&i.Message,
-		&i.CaseIndex,
-		&i.TestcaseKey,
-		&i.Details,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const getProblemCheckRunByID = `-- name: GetProblemCheckRunByID :one
-SELECT id, problem_id, testcase_set_id, requested_by, status, summary, error_message, started_at, finished_at, created_at, updated_at, statement_id
-FROM problem_check_runs
-WHERE id = $1
-`
-
-func (q *Queries) GetProblemCheckRunByID(ctx context.Context, id int64) (ProblemCheckRun, error) {
-	row := q.db.QueryRow(ctx, getProblemCheckRunByID, id)
-	var i ProblemCheckRun
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.TestcaseSetID,
-		&i.RequestedBy,
-		&i.Status,
-		&i.Summary,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.StatementID,
+		&i.PendingReviewID,
 	)
 	return i, err
 }
 
 const getProblemStats = `-- name: GetProblemStats :one
-SELECT
-    p.id AS problem_id,
-    coalesce(sum(status_counts.count), 0)::bigint AS total_submissions,
-    coalesce(sum(status_counts.count) FILTER (WHERE status_counts.status = 'accepted'), 0)::bigint AS accepted_submissions,
-    coalesce(jsonb_object_agg(status_counts.status, status_counts.count) FILTER (WHERE status_counts.status IS NOT NULL), '{}'::jsonb) AS status_counts
+SELECT p.id AS problem_id,
+       coalesce(sum(status_counts.count), 0)::bigint AS total_submissions,
+       coalesce(sum(status_counts.count) FILTER (WHERE status_counts.status = 'accepted'), 0)::bigint AS accepted_submissions,
+       coalesce(jsonb_object_agg(status_counts.status, status_counts.count)
+           FILTER (WHERE status_counts.status IS NOT NULL), '{}'::jsonb)::jsonb AS status_counts
 FROM problems p
 LEFT JOIN (
-    SELECT CASE WHEN s.status = 'judged' THEN a.status ELSE s.status END AS status, count(*)::bigint AS count
+    SELECT CASE result.verdict
+               WHEN 1 THEN 'accepted' WHEN 2 THEN 'wrong_answer'
+               WHEN 3 THEN 'compile_error' WHEN 4 THEN 'runtime_error'
+               WHEN 5 THEN 'time_limit' WHEN 6 THEN 'memory_limit' WHEN 7 THEN 'output_limit'
+               ELSE CASE latest.status
+                   WHEN 0 THEN 'queued' WHEN 1 THEN 'running' WHEN 2 THEN 'running'
+                   WHEN 5 THEN 'canceled' ELSE 'system_error' END
+           END AS status, count(*)::bigint AS count
     FROM submissions s
-    LEFT JOIN judge_attempts a ON a.id = s.effective_attempt_id
+    LEFT JOIN LATERAL (
+        SELECT a.verdict FROM judge_attempts a
+        WHERE a.submission_id = s.id AND a.status = 3 AND a.finished_at <= now()
+        ORDER BY a.finished_at DESC, a.id DESC LIMIT 1
+    ) result ON true
+    LEFT JOIN LATERAL (
+        SELECT a.status FROM judge_attempts a
+        WHERE a.submission_id = s.id ORDER BY a.id DESC LIMIT 1
+    ) latest ON result.verdict IS NULL
     WHERE s.problem_id = $1
-    GROUP BY CASE WHEN s.status = 'judged' THEN a.status ELSE s.status END
+    GROUP BY 1
 ) status_counts ON true
 WHERE p.id = $1
 GROUP BY p.id
 `
 
 type GetProblemStatsRow struct {
-	ProblemID           int64       `db:"problem_id" json:"problem_id"`
-	TotalSubmissions    int64       `db:"total_submissions" json:"total_submissions"`
-	AcceptedSubmissions int64       `db:"accepted_submissions" json:"accepted_submissions"`
-	StatusCounts        interface{} `db:"status_counts" json:"status_counts"`
+	ProblemID           int64  `db:"problem_id" json:"problem_id"`
+	TotalSubmissions    int64  `db:"total_submissions" json:"total_submissions"`
+	AcceptedSubmissions int64  `db:"accepted_submissions" json:"accepted_submissions"`
+	StatusCounts        []byte `db:"status_counts" json:"status_counts"`
 }
 
+// An unfinished or failed rejudge never displaces an effective verdict.
 func (q *Queries) GetProblemStats(ctx context.Context, problemID int64) (GetProblemStatsRow, error) {
 	row := q.db.QueryRow(ctx, getProblemStats, problemID)
 	var i GetProblemStatsRow
@@ -805,125 +329,53 @@ func (q *Queries) GetProblemStats(ctx context.Context, problemID int64) (GetProb
 	return i, err
 }
 
-const linkProblemTag = `-- name: LinkProblemTag :exec
-INSERT INTO problem_tag_links (problem_id, tag_id)
-VALUES ($1, $2)
-ON CONFLICT DO NOTHING
+const linkProblemTags = `-- name: LinkProblemTags :exec
+INSERT INTO problem_tags (problem_id, tag_id)
+SELECT $1, t.id
+FROM tags t
+WHERE lower(t.name) IN (
+    SELECT lower(n.name) FROM unnest($2::text[]) AS n(name)
+)
 `
 
-type LinkProblemTagParams struct {
-	ProblemID int64 `db:"problem_id" json:"problem_id"`
-	TagID     int64 `db:"tag_id" json:"tag_id"`
+type LinkProblemTagsParams struct {
+	ProblemID int64    `db:"problem_id" json:"problem_id"`
+	Names     []string `db:"names" json:"names"`
 }
 
-func (q *Queries) LinkProblemTag(ctx context.Context, arg LinkProblemTagParams) error {
-	_, err := q.db.Exec(ctx, linkProblemTag, arg.ProblemID, arg.TagID)
+func (q *Queries) LinkProblemTags(ctx context.Context, arg LinkProblemTagsParams) error {
+	_, err := q.db.Exec(ctx, linkProblemTags, arg.ProblemID, arg.Names)
 	return err
 }
 
-const listProblemCheckFindingsByRunID = `-- name: ListProblemCheckFindingsByRunID :many
-SELECT id, run_id, severity, code, message, case_index, testcase_key, details, created_at
-FROM problem_check_findings
-WHERE run_id = $1
-ORDER BY id
-`
-
-func (q *Queries) ListProblemCheckFindingsByRunID(ctx context.Context, runID int64) ([]ProblemCheckFinding, error) {
-	rows, err := q.db.Query(ctx, listProblemCheckFindingsByRunID, runID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ProblemCheckFinding
-	for rows.Next() {
-		var i ProblemCheckFinding
-		if err := rows.Scan(
-			&i.ID,
-			&i.RunID,
-			&i.Severity,
-			&i.Code,
-			&i.Message,
-			&i.CaseIndex,
-			&i.TestcaseKey,
-			&i.Details,
-			&i.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listProblemCheckRunsByProblemID = `-- name: ListProblemCheckRunsByProblemID :many
-SELECT id, problem_id, testcase_set_id, requested_by, status, summary, error_message, started_at, finished_at, created_at, updated_at, statement_id
-FROM problem_check_runs
-WHERE problem_id = $1
-ORDER BY created_at DESC, id DESC
-LIMIT $3 OFFSET $2
-`
-
-type ListProblemCheckRunsByProblemIDParams struct {
-	ProblemID int64 `db:"problem_id" json:"problem_id"`
-	Offset    int32 `db:"offset" json:"offset"`
-	Limit     int32 `db:"limit" json:"limit"`
-}
-
-func (q *Queries) ListProblemCheckRunsByProblemID(ctx context.Context, arg ListProblemCheckRunsByProblemIDParams) ([]ProblemCheckRun, error) {
-	rows, err := q.db.Query(ctx, listProblemCheckRunsByProblemID, arg.ProblemID, arg.Offset, arg.Limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ProblemCheckRun
-	for rows.Next() {
-		var i ProblemCheckRun
-		if err := rows.Scan(
-			&i.ID,
-			&i.ProblemID,
-			&i.TestcaseSetID,
-			&i.RequestedBy,
-			&i.Status,
-			&i.Summary,
-			&i.ErrorMessage,
-			&i.StartedAt,
-			&i.FinishedAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.StatementID,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const listProblemSubmissionCounts = `-- name: ListProblemSubmissionCounts :many
-SELECT
-    s.problem_id,
-    count(*)::bigint AS submission_count,
-    count(*) FILTER (WHERE s.status = 'judged' AND a.status = 'accepted')::bigint AS accepted_count
-FROM submissions s
-LEFT JOIN judge_attempts a ON a.id = s.effective_attempt_id
-WHERE s.problem_id = ANY($1::bigint[])
-GROUP BY s.problem_id
+SELECT p.id AS problem_id, publication.created_at AS published_at,
+       count(s.id)::bigint AS submission_count,
+       count(*) FILTER (WHERE result.verdict = 1)::bigint AS accepted_count
+FROM problems p
+LEFT JOIN LATERAL (
+    SELECT e.created_at FROM problem_review_events e
+    WHERE e.problem_id = p.id AND e.action = 3
+    ORDER BY e.created_at, e.id LIMIT 1
+) publication ON true
+LEFT JOIN submissions s ON s.problem_id = p.id
+LEFT JOIN LATERAL (
+    SELECT a.verdict FROM judge_attempts a
+    WHERE a.submission_id = s.id AND a.status = 3 AND a.finished_at <= now()
+    ORDER BY a.finished_at DESC, a.id DESC LIMIT 1
+) result ON true
+WHERE p.id = ANY($1::bigint[])
+GROUP BY p.id, publication.created_at
 `
 
 type ListProblemSubmissionCountsRow struct {
-	ProblemID       int64 `db:"problem_id" json:"problem_id"`
-	SubmissionCount int64 `db:"submission_count" json:"submission_count"`
-	AcceptedCount   int64 `db:"accepted_count" json:"accepted_count"`
+	ProblemID       int64              `db:"problem_id" json:"problem_id"`
+	PublishedAt     pgtype.Timestamptz `db:"published_at" json:"published_at"`
+	SubmissionCount int64              `db:"submission_count" json:"submission_count"`
+	AcceptedCount   int64              `db:"accepted_count" json:"accepted_count"`
 }
 
-// Batched submission counts for a page of problems, so a list view never
-// issues one stats query per row.
+// Batch counts and first publication for the current page only.
 func (q *Queries) ListProblemSubmissionCounts(ctx context.Context, problemIds []int64) ([]ListProblemSubmissionCountsRow, error) {
 	rows, err := q.db.Query(ctx, listProblemSubmissionCounts, problemIds)
 	if err != nil {
@@ -933,35 +385,12 @@ func (q *Queries) ListProblemSubmissionCounts(ctx context.Context, problemIds []
 	var items []ListProblemSubmissionCountsRow
 	for rows.Next() {
 		var i ListProblemSubmissionCountsRow
-		if err := rows.Scan(&i.ProblemID, &i.SubmissionCount, &i.AcceptedCount); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listProblemTags = `-- name: ListProblemTags :many
-SELECT pt.id, pt.name, pt.slug
-FROM problem_tags pt
-JOIN problem_tag_links ptl ON ptl.tag_id = pt.id
-WHERE ptl.problem_id = $1
-ORDER BY pt.name
-`
-
-func (q *Queries) ListProblemTags(ctx context.Context, problemID int64) ([]ProblemTag, error) {
-	rows, err := q.db.Query(ctx, listProblemTags, problemID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ProblemTag
-	for rows.Next() {
-		var i ProblemTag
-		if err := rows.Scan(&i.ID, &i.Name, &i.Slug); err != nil {
+		if err := rows.Scan(
+			&i.ProblemID,
+			&i.PublishedAt,
+			&i.SubmissionCount,
+			&i.AcceptedCount,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -973,18 +402,17 @@ func (q *Queries) ListProblemTags(ctx context.Context, problemID int64) ([]Probl
 }
 
 const listProblemTagsByProblemIDs = `-- name: ListProblemTagsByProblemIDs :many
-SELECT ptl.problem_id, pt.id, pt.name, pt.slug
-FROM problem_tag_links ptl
-JOIN problem_tags pt ON pt.id = ptl.tag_id
-WHERE ptl.problem_id = ANY($1::bigint[])
-ORDER BY ptl.problem_id, pt.name
+SELECT pt.problem_id, t.id, t.name
+FROM problem_tags pt
+JOIN tags t ON t.id = pt.tag_id
+WHERE pt.problem_id = ANY($1::bigint[])
+ORDER BY pt.problem_id, t.name, t.id
 `
 
 type ListProblemTagsByProblemIDsRow struct {
 	ProblemID int64  `db:"problem_id" json:"problem_id"`
 	ID        int64  `db:"id" json:"id"`
 	Name      string `db:"name" json:"name"`
-	Slug      string `db:"slug" json:"slug"`
 }
 
 func (q *Queries) ListProblemTagsByProblemIDs(ctx context.Context, problemIds []int64) ([]ListProblemTagsByProblemIDsRow, error) {
@@ -996,12 +424,7 @@ func (q *Queries) ListProblemTagsByProblemIDs(ctx context.Context, problemIds []
 	var items []ListProblemTagsByProblemIDsRow
 	for rows.Next() {
 		var i ListProblemTagsByProblemIDsRow
-		if err := rows.Scan(
-			&i.ProblemID,
-			&i.ID,
-			&i.Name,
-			&i.Slug,
-		); err != nil {
+		if err := rows.Scan(&i.ProblemID, &i.ID, &i.Name); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -1013,55 +436,33 @@ func (q *Queries) ListProblemTagsByProblemIDs(ctx context.Context, problemIds []
 }
 
 const listProblems = `-- name: ListProblems :many
-SELECT
-    p.id, p.owner_user_id, p.title, p.slug, p.difficulty, p.visibility, p.status, p.time_limit_ms, p.memory_limit_kb, p.created_at, p.updated_at, p.published_at, p.archived_from_status,
-    coalesce(ps.id, 0)::bigint AS current_statement_id,
-    coalesce(ts.id, 0)::bigint AS current_testcase_set_id
+SELECT p.id, p.owner_user_id, p.title, p.difficulty, p.visibility, p.status,
+       p.time_limit_ms, p.memory_limit_kb, p.created_at, p.updated_at, p.deleted_at
 FROM problems p
-LEFT JOIN problem_statements ps ON ps.problem_id = p.id AND ps.is_current = true
-LEFT JOIN testcase_sets ts ON ts.problem_id = p.id AND ts.is_current = true
-WHERE ($1::text IS NULL OR p.difficulty = $1::text)
-  AND ($2::text IS NULL OR p.status = $2::text)
-  AND ($3::text IS NULL OR p.visibility = $3::text)
-  AND (
-      $4::text IS NULL
-      OR EXISTS (
-          SELECT 1
-          FROM problem_tag_links ptl
-          JOIN problem_tags pt ON pt.id = ptl.tag_id
-          WHERE ptl.problem_id = p.id
-            AND pt.slug = $4::text
-      )
-  )
-  AND (
-      $5::text IS NULL
-      OR p.title ILIKE '%' || $5::text || '%'
-      OR p.slug ILIKE '%' || $5::text || '%'
-  )
-  AND (
-      $6::text IS NULL
-      OR EXISTS (
-          SELECT 1
-          FROM users u
-          WHERE u.id = p.owner_user_id
-            AND u.username ILIKE '%' || $6::text || '%'
-      )
-  )
+WHERE ($1::smallint IS NULL OR p.difficulty = $1::smallint)
+  AND ($2::smallint IS NULL OR p.status = $2::smallint)
+  AND ($3::smallint IS NULL OR p.visibility = $3::smallint)
+  AND ($4::bigint IS NULL OR EXISTS (
+      SELECT 1 FROM problem_tags pt WHERE pt.problem_id = p.id AND pt.tag_id = $4::bigint
+  ))
+  AND ($5::text IS NULL OR p.title ILIKE '%' || $5::text || '%')
+  AND ($6::text IS NULL OR EXISTS (
+      SELECT 1 FROM users u WHERE u.id = p.owner_user_id AND u.username ILIKE '%' || $6::text || '%'
+  ))
   AND ($7::bigint = 0 OR p.owner_user_id = $7::bigint)
-  AND (
-      $8::boolean
-      OR (p.status = 'published' AND p.visibility = 'public')
+  AND ($8::boolean OR (p.deleted_at IS NULL AND (
+      (p.status = 3 AND p.visibility = 1)
       OR ($9::bigint > 0 AND p.owner_user_id = $9::bigint)
-  )
+  )))
 ORDER BY p.created_at DESC, p.id DESC
 LIMIT $11 OFFSET $10
 `
 
 type ListProblemsParams struct {
-	Difficulty   pgtype.Text `db:"difficulty" json:"difficulty"`
-	Status       pgtype.Text `db:"status" json:"status"`
-	Visibility   pgtype.Text `db:"visibility" json:"visibility"`
-	Tag          pgtype.Text `db:"tag" json:"tag"`
+	Difficulty   pgtype.Int2 `db:"difficulty" json:"difficulty"`
+	Status       pgtype.Int2 `db:"status" json:"status"`
+	Visibility   pgtype.Int2 `db:"visibility" json:"visibility"`
+	TagID        pgtype.Int8 `db:"tag_id" json:"tag_id"`
 	Keyword      pgtype.Text `db:"keyword" json:"keyword"`
 	Owner        pgtype.Text `db:"owner" json:"owner"`
 	OwnerUserID  int64       `db:"owner_user_id" json:"owner_user_id"`
@@ -1072,21 +473,17 @@ type ListProblemsParams struct {
 }
 
 type ListProblemsRow struct {
-	ID                   int64              `db:"id" json:"id"`
-	OwnerUserID          int64              `db:"owner_user_id" json:"owner_user_id"`
-	Title                string             `db:"title" json:"title"`
-	Slug                 string             `db:"slug" json:"slug"`
-	Difficulty           string             `db:"difficulty" json:"difficulty"`
-	Visibility           string             `db:"visibility" json:"visibility"`
-	Status               string             `db:"status" json:"status"`
-	TimeLimitMs          int32              `db:"time_limit_ms" json:"time_limit_ms"`
-	MemoryLimitKb        int32              `db:"memory_limit_kb" json:"memory_limit_kb"`
-	CreatedAt            pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt            pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-	PublishedAt          pgtype.Timestamptz `db:"published_at" json:"published_at"`
-	ArchivedFromStatus   pgtype.Text        `db:"archived_from_status" json:"archived_from_status"`
-	CurrentStatementID   int64              `db:"current_statement_id" json:"current_statement_id"`
-	CurrentTestcaseSetID int64              `db:"current_testcase_set_id" json:"current_testcase_set_id"`
+	ID            int64              `db:"id" json:"id"`
+	OwnerUserID   int64              `db:"owner_user_id" json:"owner_user_id"`
+	Title         string             `db:"title" json:"title"`
+	Difficulty    int16              `db:"difficulty" json:"difficulty"`
+	Visibility    int16              `db:"visibility" json:"visibility"`
+	Status        int16              `db:"status" json:"status"`
+	TimeLimitMs   int32              `db:"time_limit_ms" json:"time_limit_ms"`
+	MemoryLimitKb int32              `db:"memory_limit_kb" json:"memory_limit_kb"`
+	CreatedAt     pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	UpdatedAt     pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	DeletedAt     pgtype.Timestamptz `db:"deleted_at" json:"deleted_at"`
 }
 
 func (q *Queries) ListProblems(ctx context.Context, arg ListProblemsParams) ([]ListProblemsRow, error) {
@@ -1094,7 +491,7 @@ func (q *Queries) ListProblems(ctx context.Context, arg ListProblemsParams) ([]L
 		arg.Difficulty,
 		arg.Status,
 		arg.Visibility,
-		arg.Tag,
+		arg.TagID,
 		arg.Keyword,
 		arg.Owner,
 		arg.OwnerUserID,
@@ -1114,7 +511,6 @@ func (q *Queries) ListProblems(ctx context.Context, arg ListProblemsParams) ([]L
 			&i.ID,
 			&i.OwnerUserID,
 			&i.Title,
-			&i.Slug,
 			&i.Difficulty,
 			&i.Visibility,
 			&i.Status,
@@ -1122,10 +518,7 @@ func (q *Queries) ListProblems(ctx context.Context, arg ListProblemsParams) ([]L
 			&i.MemoryLimitKb,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.PublishedAt,
-			&i.ArchivedFromStatus,
-			&i.CurrentStatementID,
-			&i.CurrentTestcaseSetID,
+			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1138,92 +531,36 @@ func (q *Queries) ListProblems(ctx context.Context, arg ListProblemsParams) ([]L
 }
 
 const lockProblemForUpdate = `-- name: LockProblemForUpdate :one
-SELECT
-    p.id, p.owner_user_id, p.title, p.slug, p.difficulty, p.visibility, p.status, p.time_limit_ms, p.memory_limit_kb, p.created_at, p.updated_at, p.published_at, p.archived_from_status,
-    coalesce(ps.id, 0)::bigint AS current_statement_id,
-    coalesce(ts.id, 0)::bigint AS current_testcase_set_id
-FROM problems p
-LEFT JOIN problem_statements ps ON ps.problem_id = p.id AND ps.is_current = true
-LEFT JOIN testcase_sets ts ON ts.problem_id = p.id AND ts.is_current = true
-WHERE p.id = $1
-FOR UPDATE OF p
+SELECT id, owner_user_id, title, difficulty, visibility, status, content, samples, source, time_limit_ms, memory_limit_kb, created_at, updated_at, deleted_at FROM problems WHERE id = $1 FOR UPDATE
 `
 
-type LockProblemForUpdateRow struct {
-	ID                   int64              `db:"id" json:"id"`
-	OwnerUserID          int64              `db:"owner_user_id" json:"owner_user_id"`
-	Title                string             `db:"title" json:"title"`
-	Slug                 string             `db:"slug" json:"slug"`
-	Difficulty           string             `db:"difficulty" json:"difficulty"`
-	Visibility           string             `db:"visibility" json:"visibility"`
-	Status               string             `db:"status" json:"status"`
-	TimeLimitMs          int32              `db:"time_limit_ms" json:"time_limit_ms"`
-	MemoryLimitKb        int32              `db:"memory_limit_kb" json:"memory_limit_kb"`
-	CreatedAt            pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt            pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-	PublishedAt          pgtype.Timestamptz `db:"published_at" json:"published_at"`
-	ArchivedFromStatus   pgtype.Text        `db:"archived_from_status" json:"archived_from_status"`
-	CurrentStatementID   int64              `db:"current_statement_id" json:"current_statement_id"`
-	CurrentTestcaseSetID int64              `db:"current_testcase_set_id" json:"current_testcase_set_id"`
-}
-
-func (q *Queries) LockProblemForUpdate(ctx context.Context, id int64) (LockProblemForUpdateRow, error) {
+func (q *Queries) LockProblemForUpdate(ctx context.Context, id int64) (Problem, error) {
 	row := q.db.QueryRow(ctx, lockProblemForUpdate, id)
-	var i LockProblemForUpdateRow
+	var i Problem
 	err := row.Scan(
 		&i.ID,
 		&i.OwnerUserID,
 		&i.Title,
-		&i.Slug,
 		&i.Difficulty,
 		&i.Visibility,
 		&i.Status,
+		&i.Content,
+		&i.Samples,
+		&i.Source,
 		&i.TimeLimitMs,
 		&i.MemoryLimitKb,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.PublishedAt,
-		&i.ArchivedFromStatus,
-		&i.CurrentStatementID,
-		&i.CurrentTestcaseSetID,
+		&i.DeletedAt,
 	)
 	return i, err
 }
 
-const nextProblemStatementVersion = `-- name: NextProblemStatementVersion :one
-SELECT coalesce(max(version), 0)::integer + 1 AS next_version
-FROM problem_statements
-WHERE problem_id = $1
-`
-
-func (q *Queries) NextProblemStatementVersion(ctx context.Context, problemID int64) (int32, error) {
-	row := q.db.QueryRow(ctx, nextProblemStatementVersion, problemID)
-	var next_version int32
-	err := row.Scan(&next_version)
-	return next_version, err
-}
-
-const nextTestcaseSetVersion = `-- name: NextTestcaseSetVersion :one
-SELECT coalesce(max(version), 0)::integer + 1 AS next_version
-FROM testcase_sets
-WHERE problem_id = $1
-`
-
-func (q *Queries) NextTestcaseSetVersion(ctx context.Context, problemID int64) (int32, error) {
-	row := q.db.QueryRow(ctx, nextTestcaseSetVersion, problemID)
-	var next_version int32
-	err := row.Scan(&next_version)
-	return next_version, err
-}
-
 const restoreProblem = `-- name: RestoreProblem :one
 UPDATE problems
-SET status = coalesce(archived_from_status, 'draft'),
-    archived_from_status = NULL,
-    updated_at = now()
-WHERE id = $1
-  AND status = 'archived'
-RETURNING id, owner_user_id, title, slug, difficulty, visibility, status, time_limit_ms, memory_limit_kb, created_at, updated_at, published_at, archived_from_status
+SET deleted_at = NULL, updated_at = clock_timestamp()
+WHERE id = $1 AND deleted_at IS NOT NULL
+RETURNING id, owner_user_id, title, difficulty, visibility, status, content, samples, source, time_limit_ms, memory_limit_kb, created_at, updated_at, deleted_at
 `
 
 func (q *Queries) RestoreProblem(ctx context.Context, id int64) (Problem, error) {
@@ -1233,16 +570,94 @@ func (q *Queries) RestoreProblem(ctx context.Context, id int64) (Problem, error)
 		&i.ID,
 		&i.OwnerUserID,
 		&i.Title,
-		&i.Slug,
 		&i.Difficulty,
 		&i.Visibility,
 		&i.Status,
+		&i.Content,
+		&i.Samples,
+		&i.Source,
 		&i.TimeLimitMs,
 		&i.MemoryLimitKb,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.PublishedAt,
-		&i.ArchivedFromStatus,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const saveProblemStatement = `-- name: SaveProblemStatement :one
+UPDATE problems
+SET content = $2, samples = $3, source = $4, status = $5, updated_at = clock_timestamp()
+WHERE id = $1 AND deleted_at IS NULL
+RETURNING id, owner_user_id, title, difficulty, visibility, status, content, samples, source, time_limit_ms, memory_limit_kb, created_at, updated_at, deleted_at
+`
+
+type SaveProblemStatementParams struct {
+	ID      int64       `db:"id" json:"id"`
+	Content pgtype.Text `db:"content" json:"content"`
+	Samples []byte      `db:"samples" json:"samples"`
+	Source  pgtype.Text `db:"source" json:"source"`
+	Status  int16       `db:"status" json:"status"`
+}
+
+func (q *Queries) SaveProblemStatement(ctx context.Context, arg SaveProblemStatementParams) (Problem, error) {
+	row := q.db.QueryRow(ctx, saveProblemStatement,
+		arg.ID,
+		arg.Content,
+		arg.Samples,
+		arg.Source,
+		arg.Status,
+	)
+	var i Problem
+	err := row.Scan(
+		&i.ID,
+		&i.OwnerUserID,
+		&i.Title,
+		&i.Difficulty,
+		&i.Visibility,
+		&i.Status,
+		&i.Content,
+		&i.Samples,
+		&i.Source,
+		&i.TimeLimitMs,
+		&i.MemoryLimitKb,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const setProblemStatus = `-- name: SetProblemStatus :one
+UPDATE problems
+SET status = $2, updated_at = clock_timestamp()
+WHERE id = $1 AND deleted_at IS NULL
+RETURNING id, owner_user_id, title, difficulty, visibility, status, content, samples, source, time_limit_ms, memory_limit_kb, created_at, updated_at, deleted_at
+`
+
+type SetProblemStatusParams struct {
+	ID     int64 `db:"id" json:"id"`
+	Status int16 `db:"status" json:"status"`
+}
+
+func (q *Queries) SetProblemStatus(ctx context.Context, arg SetProblemStatusParams) (Problem, error) {
+	row := q.db.QueryRow(ctx, setProblemStatus, arg.ID, arg.Status)
+	var i Problem
+	err := row.Scan(
+		&i.ID,
+		&i.OwnerUserID,
+		&i.Title,
+		&i.Difficulty,
+		&i.Visibility,
+		&i.Status,
+		&i.Content,
+		&i.Samples,
+		&i.Source,
+		&i.TimeLimitMs,
+		&i.MemoryLimitKb,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
 	)
 	return i, err
 }
@@ -1250,42 +665,34 @@ func (q *Queries) RestoreProblem(ctx context.Context, id int64) (Problem, error)
 const updateProblem = `-- name: UpdateProblem :one
 UPDATE problems
 SET title = coalesce($1, title),
-    slug = coalesce($2, slug),
-    difficulty = coalesce($3, difficulty),
-    visibility = coalesce($4, visibility),
-    status = coalesce($5, status),
-    time_limit_ms = coalesce($6, time_limit_ms),
-    memory_limit_kb = coalesce($7, memory_limit_kb),
-    published_at = CASE
-        WHEN $5::text = 'published' AND published_at IS NULL THEN now()
-        WHEN $5::text IS NULL THEN published_at
-        ELSE published_at
-    END,
-    updated_at = now()
-WHERE id = $8
-RETURNING id, owner_user_id, title, slug, difficulty, visibility, status, time_limit_ms, memory_limit_kb, created_at, updated_at, published_at, archived_from_status
+    difficulty = coalesce($2, difficulty),
+    visibility = coalesce($3, visibility),
+    time_limit_ms = coalesce($4, time_limit_ms),
+    memory_limit_kb = coalesce($5, memory_limit_kb),
+    status = $6,
+    updated_at = clock_timestamp()
+WHERE id = $7 AND deleted_at IS NULL
+RETURNING id, owner_user_id, title, difficulty, visibility, status, content, samples, source, time_limit_ms, memory_limit_kb, created_at, updated_at, deleted_at
 `
 
 type UpdateProblemParams struct {
 	Title         pgtype.Text `db:"title" json:"title"`
-	Slug          pgtype.Text `db:"slug" json:"slug"`
-	Difficulty    pgtype.Text `db:"difficulty" json:"difficulty"`
-	Visibility    pgtype.Text `db:"visibility" json:"visibility"`
-	Status        pgtype.Text `db:"status" json:"status"`
+	Difficulty    pgtype.Int2 `db:"difficulty" json:"difficulty"`
+	Visibility    pgtype.Int2 `db:"visibility" json:"visibility"`
 	TimeLimitMs   pgtype.Int4 `db:"time_limit_ms" json:"time_limit_ms"`
 	MemoryLimitKb pgtype.Int4 `db:"memory_limit_kb" json:"memory_limit_kb"`
+	Status        int16       `db:"status" json:"status"`
 	ID            int64       `db:"id" json:"id"`
 }
 
 func (q *Queries) UpdateProblem(ctx context.Context, arg UpdateProblemParams) (Problem, error) {
 	row := q.db.QueryRow(ctx, updateProblem,
 		arg.Title,
-		arg.Slug,
 		arg.Difficulty,
 		arg.Visibility,
-		arg.Status,
 		arg.TimeLimitMs,
 		arg.MemoryLimitKb,
+		arg.Status,
 		arg.ID,
 	)
 	var i Problem
@@ -1293,16 +700,17 @@ func (q *Queries) UpdateProblem(ctx context.Context, arg UpdateProblemParams) (P
 		&i.ID,
 		&i.OwnerUserID,
 		&i.Title,
-		&i.Slug,
 		&i.Difficulty,
 		&i.Visibility,
 		&i.Status,
+		&i.Content,
+		&i.Samples,
+		&i.Source,
 		&i.TimeLimitMs,
 		&i.MemoryLimitKb,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-		&i.PublishedAt,
-		&i.ArchivedFromStatus,
+		&i.DeletedAt,
 	)
 	return i, err
 }

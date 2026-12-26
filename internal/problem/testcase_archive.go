@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"sort"
 	"strings"
@@ -27,9 +28,11 @@ const (
 	// around a maximum-size archive.
 	defaultMaxTestcaseUploadRequestBytes = MaxTestcaseArchiveBytes + (1 << 20)
 
-	defaultMaxTestcaseEntryBytes       = 16 << 20
-	defaultMaxTestcaseTotalBytes       = 128 << 20
-	defaultMaxTestcaseFiles            = 2048
+	defaultMaxTestcaseEntryBytes = 16 << 20
+	defaultMaxTestcaseTotalBytes = 128 << 20
+	// MaxTestcaseCount bounds the number of input/output pairs in one archive.
+	MaxTestcaseCount                   = 1024
+	defaultMaxTestcaseFiles            = 2 * MaxTestcaseCount
 	defaultMaxTestcaseCompressionRatio = 200
 
 	testcaseReadBufferBytes = 32 << 10
@@ -125,6 +128,9 @@ func ValidateArchive(r io.ReaderAt, size int64) (ArchiveManifest, []Finding) {
 // VerifyArchive validates a stored archive against its recorded checksum
 // without retaining member contents.
 func VerifyArchive(r io.ReaderAt, size int64, expectedSHA256 string) (ArchiveManifest, []Finding) {
+	if strings.TrimSpace(expectedSHA256) == "" {
+		return ArchiveManifest{}, []Finding{errorFinding(codeArchiveCorrupted, "", "testcase archive checksum is missing")}
+	}
 	result := parseArchive(r, size, ArchiveOptions{ExpectedSHA256: expectedSHA256})
 	return result.manifest, result.findings
 }
@@ -178,7 +184,6 @@ type archiveParseResult struct {
 
 type archiveEntry struct {
 	file    *zip.File
-	key     string
 	size    int64
 	content string
 }
@@ -186,7 +191,7 @@ type archiveEntry struct {
 func parseArchive(r io.ReaderAt, size int64, options ArchiveOptions) archiveParseResult {
 	options = options.withDefaults()
 	result := archiveParseResult{manifest: ArchiveManifest{Cases: []ArchiveCase{}, Warnings: []Finding{}}}
-	if size <= 0 {
+	if r == nil || size <= 0 {
 		result.findings = append(result.findings, errorFinding(codeZipInvalid, "", "testcase archive must be a valid zip file"))
 		return result
 	}
@@ -195,7 +200,7 @@ func parseArchive(r io.ReaderAt, size int64, options ArchiveOptions) archivePars
 		return result
 	}
 	if expected := strings.TrimSpace(options.ExpectedSHA256); expected != "" {
-		actual, err := sha256ReaderAt(r)
+		actual, err := sha256ReaderAt(r, size)
 		if err != nil {
 			result.findings = append(result.findings, errorFinding(codeArchiveCorrupted, "", "testcase archive cannot be read"))
 			return result
@@ -215,18 +220,30 @@ func parseArchive(r io.ReaderAt, size int64, options ArchiveOptions) archivePars
 	inputs := map[string]archiveEntry{}
 	outputs := map[string]archiveEntry{}
 	var declaredTotal, actualTotal uint64
+	buffer := make([]byte, testcaseReadBufferBytes)
 	fileCount := 0
 	for _, file := range reader.File {
-		if file.FileInfo().IsDir() {
-			continue
+		mode := file.Mode()
+		if !mode.IsDir() {
+			fileCount++
 		}
-		fileCount++
 		if fileCount > options.MaxFiles {
-			result.findings = append(result.findings, errorFinding(codeFileCountExceeded, file.Name, "testcase archive has too many files"))
+			result.findings = append(result.findings, errorFinding(codeFileCountExceeded, file.Name, "testcase archive has too many entries"))
+			break
+		}
+		name := normalizeArchivePath(file.Name)
+		if mode.IsDir() {
+			name = strings.TrimSuffix(name, "/")
+		}
+		// ZIP names are logical paths. Reject traversal, drive prefixes,
+		// absolute names and links before applying the dotfile ignore rule.
+		if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, ":\x00") || (!mode.IsDir() && !mode.IsRegular()) {
+			result.findings = append(result.findings, errorFinding(codeFileNameInvalid, file.Name, "testcase file name is invalid"))
 			continue
 		}
-
-		name := normalizeArchivePath(file.Name)
+		if mode.IsDir() {
+			continue
+		}
 		if ignoredArchivePath(name) {
 			warning := warningFinding(codeFileIgnored, file.Name, "ignored testcase archive member")
 			result.manifest.Warnings = append(result.manifest.Warnings, warning)
@@ -246,20 +263,20 @@ func parseArchive(r io.ReaderAt, size int64, options ArchiveOptions) archivePars
 		switch {
 		case declared > options.MaxEntryBytes:
 			result.findings = append(result.findings, errorFinding(codeEntryTooLarge, file.Name, "testcase archive entry is too large"))
-			recordArchiveEntry(&result, inputs, outputs, kind, key, archiveEntry{file: file, key: key, size: int64(declared)})
+			recordArchiveEntry(&result, inputs, outputs, kind, key, archiveEntry{file: file, size: int64(declared)})
 			continue
 		case declared > options.MaxTotalBytes || declaredTotal > options.MaxTotalBytes-declared:
 			result.findings = append(result.findings, errorFinding(codeTotalSizeExceeded, file.Name, "testcase archive expands to too much data"))
-			recordArchiveEntry(&result, inputs, outputs, kind, key, archiveEntry{file: file, key: key, size: int64(declared)})
+			recordArchiveEntry(&result, inputs, outputs, kind, key, archiveEntry{file: file, size: int64(declared)})
 			continue
 		case compressionRatioExceeded(declared, file.CompressedSize64, options.MaxCompressionRatio):
 			result.findings = append(result.findings, errorFinding(codeCompressionExceeded, file.Name, "testcase archive compression ratio is too high"))
-			recordArchiveEntry(&result, inputs, outputs, kind, key, archiveEntry{file: file, key: key, size: int64(declared)})
+			recordArchiveEntry(&result, inputs, outputs, kind, key, archiveEntry{file: file, size: int64(declared)})
 			continue
 		}
 		declaredTotal += declared
 
-		content, readBytes, err := readArchiveEntry(file, options, options.MaxEntryBytes)
+		content, readBytes, err := readArchiveEntry(file, options, buffer)
 		if err != nil {
 			if errors.Is(err, errArchiveEntryTooLarge) {
 				result.findings = append(result.findings, errorFinding(codeEntryTooLarge, file.Name, "testcase archive entry is too large"))
@@ -277,7 +294,7 @@ func parseArchive(r io.ReaderAt, size int64, options ArchiveOptions) archivePars
 			continue
 		}
 		actualTotal += readBytes
-		recordArchiveEntry(&result, inputs, outputs, kind, key, archiveEntry{file: file, key: key, size: int64(readBytes), content: content})
+		recordArchiveEntry(&result, inputs, outputs, kind, key, archiveEntry{file: file, size: int64(readBytes), content: content})
 	}
 
 	for key, input := range inputs {
@@ -342,7 +359,7 @@ func recordArchiveEntry(result *archiveParseResult, inputs, outputs map[string]a
 
 // readArchiveEntry streams an entry through a fixed buffer, optionally keeping
 // the decoded bytes. Reading to EOF is what lets archive/zip verify the CRC.
-func readArchiveEntry(file *zip.File, options ArchiveOptions, maxBytes uint64) (string, uint64, error) {
+func readArchiveEntry(file *zip.File, options ArchiveOptions, buffer []byte) (string, uint64, error) {
 	reader, err := file.Open()
 	if err != nil {
 		return "", 0, err
@@ -354,13 +371,12 @@ func readArchiveEntry(file *zip.File, options ArchiveOptions, maxBytes uint64) (
 	if options.KeepContents {
 		writer = &kept
 	}
-	buffer := make([]byte, testcaseReadBufferBytes)
 	var total uint64
 	for {
 		n, readErr := reader.Read(buffer)
 		if n > 0 {
 			total += uint64(n)
-			if total > maxBytes {
+			if total > options.MaxEntryBytes {
 				return "", total, errArchiveEntryTooLarge
 			}
 			if _, writeErr := writer.Write(buffer[:n]); writeErr != nil {
@@ -377,24 +393,10 @@ func readArchiveEntry(file *zip.File, options ArchiveOptions, maxBytes uint64) (
 	return kept.String(), total, nil
 }
 
-func sha256ReaderAt(r io.ReaderAt) (string, error) {
+func sha256ReaderAt(r io.ReaderAt, size int64) (string, error) {
 	hash := sha256.New()
-	buffer := make([]byte, testcaseReadBufferBytes)
-	var offset int64
-	for {
-		n, err := r.ReadAt(buffer, offset)
-		if n > 0 {
-			if _, writeErr := hash.Write(buffer[:n]); writeErr != nil {
-				return "", writeErr
-			}
-			offset += int64(n)
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return "", err
-		}
+	if _, err := io.CopyN(hash, io.NewSectionReader(r, 0, size), size); err != nil {
+		return "", err
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
@@ -435,7 +437,7 @@ func normalizeArchivePath(name string) string {
 // starting with a dot (including editor and macOS metadata) or the __MACOSX
 // directory emitted by Finder.
 func ignoredArchivePath(name string) bool {
-	for _, segment := range strings.Split(name, "/") {
+	for segment := range strings.SplitSeq(name, "/") {
 		if segment == "" {
 			continue
 		}

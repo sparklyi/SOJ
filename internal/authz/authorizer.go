@@ -9,8 +9,7 @@ import (
 var ErrForbidden = errors.New("permission denied")
 
 // Subject is the authorization view of an actor: the resolved permission set.
-// Roles are not consulted here. The resolver expands admin/root and joins the
-// database's role_permissions rows before the request reaches this package.
+// Its grants come exclusively from the resolver for the current scope.
 type Subject struct {
 	UserID      int64
 	Permissions []Permission

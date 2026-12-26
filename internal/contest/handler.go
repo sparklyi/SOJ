@@ -155,6 +155,18 @@ func (h *Handler) register(c *gin.Context) {
 	httpapi.Created(c, registration)
 }
 
+func (h *Handler) cancelRegistration(c *gin.Context) {
+	id, ok := contestIDParam(c)
+	if !ok {
+		return
+	}
+	if err := h.service.CancelRegistration(c.Request.Context(), actorFromContext(c), id); err != nil {
+		httpapi.Error(c, err)
+		return
+	}
+	httpapi.NoContent(c)
+}
+
 func (h *Handler) scoreboard(c *gin.Context) {
 	id, ok := contestIDParam(c)
 	if !ok {
@@ -182,12 +194,12 @@ func (h *Handler) listRoles(c *gin.Context) {
 	if !ok {
 		return
 	}
-	assignments, err := h.service.ListContestRoles(c.Request.Context(), actorFromContext(c), id)
+	page, err := h.service.ListContestRolePage(c.Request.Context(), actorFromContext(c), id)
 	if err != nil {
 		httpapi.Error(c, err)
 		return
 	}
-	httpapi.OK(c, ContestRoleAssignmentPage{Items: assignments, Total: int64(len(assignments))})
+	httpapi.OK(c, page)
 }
 
 func (h *Handler) grantRole(c *gin.Context) {
@@ -262,20 +274,5 @@ func actorFromContext(c *gin.Context) auth.Actor {
 			}
 		}
 	}
-	var actor auth.Actor
-	if userID, err := strconv.ParseInt(c.GetHeader("X-User-ID"), 10, 64); err == nil {
-		actor.UserID = userID
-	}
-	if role, err := auth.ParseRole(c.GetHeader("X-User-Role")); err == nil {
-		actor.Role = role
-	}
-	if requestID, ok := c.Get(httpapi.ContextRequestID); ok {
-		if value, ok := requestID.(string); ok {
-			actor.RequestID = value
-		}
-	}
-	if actor.RequestID == "" {
-		actor.RequestID = c.GetHeader(httpapi.HeaderRequestID)
-	}
-	return actor
+	return auth.Anonymous(c.GetString(httpapi.ContextRequestID))
 }

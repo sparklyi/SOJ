@@ -2,14 +2,13 @@ package problem
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"SOJ/internal/auth"
 	"SOJ/internal/httpapi"
@@ -17,135 +16,42 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func TestRunProblemCheckReturnsCreatedEnvelope(t *testing.T) {
-	startedAt := time.Date(2026, 7, 10, 9, 30, 0, 0, time.UTC)
-	checks := &fakeProblemCheckService{
-		result: ProblemCheckResult{
-			Run: ProblemCheckRun{
-				ID:            99,
-				ProblemID:     1,
-				TestcaseSetID: 7,
-				RequestedBy:   10,
-				Status:        "completed",
-				Summary: ProblemCheckSummary{
-					CaseCount:    2,
-					FindingCount: 1,
-					WarningCount: 1,
-					Valid:        false,
-				},
-				StartedAt:  startedAt,
-				FinishedAt: startedAt,
-				CreatedAt:  startedAt,
-				UpdatedAt:  startedAt,
-			},
-			Findings: []ProblemCheckFinding{{
-				ID:        5,
-				RunID:     99,
-				Severity:  "warning",
-				Code:      "statement.sample_output_empty",
-				Message:   "sample output is empty",
-				CaseIndex: 1,
-				Details:   json.RawMessage(`{"field":"samples[0].output"}`),
-				CreatedAt: startedAt,
-			}},
-		},
-	}
-	service := newProblemService(newFakeRepository(), &fakeStorage{})
-	router := httpapi.NewRouter(httpapi.RouterOptions{Middleware: testMiddlewareSet(), Modules: []httpapi.Module{
-		&Module{handler: &Handler{service: service, checkRunner: checks, checkGetter: checks}},
-	}})
-
+func TestStatelessProblemCheckResponse(t *testing.T) {
+	repo, store := newFakeRepository(), &fakeStorage{}
+	seedProblemCheckData(t, repo, store, `[]`, zipArchive(t, map[string]string{"1.in": "1", "1.ans": "1", ".DS_Store": "x"}), 1)
+	router := httpapi.NewRouter(httpapi.RouterOptions{Middleware: testMiddlewareSet(), Modules: []httpapi.Module{NewModule(newProblemService(repo, store))}})
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/problems/1/checks", nil)
 	req.Header.Set("X-User-ID", "10")
 	req.Header.Set("X-User-Role", "author")
 	rec := httptest.NewRecorder()
-
 	router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusCreated, rec.Body.String())
-	}
-	if checks.runProblemID != 1 || checks.runActor.UserID != 10 {
-		t.Fatalf("RunProblemCheck args problemID=%d actor=%+v", checks.runProblemID, checks.runActor)
-	}
-	var envelope struct {
-		Data  ProblemCheckRun    `json:"data"`
-		Error *httpapi.ErrorBody `json:"error"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if envelope.Error != nil {
-		t.Fatalf("unexpected error body: %+v", envelope.Error)
-	}
-	if envelope.Data.ID != 99 || envelope.Data.Summary.WarningCount != 1 || len(envelope.Data.Findings) != 1 {
-		t.Fatalf("unexpected data: %+v", envelope.Data)
-	}
-}
-
-func TestGetProblemCheckParsesCheckIDAndReturnsEnvelope(t *testing.T) {
-	createdAt := time.Date(2026, 7, 10, 10, 0, 0, 0, time.UTC)
-	checks := &fakeProblemCheckService{
-		result: ProblemCheckResult{
-			Run: ProblemCheckRun{
-				ID:        99,
-				ProblemID: 1,
-				Status:    "completed",
-				Summary:   ProblemCheckSummary{CaseCount: 2, Valid: true},
-				CreatedAt: createdAt,
-				UpdatedAt: createdAt,
-			},
-			Findings: []ProblemCheckFinding{},
-		},
-	}
-	service := newProblemService(newFakeRepository(), &fakeStorage{})
-	router := httpapi.NewRouter(httpapi.RouterOptions{Middleware: testMiddlewareSet(), Modules: []httpapi.Module{
-		&Module{handler: &Handler{service: service, checkRunner: checks, checkGetter: checks}},
-	}})
-
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/problems/1/checks/99", nil)
-	req.Header.Set("X-User-ID", "10")
-	rec := httptest.NewRecorder()
-
-	router.ServeHTTP(rec, req)
-
 	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusOK, rec.Body.String())
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
 	}
-	if checks.getProblemID != 1 || checks.getCheckID != 99 {
-		t.Fatalf("GetProblemCheck args problemID=%d checkID=%d", checks.getProblemID, checks.getCheckID)
+	var payload struct {
+		Data map[string]json.RawMessage `json:"data"`
 	}
-	var envelope struct {
-		Data ProblemCheckRun `json:"data"`
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
-		t.Fatalf("decode response: %v", err)
+	assertExactJSONKeys(t, payload.Data, "data", "problem_id", "testcase_set_id", "summary", "findings")
+	var summary map[string]json.RawMessage
+	if err := json.Unmarshal(payload.Data["summary"], &summary); err != nil {
+		t.Fatal(err)
 	}
-	if envelope.Data.Findings == nil || len(envelope.Data.Findings) != 0 {
-		t.Fatalf("findings = %#v, want empty array", envelope.Data.Findings)
+	assertExactJSONKeys(t, summary, "data.summary", "finding_count", "error_count", "warning_count", "info_count", "case_count", "storage_readable", "zip_readable", "valid")
+	if string(summary["valid"]) != "true" || string(summary["warning_count"]) != "1" {
+		t.Fatalf("summary=%s", payload.Data["summary"])
 	}
-}
-
-func TestGetProblemCheckRejectsInvalidCheckID(t *testing.T) {
-	checks := &fakeProblemCheckService{}
-	service := newProblemService(newFakeRepository(), &fakeStorage{})
-	router := httpapi.NewRouter(httpapi.RouterOptions{Middleware: testMiddlewareSet(), Modules: []httpapi.Module{
-		&Module{handler: &Handler{service: service, checkRunner: checks, checkGetter: checks}},
-	}})
-
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/problems/1/checks/not-a-number", nil)
-	rec := httptest.NewRecorder()
-
-	router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusBadRequest, rec.Body.String())
+	var findings []map[string]json.RawMessage
+	if err := json.Unmarshal(payload.Data["findings"], &findings); err != nil || len(findings) != 1 {
+		t.Fatalf("findings=%+v err=%v", findings, err)
 	}
-	if !strings.Contains(rec.Body.String(), `"code":"problem_check.id_invalid"`) {
-		t.Fatalf("body missing problem_check.id_invalid: %s", rec.Body.String())
-	}
-	if checks.getCheckID != 0 {
-		t.Fatalf("GetProblemCheck should not be called for invalid check_id")
+	assertExactJSONKeys(t, findings[0], "finding", "severity", "code", "message", "file")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/problems/1/checks/7", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("history route returned %d", rec.Code)
 	}
 }
 
@@ -198,7 +104,7 @@ func TestUploadTestcasesReturnsCreatedSetWithWarnings(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if envelope.Data.CaseCount != 1 || envelope.Data.Version != 1 || !envelope.Data.IsCurrent {
+	if envelope.Data.CaseCount != 1 || envelope.Data.UploadedByUserID != 10 || !envelope.Data.IsCurrent {
 		t.Fatalf("unexpected data: %+v", envelope.Data)
 	}
 	if len(envelope.Data.Warnings) != 1 || envelope.Data.Warnings[0].Code != "testcase.file_ignored" {
@@ -219,6 +125,7 @@ func TestUploadTestcasesReturnsFindingsDetails(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/problems/1/testcase-sets", body)
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("X-User-ID", "10")
+	req.Header.Set("X-User-Role", "author")
 	rec := httptest.NewRecorder()
 
 	router.ServeHTTP(rec, req)
@@ -329,10 +236,6 @@ func TestUploadTestcasesRejectsOversizedMultipartWithUnknownContentLength(t *tes
 func TestGetProblemAuthoringStateReturnsOwnerWorkspace(t *testing.T) {
 	repo := newFakeRepository()
 	seedPublishableProblem(repo)
-	repo.checkRuns[1] = ProblemCheckRunRecord{
-		ID: 1, ProblemID: 1, StatementID: 3, TestcaseSetID: 7, Status: ProblemCheckStatusCompleted,
-		Summary: json.RawMessage(`{"valid":true}`),
-	}
 	service := newProblemService(repo, &fakeStorage{})
 	router := httpapi.NewRouter(httpapi.RouterOptions{Middleware: testMiddlewareSet(), Modules: []httpapi.Module{NewModule(service)}})
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/problems/1/authoring", nil)
@@ -351,7 +254,7 @@ func TestGetProblemAuthoringStateReturnsOwnerWorkspace(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if !envelope.Data.Publishable || envelope.Data.Problem.ID != 1 || envelope.Data.LatestCheck == nil {
+	if !envelope.Data.Publishable || envelope.Data.Problem.ID != 1 || envelope.Data.Flow.CurrentStep != AuthoringStepReview {
 		t.Fatalf("unexpected authoring state: %+v", envelope.Data)
 	}
 }
@@ -408,9 +311,8 @@ func TestCreateProblemStoresTags(t *testing.T) {
 	repo := newFakeRepository()
 	service := newProblemService(repo, &fakeStorage{})
 
-	created, err := service.CreateProblem(t.Context(), auth.Actor{UserID: 10, Roles: []auth.Role{auth.RoleAuthor}, Permissions: seededPermissions(auth.RoleAuthor)}, CreateProblemInput{
+	created, err := service.CreateProblem(t.Context(), auth.Actor{UserID: 10, Roles: []auth.Role{"author"}, Permissions: seededPermissions("author")}, CreateProblemInput{
 		Title:         "Two Sum",
-		Slug:          "two-sum",
 		Difficulty:    DifficultyEasy,
 		Visibility:    VisibilityPrivate,
 		TimeLimitMS:   1000,
@@ -425,7 +327,7 @@ func TestCreateProblemStoresTags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ProblemResponse returned error: %v", err)
 	}
-	if len(response.Tags) != 2 || response.Tags[0] != "Array" || response.Tags[1] != "Hash Table" {
+	if len(response.Tags) != 2 || response.Tags[0].Name != "Array" || response.Tags[1].Name != "Hash Table" || response.Tags[0].ID <= 0 {
 		t.Fatalf("tags = %v", response.Tags)
 	}
 }
@@ -482,7 +384,7 @@ func TestUploadTestcaseSetResponseJSONShape(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 				t.Fatalf("decode response: %v", err)
 			}
-			want := []string{"id", "problem_id", "version", "case_count", "size_bytes", "checksum_sha256", "is_current", "created_at"}
+			want := []string{"id", "problem_id", "case_count", "size_bytes", "checksum_sha256", "is_current", "uploaded_by_user_id", "uploaded_at"}
 			if test.wantWarnings {
 				want = append(want, "warnings")
 			}
@@ -524,13 +426,13 @@ func TestAuthoringStateResponseJSONShape(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	assertExactJSONKeys(t, payload.Data, "data", "problem", "statement", "testcase_set", "latest_check", "flow", "publishable", "blockers")
+	assertExactJSONKeys(t, payload.Data, "data", "problem", "statement", "testcase_set", "flow", "publishable", "blockers")
 
 	var testcaseSet map[string]json.RawMessage
 	if err := json.Unmarshal(payload.Data["testcase_set"], &testcaseSet); err != nil {
 		t.Fatalf("decode testcase_set: %v", err)
 	}
-	assertExactJSONKeys(t, testcaseSet, "data.testcase_set", "id", "problem_id", "version", "case_count", "size_bytes", "checksum_sha256", "is_current", "created_at")
+	assertExactJSONKeys(t, testcaseSet, "data.testcase_set", "id", "problem_id", "case_count", "size_bytes", "checksum_sha256", "is_current", "uploaded_by_user_id", "uploaded_at")
 
 	var flow map[string]json.RawMessage
 	if err := json.Unmarshal(payload.Data["flow"], &flow); err != nil {
@@ -542,8 +444,8 @@ func TestAuthoringStateResponseJSONShape(t *testing.T) {
 	if err := json.Unmarshal(flow["steps"], &steps); err != nil {
 		t.Fatalf("decode steps: %v", err)
 	}
-	if len(steps) != 5 {
-		t.Fatalf("steps = %d, want 5", len(steps))
+	if len(steps) != 4 {
+		t.Fatalf("steps = %d, want 4", len(steps))
 	}
 	for _, step := range steps {
 		assertExactJSONKeys(t, step, "data.flow.steps[]", "key", "status")
@@ -553,63 +455,165 @@ func TestAuthoringStateResponseJSONShape(t *testing.T) {
 	if err := json.Unmarshal(payload.Data["blockers"], &blockers); err != nil {
 		t.Fatalf("decode blockers: %v", err)
 	}
-	if len(blockers) == 0 {
-		t.Fatalf("blockers = %s, want at least check_required", payload.Data["blockers"])
-	}
-	for _, blocker := range blockers {
-		assertExactJSONKeys(t, blocker, "data.blockers[]", "code", "message", "step")
+	if blockers == nil || len(blockers) != 0 {
+		t.Fatalf("blockers = %s, want []", payload.Data["blockers"])
 	}
 }
 
-func TestProblemCheckSummaryJSONShapeDropsExpectedCaseCount(t *testing.T) {
-	checks := &fakeProblemCheckService{result: ProblemCheckResult{Run: ProblemCheckRun{
-		ID: 99, ProblemID: 1, Status: ProblemCheckStatusCompleted,
-		Summary:  ProblemCheckSummary{CaseCount: 2, FindingCount: 1, ErrorCount: 1, StorageReadable: true, ZipReadable: true},
-		Findings: []ProblemCheckFinding{},
-	}}}
-	service := newProblemService(newFakeRepository(), &fakeStorage{})
-	router := httpapi.NewRouter(httpapi.RouterOptions{Middleware: testMiddlewareSet(), Modules: []httpapi.Module{
-		&Module{handler: &Handler{service: service, checkRunner: checks, checkGetter: checks}},
-	}})
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/problems/1/checks", nil)
-	req.Header.Set("X-User-ID", "10")
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusCreated {
-		t.Fatalf("status = %d, want %d; body=%s", rec.Code, http.StatusCreated, rec.Body.String())
+func TestProblemHandlerRejectsUntrustedIdentityHeaders(t *testing.T) {
+	repo := newFakeRepository()
+	seedPublishableProblem(repo)
+	router := httpapi.NewRouter(httpapi.RouterOptions{Modules: []httpapi.Module{NewModule(newProblemService(repo, nil))}})
+	for _, path := range []string{"/api/v1/problems/1", "/api/v1/problems/1/statement"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-User-ID", "10")
+		req.Header.Set("X-User-Role", "admin")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("forged headers on %s: status=%d body=%s", path, rec.Code, rec.Body)
+		}
 	}
-	var payload struct {
-		Data struct {
-			Summary map[string]json.RawMessage `json:"summary"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	assertExactJSONKeys(t, payload.Data.Summary, "data.summary",
-		"finding_count", "error_count", "warning_count", "info_count", "case_count", "storage_readable", "zip_readable", "valid")
 }
 
-type fakeProblemCheckService struct {
-	result       ProblemCheckResult
-	err          error
-	runProblemID int64
-	getProblemID int64
-	getCheckID   int64
-	runActor     auth.Actor
-	getActor     auth.Actor
+func TestProblemListFilterHTTP(t *testing.T) {
+	repo := newFakeRepository()
+	router := httpapi.NewRouter(httpapi.RouterOptions{Modules: []httpapi.Module{NewModule(newProblemService(repo, nil))}})
+	for _, path := range []string{"/api/v1/problems", "/api/v1/problems/cursor"} {
+		for _, query := range []string{"tag_id=", "tag_id=abc", "tag_id=0", "tag_id=-2", "tag_id=99999999999999999999", "difficulty=expert", "difficulty=2", "visibility=unknown", "status=archived"} {
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"?"+query, nil))
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("query %s: status=%d body=%s", query, rec.Code, rec.Body)
+			}
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path+"?tag_id=4294967297&difficulty=hard", nil))
+		if rec.Code != http.StatusOK || repo.lastListFilter.TagID != 4294967297 || repo.lastListFilter.Difficulty != "hard" {
+			t.Fatalf("status=%d filter=%+v", rec.Code, repo.lastListFilter)
+		}
+	}
 }
 
-func (s *fakeProblemCheckService) RunProblemCheck(ctx context.Context, actor auth.Actor, problemID int64) (ProblemCheckResult, error) {
-	s.runActor = actor
-	s.runProblemID = problemID
-	return s.result, s.err
+func TestStatementHTTPAndMetadataValidation(t *testing.T) {
+	repo := newFakeRepository()
+	router := httpapi.NewRouter(httpapi.RouterOptions{Middleware: testMiddlewareSet(), Modules: []httpapi.Module{NewModule(newProblemService(repo, nil))}})
+	request := func(method, path, body string, status int) map[string]json.RawMessage {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/v1/problems"+path, strings.NewReader(body))
+		req.Header.Set("X-User-ID", "10")
+		req.Header.Set("X-User-Role", "author")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != status {
+			t.Fatalf("%s %s %s returned %d: %s", method, path, body, rec.Code, rec.Body)
+		}
+		var payload struct {
+			Data map[string]json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		return payload.Data
+	}
+	for _, body := range []string{`{"title":"A","difficulty":"expert"}`, `{"title":"A","time_limit_ms":0}`, `{"title":"A","memory_limit_kb":-1}`} {
+		request(http.MethodPost, "", body, http.StatusBadRequest)
+	}
+	created := request(http.MethodPost, "", `{"title":"A","tags":["中文","C++"]}`, http.StatusCreated)
+	if string(created["difficulty"]) != `"medium"` || string(created["tags"]) != `[{"id":1,"name":"中文"},{"id":2,"name":"C++"}]` {
+		t.Fatalf("metadata: %+v", created)
+	}
+	request(http.MethodPatch, "/1", `{"status":"published"}`, http.StatusConflict)
+	request(http.MethodPost, "/1/statement", `{"description":"old"}`, http.StatusBadRequest)
+	statement := request(http.MethodPost, "/1/statement", `{"content":"## 题意","source":"S","samples":[{"input":"1","output":"2"}]}`, http.StatusCreated)
+	assertExactJSONKeys(t, statement, "statement", "problem_id", "title", "content", "samples", "source")
+	got := request(http.MethodGet, "/1/statement", "", http.StatusOK)
+	if string(got["content"]) != `"## 题意"` || string(got["title"]) != `"A"` || !bytes.Equal(got["samples"], statement["samples"]) {
+		t.Fatalf("statement: %+v", got)
+	}
 }
 
-func (s *fakeProblemCheckService) GetProblemCheck(ctx context.Context, actor auth.Actor, problemID int64, checkID int64) (ProblemCheckResult, error) {
-	s.getActor = actor
-	s.getProblemID = problemID
-	s.getCheckID = checkID
-	return s.result, s.err
+func TestIntegrationProblemHTTPReviewLifecycle(t *testing.T) {
+	f := newProblemFixture(t)
+	router := httpapi.NewRouter(httpapi.RouterOptions{Middleware: testMiddlewareSet(), Modules: []httpapi.Module{NewModule(f.service)}})
+	id := f.create(t, "Public", "C++")
+	f.ready(t, id)
+	path := "/" + strconv.FormatInt(id, 10)
+	guest := auth.Actor{}
+	request := func(actor auth.Actor, method, suffix, body string, want int) map[string]json.RawMessage {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/v1/problems"+suffix, strings.NewReader(body))
+		if actor.Authenticated() {
+			req.Header.Set("X-User-ID", strconv.FormatInt(actor.UserID, 10))
+			req.Header.Set("X-User-Role", string(actor.Roles[0]))
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("%s %s got %d want %d, body=%s", method, suffix, rec.Code, want, rec.Body)
+		}
+		if want == http.StatusNoContent {
+			if rec.Body.Len() != 0 {
+				t.Fatalf("unexpected response body: %s", rec.Body)
+			}
+			return nil
+		}
+		var envelope struct {
+			Data map[string]json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+			t.Fatal(err)
+		}
+		return envelope.Data
+	}
+	request(guest, "GET", path, "", 404)
+	request(f.author, "GET", "/review-queue", "", 403)
+	request(f.author, "POST", path+"/review", "", 200)
+	request(f.reviewer, "GET", path+"/statement", "", 200)
+	request(f.reviewer, "PATCH", path, `{"title":"owner only"}`, 403)
+	request(f.reviewer, "GET", path+"/authoring", "", 403)
+	request(f.reviewer, "POST", path+"/checks", "", 403)
+	queue := request(f.reviewer, "GET", "/review-queue", "", 200)
+	if string(queue["total"]) != "1" {
+		t.Fatalf("queue=%s", queue["items"])
+	}
+	// Metadata changes invalidate the pending review just like a content edit.
+	edit := request(f.author, "PATCH", path, `{"difficulty":"hard","time_limit_ms":500,"memory_limit_kb":8192,"tags":["中文"]}`, 200)
+	if string(edit["status"]) != `"draft"` || string(edit["difficulty"]) != `"hard"` || string(edit["limits"]) != `{"time_limit_ms":500,"memory_limit_kb":8192}` {
+		t.Fatalf("edit=%+v", edit)
+	}
+	request(f.reviewer, "POST", path+"/review/decision", `{"decision":"approve"}`, 409)
+	request(f.author, "POST", path+"/review", "", 200)
+	request(f.reviewer, "POST", path+"/review/decision", `{"decision":"request_changes","comment":" "}`, 400)
+	published := request(f.reviewer, "POST", path+"/review/decision", `{"decision":"approve"}`, 200)
+	if string(published["status"]) != `"published"` || len(published["published_at"]) == 0 {
+		t.Fatalf("published=%s", published["status"])
+	}
+	request(guest, "GET", path, "", 200)
+	request(guest, "GET", path+"/stats", "", 200)
+	request(guest, "GET", path+"/review/events", "", 403)
+	events := request(f.author, "GET", path+"/review/events", "", 200)
+	var items []ProblemReviewEvent
+	if err := json.Unmarshal(events["items"], &items); err != nil || len(items) != 3 || items[0].Decision != "approve" || items[0].ToStatus != StatusPublished {
+		t.Fatalf("events=%s err=%v", events["items"], err)
+	}
+	request(f.reviewer, "DELETE", path, "", 403)
+	request(f.author, "DELETE", path, "", 204)
+	request(guest, "GET", path+"/stats", "", 404)
+	request(f.author, "GET", path+"/review/events", "", 404)
+	request(f.manager, "GET", path+"/review/events", "", 200)
+	deleted := request(f.manager, "GET", path, "", 200)
+	if len(deleted["deleted_at"]) == 0 || string(deleted["status"]) != `"published"` {
+		t.Fatalf("deleted=%+v", deleted)
+	}
+	request(f.author, "POST", path+"/restore", "", 403)
+	restored := request(f.manager, "POST", path+"/restore", "", 200)
+	if len(restored["deleted_at"]) != 0 || string(restored["status"]) != `"published"` {
+		t.Fatalf("restored=%+v", restored)
+	}
+	request(guest, "GET", path+"/statement", "", 200)
 }

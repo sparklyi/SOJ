@@ -21,22 +21,19 @@ SOJ（Sundial Online Judge）是一个可以自己部署的在线评测系统，
 
 | 程序 | 职责 |
 | --- | --- |
-| `soj-api` | HTTP 接口（Gin）：鉴权、题目、提交、比赛。只写任务，不执行代码。 |
-| `soj-worker` | 认领任务、投递评测请求、消费结果，处理重试、死信和对账。 |
+| `soj-api` | 提供账号、题目、提交和比赛接口。 |
+| `soj-worker` | 派发判题、保存结果、处理重试并发布榜单。 |
 | `soj-judge-agent` | 消费评测请求，按语言限制并发，跑 `judgecore`，投递结果。 |
 | `soj-migrate` | 运行 PostgreSQL 迁移。 |
 
-一次提交经过四步：
+## 数据流
 
-1. `POST /submissions` 写入提交和一条 `queued` 任务，返回 `202`。
-2. worker 认领任务，把 `judge.request.v2` 投到 Redis Stream。
-3. judge agent 消费后编译运行代码，投出 `judge.result.v1`。
-4. worker 消费结果，写入判定。
+1. `POST /submissions` 将源码和首次待判记录放在同一事务写入，返回 `202`。
+2. worker 领取到期的判题记录，将源码和固定的测试包引用发到专用 Redis 队列。
+3. judge agent 校验测试包，编译并执行代码，再投递结果。
+4. worker 在同一事务中写入判定、测试点资源消耗和场内成绩。重复消息不会覆盖已完成的判定。
 
-接口和 judge agent 不直接通信，中间隔着 PostgreSQL 和 Redis。PostgreSQL 记录状态，Redis 只负责
-传递消息，所以同一条消息被投两次也只会写出一条判定；进程中途挂掉，代价是多等一会儿，而不是提交
-丢掉。只有 `soj-judge-agent` 能持有 Docker socket，跑用户代码的容器既拿不到 socket，也拿不到
-任何凭据。
+[PostgreSQL 存储 19 张业务表](docs/schema-review.zh-CN.md)。新安装需要[空数据库](docs/schema-cutover.md)。MinIO 保存测试包，Redis 传递判题消息并临时存储自测。登录签发 JWT，到期后重新登录，退出时由客户端清除令牌。只有 judge agent 可以持有 Docker socket。
 
 SOJ 自带 **7 种语言**：C、C++17、Go、Java、Node.js、Python 3、Rust。一门语言就是一个带
 `language.yaml` 的目录，加语言只要加目录再重启 API。沙箱可以换：`fake`、`process`、`docker`
@@ -66,7 +63,7 @@ make up
 直接运行进程需要安装 Go 1.26.0 或更新版本，最低版本由 `go.mod` 指定。
 
 ```bash
-go run ./cmd/soj-migrate
+go run ./cmd/soj-migrate up
 go run ./cmd/soj-api
 go run ./cmd/soj-worker
 go run ./cmd/soj-judge-agent
@@ -107,7 +104,7 @@ git checkout -b fix/short-description
 推之前跑一遍检查：
 
 ```bash
-make test            # 依赖 PostgreSQL 的测试还需要设置 SOJ_TEST_DATABASE_DSN
+make test            # 集成测试使用 SOJ_TEST_DATABASE_DSN 和 SOJ_TEST_REDIS_ADDR
 make vet
 make lint            # 需要 golangci-lint v2
 make compose-config

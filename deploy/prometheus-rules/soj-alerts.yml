@@ -46,23 +46,14 @@ groups:
           summary: "SOJ result-consumer failures detected"
           description: "{{ $labels.job }} failed to consume messages from logical queue {{ $labels.queue }}."
 
-      - alert: SOJJudgeTasksDead
-        expr: sum by (job) (increase(soj_worker_judge_tasks_total{result="dead"}[10m])) > 0
-        for: 1m
-        labels:
-          severity: page
-        annotations:
-          summary: "SOJ judge tasks reached dead state"
-          description: "{{ $labels.job }} marked judge tasks dead during the last 10 minutes."
-
-      - alert: SOJJudgeTaskRecoveryActivity
-        expr: sum by (job, action, result) (increase(soj_worker_judge_task_recovery_total[10m])) > 0
+      - alert: SOJStaleJudgeAttempts
+        expr: sum by (job) (increase(soj_worker_reconciliation_total{action="reset_stale_tasks",result="success"}[10m])) > 0
         for: 1m
         labels:
           severity: warning
         annotations:
-          summary: "SOJ judge task recovery activity observed"
-          description: "{{ $labels.job }} recorded recovery action {{ $labels.action }} with result {{ $labels.result }}."
+          summary: "SOJ found stalled judge attempts"
+          description: "{{ $labels.job }} handled stalled dispatches or missing results. Inspect the agent and Redis before rejudging."
 
       - alert: SOJWorkerReconciliationFailures
         expr: sum by (job, action) (increase(soj_worker_reconciliation_total{result="error"}[5m])) > 0

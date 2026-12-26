@@ -3,8 +3,10 @@ package user
 import (
 	"context"
 	"errors"
+	"net/mail"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"SOJ/internal/apperror"
 	"SOJ/internal/audit"
@@ -16,16 +18,12 @@ const (
 	StatusActive   = "active"
 	StatusDisabled = "disabled"
 	StatusDeleted  = "deleted"
-
-	defaultAccessTTL  = 15 * time.Minute
-	defaultRefreshTTL = 30 * 24 * time.Hour
 )
 
 type User struct {
 	ID          int64              `json:"id"`
 	Email       string             `json:"email"`
 	Username    string             `json:"username"`
-	AvatarURL   string             `json:"avatar_url,omitempty"`
 	Bio         string             `json:"bio,omitempty"`
 	Roles       []auth.Role        `json:"roles"`
 	Permissions []authz.Permission `json:"permissions"`
@@ -35,25 +33,14 @@ type User struct {
 }
 
 type RegisterInput struct {
-	Email    string `json:"email" binding:"required,email"`
+	Email    string `json:"email" binding:"required"`
 	Username string `json:"username" binding:"required"`
 	Password string `json:"password" binding:"required"`
-	DeviceID string `json:"device_id"`
 }
 
 type LoginInput struct {
-	Email    string `json:"email" binding:"required,email"`
+	Email    string `json:"email" binding:"required"`
 	Password string `json:"password" binding:"required"`
-	DeviceID string `json:"device_id"`
-}
-
-type RefreshInput struct {
-	RefreshToken string `json:"refresh_token" binding:"required"`
-	DeviceID     string `json:"device_id"`
-}
-
-type LogoutInput struct {
-	RefreshToken string `json:"refresh_token"`
 }
 
 type ListUsersInput struct {
@@ -75,38 +62,24 @@ type UpdateUserInput struct {
 	Status   *string `json:"status"`
 }
 
-type AuthSession struct {
-	User         User   `json:"user"`
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int64  `json:"expires_in"`
+type AuthResponse struct {
+	User        User   `json:"user"`
+	AccessToken string `json:"access_token"`
+	ExpiresIn   int64  `json:"expires_in"`
 }
 
 type UserList struct {
-	Items    []User `json:"items"`
-	Total    int64  `json:"total"`
-	Page     int32  `json:"page"`
-	PageSize int32  `json:"page_size"`
+	AvailableRoles []AvailableGlobalRole `json:"available_roles"`
+	Items          []User                `json:"items"`
+	Total          int64                 `json:"total"`
+	Page           int32                 `json:"page"`
+	PageSize       int32                 `json:"page_size"`
 }
 
 type UserCursorPage struct {
-	Items      []User      `json:"items"`
-	NextCursor *UserCursor `json:"next_cursor,omitempty"`
-}
-
-type TokenMetadata struct {
-	DeviceID  string
-	UserAgent string
-	IP        string
-	ExpiresAt time.Time
-}
-
-type RefreshToken struct {
-	UserID    int64
-	TokenHash string
-	DeviceID  string
-	ExpiresAt time.Time
-	RevokedAt *time.Time
+	AvailableRoles []AvailableGlobalRole `json:"available_roles"`
+	Items          []User                `json:"items"`
+	NextCursor     *UserCursor           `json:"next_cursor,omitempty"`
 }
 
 type Repository interface {
@@ -115,11 +88,7 @@ type Repository interface {
 	GetUserByID(ctx context.Context, id int64) (User, error)
 	ListUsers(ctx context.Context, input ListUsersInput) ([]User, int64, error)
 	ListUsersByCursor(ctx context.Context, input ListUsersInput) ([]User, error)
-	UpdateUser(ctx context.Context, id int64, input UpdateUserInput, event *audit.Event) (User, error)
-	CreateRefreshToken(ctx context.Context, userID int64, tokenHash string, meta TokenMetadata) error
-	GetRefreshToken(ctx context.Context, tokenHash string) (RefreshToken, error)
-	RevokeRefreshToken(ctx context.Context, tokenHash string) error
-	RevokeUserDeviceRefreshTokens(ctx context.Context, userID int64, deviceID string) error
+	UpdateUser(ctx context.Context, id int64, input UpdateUserInput, actorID int64) (User, error)
 }
 
 type GrantRoleInput struct {
@@ -133,7 +102,7 @@ type RevokeRoleInput struct {
 
 type UserWithPassword struct {
 	User
-	PasswordHash string
+	PasswordHash string `json:"-"`
 }
 
 type Service struct {
@@ -141,19 +110,10 @@ type Service struct {
 	roles           RoleStore
 	rolePermissions RolePermissionStore
 	jwt             *auth.JWTManager
-	accessTTL       time.Duration
-	refreshTTL      time.Duration
-	now             func() time.Time
 }
 
 func NewService(repo Repository, jwtManager *auth.JWTManager, opts ...Option) *Service {
-	s := &Service{
-		repo:       repo,
-		jwt:        jwtManager,
-		accessTTL:  defaultAccessTTL,
-		refreshTTL: defaultRefreshTTL,
-		now:        func() time.Time { return time.Now().UTC() },
-	}
+	s := &Service{repo: repo, jwt: jwtManager}
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -161,25 +121,6 @@ func NewService(repo Repository, jwtManager *auth.JWTManager, opts ...Option) *S
 }
 
 type Option func(*Service)
-
-func WithTokenTTLs(accessTTL, refreshTTL time.Duration) Option {
-	return func(s *Service) {
-		if accessTTL > 0 {
-			s.accessTTL = accessTTL
-		}
-		if refreshTTL > 0 {
-			s.refreshTTL = refreshTTL
-		}
-	}
-}
-
-func WithClock(now func() time.Time) Option {
-	return func(s *Service) {
-		if now != nil {
-			s.now = now
-		}
-	}
-}
 
 func WithRoleStore(roles RoleStore) Option {
 	return func(s *Service) {
@@ -193,92 +134,46 @@ func WithRolePermissionStore(store RolePermissionStore) Option {
 	}
 }
 
-func (s *Service) Register(ctx context.Context, actor auth.Actor, input RegisterInput) (AuthSession, error) {
+func (s *Service) Register(ctx context.Context, _ auth.Actor, input RegisterInput) (AuthResponse, error) {
 	if err := s.requireRoleStore(); err != nil {
-		return AuthSession{}, err
+		return AuthResponse{}, err
 	}
 	input.Email = normalizeEmail(input.Email)
 	input.Username = strings.TrimSpace(input.Username)
-	if input.Email == "" || input.Username == "" || input.Password == "" {
-		return AuthSession{}, apperror.BadRequest("auth.invalid_register", "email, username and password are required")
+	if !validEmail(input.Email) || input.Username == "" || !validTextLength(input.Username, 64) ||
+		utf8.RuneCountInString(input.Password) < 8 || len(input.Password) > auth.MaxPasswordBytes {
+		return AuthResponse{}, apperror.BadRequest("auth.invalid_register", "invalid email, username or password")
 	}
 	passwordHash, err := auth.HashPassword(input.Password)
 	if err != nil {
-		return AuthSession{}, err
+		return AuthResponse{}, err
 	}
 	created, err := s.repo.CreateUser(ctx, input.Email, passwordHash, input.Username)
 	if err != nil {
 		if errors.Is(err, ErrConflict) {
-			return AuthSession{}, apperror.Conflict("user.email_conflict", "email already exists")
+			return AuthResponse{}, apperror.Conflict("user.email_conflict", "email already exists")
 		}
-		return AuthSession{}, err
+		return AuthResponse{}, err
 	}
-	if _, err := s.roles.GrantRole(ctx, created.ID, auth.RoleUser, nil, "system registration"); err != nil {
-		return AuthSession{}, mapRoleError(err)
-	}
-	return s.issueSession(ctx, created, deviceID(input.DeviceID), "", "")
+	return s.issueAccessToken(ctx, created)
 }
 
-func (s *Service) Login(ctx context.Context, actor auth.Actor, input LoginInput) (AuthSession, error) {
+func (s *Service) Login(ctx context.Context, _ auth.Actor, input LoginInput) (AuthResponse, error) {
 	input.Email = normalizeEmail(input.Email)
-	if input.Email == "" || input.Password == "" {
-		return AuthSession{}, apperror.BadRequest("auth.invalid_login", "email and password are required")
+	if !validEmail(input.Email) || input.Password == "" {
+		return AuthResponse{}, apperror.BadRequest("auth.invalid_login", "invalid email or password")
 	}
 	user, err := s.repo.GetUserByEmail(ctx, input.Email)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
-			return AuthSession{}, invalidCredentials()
+			return AuthResponse{}, invalidCredentials()
 		}
-		return AuthSession{}, err
+		return AuthResponse{}, err
 	}
 	if user.Status != StatusActive || !auth.VerifyPassword(user.PasswordHash, input.Password) {
-		return AuthSession{}, invalidCredentials()
+		return AuthResponse{}, invalidCredentials()
 	}
-	return s.issueSession(ctx, user.User, deviceID(input.DeviceID), "", "")
-}
-
-func (s *Service) Refresh(ctx context.Context, actor auth.Actor, input RefreshInput) (AuthSession, error) {
-	if strings.TrimSpace(input.RefreshToken) == "" {
-		return AuthSession{}, apperror.BadRequest("auth.refresh_token_required", "refresh token is required")
-	}
-	hash := auth.HashRefreshToken(input.RefreshToken)
-	token, err := s.repo.GetRefreshToken(ctx, hash)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return AuthSession{}, apperror.Unauthorized("auth.invalid_refresh_token", "invalid refresh token")
-		}
-		return AuthSession{}, err
-	}
-	if token.RevokedAt != nil || !s.now().Before(token.ExpiresAt) {
-		return AuthSession{}, apperror.Unauthorized("auth.invalid_refresh_token", "invalid refresh token")
-	}
-	currentUser, err := s.repo.GetUserByID(ctx, token.UserID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return AuthSession{}, apperror.Unauthorized("auth.invalid_refresh_token", "invalid refresh token")
-		}
-		return AuthSession{}, err
-	}
-	if currentUser.Status != StatusActive {
-		return AuthSession{}, apperror.Unauthorized("auth.invalid_refresh_token", "invalid refresh token")
-	}
-	if err := s.repo.RevokeRefreshToken(ctx, hash); err != nil {
-		return AuthSession{}, err
-	}
-	if input.DeviceID != "" {
-		token.DeviceID = input.DeviceID
-	}
-	return s.issueSession(ctx, currentUser, token.DeviceID, "", "")
-}
-
-func (s *Service) Logout(ctx context.Context, actor auth.Actor, input LogoutInput) error {
-	if input.RefreshToken != "" {
-		return s.repo.RevokeRefreshToken(ctx, auth.HashRefreshToken(input.RefreshToken))
-	}
-	if actor.Authenticated() && actor.DeviceID != "" {
-		return s.repo.RevokeUserDeviceRefreshTokens(ctx, actor.UserID, actor.DeviceID)
-	}
-	return apperror.Unauthorized("unauthorized", "unauthorized")
+	return s.issueAccessToken(ctx, user.User)
 }
 
 func (s *Service) Me(ctx context.Context, actor auth.Actor) (User, error) {
@@ -292,12 +187,18 @@ func (s *Service) Me(ctx context.Context, actor auth.Actor) (User, error) {
 		}
 		return User{}, err
 	}
+	if user.Status != StatusActive {
+		return User{}, apperror.Unauthorized("unauthorized", "unauthorized")
+	}
 	return s.withRoles(ctx, user)
 }
 
 func (s *Service) ListUsers(ctx context.Context, actor auth.Actor, input ListUsersInput) (UserList, error) {
 	if err := authorize(actor, authz.PermissionUserManage); err != nil {
 		return UserList{}, err
+	}
+	if input.Status != "" && !validStatus(input.Status) {
+		return UserList{}, apperror.BadRequest("user.invalid_status", "invalid status")
 	}
 	if input.Page <= 0 {
 		input.Page = 1
@@ -313,7 +214,11 @@ func (s *Service) ListUsers(ctx context.Context, actor auth.Actor, input ListUse
 	if err != nil {
 		return UserList{}, err
 	}
-	return UserList{Items: users, Total: total, Page: input.Page, PageSize: input.PageSize}, nil
+	available, err := s.availableGlobalRoles(ctx, actor)
+	if err != nil {
+		return UserList{}, err
+	}
+	return UserList{AvailableRoles: available, Items: users, Total: total, Page: input.Page, PageSize: input.PageSize}, nil
 }
 
 func (s *Service) ListUsersByCursor(ctx context.Context, actor auth.Actor, input ListUsersInput) (UserCursorPage, error) {
@@ -323,24 +228,15 @@ func (s *Service) ListUsersByCursor(ctx context.Context, actor auth.Actor, input
 	if input.PageSize <= 0 || input.PageSize > 100 {
 		input.PageSize = 20
 	}
-	cursor := UserCursor{
-		CreatedAt: time.Date(9999, time.December, 31, 23, 59, 59, 999999999, time.UTC),
-		ID:        1<<63 - 1,
+	if input.Status != "" && !validStatus(input.Status) {
+		return UserCursorPage{}, apperror.BadRequest("user.invalid_status", "invalid status")
 	}
-	if input.Cursor != nil {
-		if input.Cursor.ID <= 0 || input.Cursor.CreatedAt.IsZero() {
-			return UserCursorPage{}, apperror.BadRequest("invalid_cursor", "cursor is invalid")
-		}
-		cursor = UserCursor{CreatedAt: input.Cursor.CreatedAt.UTC(), ID: input.Cursor.ID}
+	if input.Cursor != nil && (input.Cursor.ID <= 0 || input.Cursor.CreatedAt.IsZero()) {
+		return UserCursorPage{}, apperror.BadRequest("invalid_cursor", "cursor is invalid")
 	}
-	input.Cursor = &cursor
 	limit := input.PageSize
 	input.PageSize++
 	users, err := s.repo.ListUsersByCursor(ctx, input)
-	if err != nil {
-		return UserCursorPage{}, err
-	}
-	users, err = s.withRolesForUsers(ctx, users)
 	if err != nil {
 		return UserCursorPage{}, err
 	}
@@ -348,7 +244,15 @@ func (s *Service) ListUsersByCursor(ctx context.Context, actor auth.Actor, input
 	if hasMore {
 		users = users[:limit]
 	}
-	page := UserCursorPage{Items: users}
+	users, err = s.withRolesForUsers(ctx, users)
+	if err != nil {
+		return UserCursorPage{}, err
+	}
+	available, err := s.availableGlobalRoles(ctx, actor)
+	if err != nil {
+		return UserCursorPage{}, err
+	}
+	page := UserCursorPage{AvailableRoles: available, Items: users}
 	if hasMore {
 		last := users[len(users)-1]
 		page.NextCursor = &UserCursor{CreatedAt: last.CreatedAt, ID: last.ID}
@@ -360,14 +264,19 @@ func (s *Service) UpdateUser(ctx context.Context, actor auth.Actor, id int64, in
 	if err := authorize(actor, authz.PermissionUserManage); err != nil {
 		return User{}, err
 	}
-	current, err := s.repo.GetUserByID(ctx, id)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return User{}, apperror.NotFound("user.not_found", "user not found")
-		}
-		return User{}, err
+	if id <= 0 {
+		return User{}, apperror.BadRequest("user.invalid_id", "invalid user id")
 	}
-	var event *audit.Event
+	if input.Username != nil {
+		name := strings.TrimSpace(*input.Username)
+		if name == "" || !validTextLength(name, 64) {
+			return User{}, apperror.BadRequest("user.invalid_username", "username must contain 1 to 64 characters")
+		}
+		input.Username = &name
+	}
+	if input.Bio != nil && !validTextLength(*input.Bio, 500) {
+		return User{}, apperror.BadRequest("user.invalid_bio", "bio must contain at most 500 characters")
+	}
 	if input.Status != nil {
 		if !validStatus(*input.Status) {
 			return User{}, apperror.BadRequest("user.invalid_status", "invalid status")
@@ -375,20 +284,25 @@ func (s *Service) UpdateUser(ctx context.Context, actor auth.Actor, id int64, in
 		if actor.UserID == id && *input.Status != StatusActive {
 			return User{}, apperror.BadRequest("user.self_disable_forbidden", "cannot disable your own account")
 		}
-		event = statusChangeEvent(actor.UserID, id, current.Status, *input.Status)
 	}
-	user, err := s.repo.UpdateUser(ctx, id, input, event)
+	user, err := s.repo.UpdateUser(ctx, id, input, actor.UserID)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrNotFound):
 			return User{}, apperror.NotFound("user.not_found", "user not found")
+		case errors.Is(err, ErrDeleted):
+			return User{}, apperror.Conflict("user.deleted", ErrDeleted.Error())
 		case errors.Is(err, ErrLastRoot):
 			return User{}, apperror.Conflict("user.last_root", "at least one active root must remain")
 		default:
 			return User{}, err
 		}
 	}
-	return user, nil
+	users, err := s.withRolesForUsers(ctx, []User{user})
+	if err != nil {
+		return User{}, err
+	}
+	return users[0], nil
 }
 
 // statusChangeEvent describes an account status transition. A transition to the
@@ -398,10 +312,12 @@ func statusChangeEvent(actorUserID, userID int64, from, to string) *audit.Event 
 		return nil
 	}
 	action := audit.ActionUserDisabled
-	switch to {
-	case StatusActive:
+	switch {
+	case from == StatusDeleted:
+		action = audit.ActionUserRestored
+	case to == StatusActive:
 		action = audit.ActionUserEnabled
-	case StatusDeleted:
+	case to == StatusDeleted:
 		action = audit.ActionUserDeleted
 	}
 	return &audit.Event{
@@ -412,35 +328,16 @@ func statusChangeEvent(actorUserID, userID int64, from, to string) *audit.Event 
 	}
 }
 
-func (s *Service) issueSession(ctx context.Context, user User, deviceID, userAgent, ip string) (AuthSession, error) {
-	var err error
-	user, err = s.withRoles(ctx, user)
+func (s *Service) issueAccessToken(ctx context.Context, user User) (AuthResponse, error) {
+	user, err := s.withRoles(ctx, user)
 	if err != nil {
-		return AuthSession{}, err
+		return AuthResponse{}, err
 	}
-	token, refreshHash, err := auth.NewRefreshToken()
+	token, err := s.jwt.IssueAccessToken(auth.Actor{UserID: user.ID})
 	if err != nil {
-		return AuthSession{}, err
+		return AuthResponse{}, err
 	}
-	actor := auth.Actor{UserID: user.ID, Roles: user.Roles, DeviceID: deviceID}
-	access, err := s.jwt.IssueAccessToken(actor)
-	if err != nil {
-		return AuthSession{}, err
-	}
-	if err := s.repo.CreateRefreshToken(ctx, user.ID, refreshHash, TokenMetadata{
-		DeviceID:  deviceID,
-		UserAgent: userAgent,
-		IP:        ip,
-		ExpiresAt: s.now().Add(s.refreshTTL),
-	}); err != nil {
-		return AuthSession{}, err
-	}
-	return AuthSession{
-		User:         user,
-		AccessToken:  access,
-		RefreshToken: token,
-		ExpiresIn:    int64(s.accessTTL.Seconds()),
-	}, nil
+	return AuthResponse{User: user, AccessToken: token, ExpiresIn: s.jwt.ExpiresIn()}, nil
 }
 
 func (s *Service) withRoles(ctx context.Context, user User) (User, error) {
@@ -448,6 +345,9 @@ func (s *Service) withRoles(ctx context.Context, user User) (User, error) {
 		return User{}, err
 	}
 	access, err := s.roles.ListAccess(ctx, user.ID)
+	if errors.Is(err, ErrNotFound) {
+		return User{}, invalidCredentials()
+	}
 	if err != nil {
 		return User{}, mapRoleError(err)
 	}
@@ -498,17 +398,17 @@ func (s *Service) GrantRole(ctx context.Context, actor auth.Actor, userID int64,
 		return RoleAssignment{}, apperror.BadRequest("role.invalid_target", "role target is invalid")
 	}
 	role, err := auth.ParseRole(input.Role)
-	if err != nil || !auth.IsGlobalRole(role) {
+	if err != nil {
 		return RoleAssignment{}, apperror.BadRequest("role.invalid_role", "invalid role")
 	}
 	reason := strings.TrimSpace(input.Reason)
-	if reason == "" {
-		return RoleAssignment{}, apperror.BadRequest("role.reason_required", "role change reason is required")
+	if reason == "" || !validTextLength(reason, 500) {
+		return RoleAssignment{}, apperror.BadRequest("role.reason_required", "role change reason must contain 1 to 500 characters")
 	}
 	if err := s.requireRoleStore(); err != nil {
 		return RoleAssignment{}, err
 	}
-	assignment, err := s.roles.GrantRole(ctx, userID, role, &actor.UserID, reason)
+	assignment, err := s.roles.GrantRole(ctx, userID, role, actor.UserID, reason)
 	if err != nil {
 		return RoleAssignment{}, mapRoleError(err)
 	}
@@ -523,12 +423,12 @@ func (s *Service) RevokeRole(ctx context.Context, actor auth.Actor, userID int64
 		return apperror.BadRequest("role.invalid_target", "role target is invalid")
 	}
 	role, err := auth.ParseRole(roleValue)
-	if err != nil || !auth.IsGlobalRole(role) {
+	if err != nil {
 		return apperror.BadRequest("role.invalid_role", "invalid role")
 	}
 	reason := strings.TrimSpace(input.Reason)
-	if reason == "" {
-		return apperror.BadRequest("role.reason_required", "role change reason is required")
+	if reason == "" || !validTextLength(reason, 500) {
+		return apperror.BadRequest("role.reason_required", "role change reason must contain 1 to 500 characters")
 	}
 	if err := s.requireRoleStore(); err != nil {
 		return err
@@ -564,6 +464,8 @@ func mapRoleError(err error) error {
 	switch {
 	case errors.Is(err, ErrLastRoot):
 		return apperror.Conflict("role.last_root", "at least one root role must remain")
+	case errors.Is(err, ErrRoleScope):
+		return apperror.BadRequest("role.invalid_role", "global role required")
 	case errors.Is(err, ErrProtectedRole):
 		return apperror.Conflict("role.protected", "the user role cannot be revoked")
 	case errors.Is(err, ErrConflict):
@@ -583,12 +485,16 @@ func normalizeEmail(email string) string {
 	return strings.ToLower(strings.TrimSpace(email))
 }
 
-func deviceID(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return "default"
+func validTextLength(value string, maxChars int) bool {
+	return utf8.ValidString(value) && !strings.ContainsRune(value, 0) && utf8.RuneCountInString(value) <= maxChars
+}
+
+func validEmail(email string) bool {
+	if !validTextLength(email, 254) {
+		return false
 	}
-	return value
+	address, err := mail.ParseAddress(email)
+	return err == nil && address.Address == email
 }
 
 func validStatus(status string) bool {

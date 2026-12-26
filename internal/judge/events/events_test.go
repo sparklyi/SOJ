@@ -13,15 +13,15 @@ import (
 
 func TestTraceContextSerializesSeparatelyFromTraceID(t *testing.T) {
 	event := RequestEvent{
-		EventID:        "evt-request-1",
-		AttemptID:      "attempt-1",
-		TraceID:        "operator-trace",
-		TraceContext:   TraceContext{Traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", Tracestate: "vendor=value"},
-		SubmissionID:   7,
-		LanguageSlug:   "go",
-		SourceArtifact: ArtifactRef{ID: 4, StorageKey: "source/key", ContentHash: "sha256:abc"},
-		TestcaseSet:    testTestcaseSetRef(),
-		CreatedAt:      time.Unix(100, 0).UTC(),
+		EventID:      "evt-request-1",
+		AttemptID:    "attempt-1",
+		TraceID:      "operator-trace",
+		TraceContext: TraceContext{Traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", Tracestate: "vendor=value"},
+		SubmissionID: 7,
+		LanguageSlug: "go",
+		SourceCode:   "package main",
+		TestcaseSet:  testTestcaseSetRef(),
+		CreatedAt:    time.Unix(100, 0).UTC(),
 	}
 	if err := event.Validate(); err != nil {
 		t.Fatalf("Validate returned error: %v", err)
@@ -52,15 +52,15 @@ func TestTraceContextSerializesSeparatelyFromTraceID(t *testing.T) {
 
 func TestRequestEventValidateAllowsAbsentOrMalformedTraceContext(t *testing.T) {
 	event := RequestEvent{
-		EventID:        "evt-request-1",
-		AttemptID:      "attempt-1",
-		TraceID:        "trace-1",
-		TraceContext:   TraceContext{Traceparent: "not-a-w3c-traceparent"},
-		SubmissionID:   7,
-		LanguageSlug:   "go",
-		SourceArtifact: ArtifactRef{ID: 4, StorageKey: "source/key", ContentHash: "sha256:abc"},
-		TestcaseSet:    testTestcaseSetRef(),
-		CreatedAt:      time.Unix(100, 0).UTC(),
+		EventID:      "evt-request-1",
+		AttemptID:    "attempt-1",
+		TraceID:      "trace-1",
+		TraceContext: TraceContext{Traceparent: "not-a-w3c-traceparent"},
+		SubmissionID: 7,
+		LanguageSlug: "go",
+		SourceCode:   "package main",
+		TestcaseSet:  testTestcaseSetRef(),
+		CreatedAt:    time.Unix(100, 0).UTC(),
 	}
 	if err := event.Validate(); err != nil {
 		t.Fatalf("Validate returned error for malformed optional trace context: %v", err)
@@ -72,17 +72,17 @@ func TestRequestEventValidateAllowsAbsentOrMalformedTraceContext(t *testing.T) {
 	}
 }
 
-func TestRequestEventValidateRequiresProductionIdentityAndArtifactRef(t *testing.T) {
+func TestRequestEventValidateRequiresProductionIdentityAndSource(t *testing.T) {
 	event := RequestEvent{
-		EventID:        "evt-request-1",
-		AttemptID:      "attempt-1",
-		TraceID:        "trace-1",
-		SubmissionID:   7,
-		LanguageSlug:   "go",
-		SourceArtifact: ArtifactRef{ID: 4, StorageKey: "source/key", ContentHash: "sha256:abc"},
-		TestcaseSet:    testTestcaseSetRef(),
-		TimeoutMS:      1000,
-		CreatedAt:      time.Unix(100, 0).UTC(),
+		EventID:      "evt-request-1",
+		AttemptID:    "attempt-1",
+		TraceID:      "trace-1",
+		SubmissionID: 7,
+		LanguageSlug: "go",
+		SourceCode:   "package main",
+		TestcaseSet:  testTestcaseSetRef(),
+		TimeoutMS:    1000,
+		CreatedAt:    time.Unix(100, 0).UTC(),
 	}
 
 	if err := event.Validate(); err != nil {
@@ -95,9 +95,9 @@ func TestRequestEventValidateRequiresProductionIdentityAndArtifactRef(t *testing
 	}
 
 	event.AttemptID = "attempt-1"
-	event.SourceArtifact.ContentHash = ""
-	if err := event.Validate(); err == nil || !strings.Contains(err.Error(), "source_artifact.content_hash") {
-		t.Fatalf("Validate error = %v, want source artifact content hash", err)
+	event.SourceCode = ""
+	if err := event.Validate(); err == nil || !strings.Contains(err.Error(), "source_code") {
+		t.Fatalf("Validate error = %v, want source code", err)
 	}
 }
 
@@ -105,7 +105,7 @@ func testTestcaseSetRef() TestcaseSetRef {
 	return TestcaseSetRef{ID: 3, ChecksumSHA256: "cases-hash", StorageKey: "cases.zip", CaseCount: 1}
 }
 
-func TestResultProgressAndDeadLetterRequireRequestEventID(t *testing.T) {
+func TestResultRequiresRequestEventID(t *testing.T) {
 	result := ResultEvent{
 		EventID:        "evt-result-1",
 		RequestEventID: "evt-request-1",
@@ -122,38 +122,6 @@ func TestResultProgressAndDeadLetterRequireRequestEventID(t *testing.T) {
 		t.Fatalf("result Validate error = %v, want request_event_id", err)
 	}
 
-	progress := ProgressEvent{
-		EventID:        "evt-progress-1",
-		RequestEventID: "evt-request-1",
-		AttemptID:      "attempt-1",
-		TraceID:        "trace-1",
-		Phase:          "running",
-		CreatedAt:      time.Unix(102, 0).UTC(),
-	}
-	if err := progress.Validate(); err != nil {
-		t.Fatalf("progress Validate returned error: %v", err)
-	}
-	progress.RequestEventID = ""
-	if err := progress.Validate(); err == nil || !strings.Contains(err.Error(), "request_event_id") {
-		t.Fatalf("progress Validate error = %v, want request_event_id", err)
-	}
-
-	dead := DeadLetterEvent{
-		EventID:        "evt-dead-1",
-		RequestEventID: "evt-request-1",
-		AttemptID:      "attempt-1",
-		TraceID:        "trace-1",
-		ErrorClass:     "system_error",
-		SafeMessage:    "agent failed",
-		CreatedAt:      time.Unix(103, 0).UTC(),
-	}
-	if err := dead.Validate(); err != nil {
-		t.Fatalf("dead-letter Validate returned error: %v", err)
-	}
-	dead.RequestEventID = ""
-	if err := dead.Validate(); err == nil || !strings.Contains(err.Error(), "request_event_id") {
-		t.Fatalf("dead-letter Validate error = %v, want request_event_id", err)
-	}
 }
 
 func TestNormalizeVerdictMapsLegacyAndCanonicalValues(t *testing.T) {
@@ -238,53 +206,32 @@ func TestNormalizeResultKeepsInputCaseVerdicts(t *testing.T) {
 // is what lets the agent call Run instead of Judge; requiring a testcase set
 // only of submissions keeps "there is nothing to compare" from being spelled as
 // an empty one.
-func TestRequestEventValidateAcceptsRunWithoutTestcaseSet(t *testing.T) {
+func TestRequestEventValidateRequiresTestcaseSetForSubmissions(t *testing.T) {
 	event := RequestEvent{
-		EventID:        "evt-request-1",
-		AttemptID:      "attempt-1",
-		TraceID:        "trace-1",
-		RunID:          12,
-		LanguageSlug:   "go",
-		SourceArtifact: ArtifactRef{ID: 4, StorageKey: "source/key", ContentHash: "sha256:abc"},
-		Stdin:          "7 8\n",
-		CreatedAt:      time.Unix(100, 0).UTC(),
-	}
-	if err := event.Validate(); err != nil {
-		t.Fatalf("Validate returned error for a run without a testcase set: %v", err)
-	}
-}
-
-// The relaxation must be exactly as wide as the run case. A submission with no
-// testcase set would be judged against nothing, which is the failure this
-// validation exists to prevent.
-func TestRequestEventValidateStillRequiresTestcaseSetForSubmissions(t *testing.T) {
-	event := RequestEvent{
-		EventID:        "evt-request-1",
-		AttemptID:      "attempt-1",
-		TraceID:        "trace-1",
-		SubmissionID:   7,
-		LanguageSlug:   "go",
-		SourceArtifact: ArtifactRef{ID: 4, StorageKey: "source/key", ContentHash: "sha256:abc"},
-		CreatedAt:      time.Unix(100, 0).UTC(),
+		EventID:      "evt-request-1",
+		AttemptID:    "attempt-1",
+		TraceID:      "trace-1",
+		SubmissionID: 7,
+		LanguageSlug: "go",
+		SourceCode:   "package main",
+		CreatedAt:    time.Unix(100, 0).UTC(),
 	}
 	if err := event.Validate(); err == nil {
 		t.Fatal("Validate accepted a submission with no testcase set")
 	}
 }
 
-// A run has no submission_id, and a submission has no run_id. One of them must be
-// present or the result cannot be routed back to a row.
 func TestRequestEventValidateRequiresASubject(t *testing.T) {
 	event := RequestEvent{
-		EventID:        "evt-request-1",
-		AttemptID:      "attempt-1",
-		TraceID:        "trace-1",
-		LanguageSlug:   "go",
-		SourceArtifact: ArtifactRef{ID: 4, StorageKey: "source/key", ContentHash: "sha256:abc"},
-		CreatedAt:      time.Unix(100, 0).UTC(),
+		EventID:      "evt-request-1",
+		AttemptID:    "attempt-1",
+		TraceID:      "trace-1",
+		LanguageSlug: "go",
+		SourceCode:   "package main",
+		CreatedAt:    time.Unix(100, 0).UTC(),
 	}
 	if err := event.Validate(); err == nil {
-		t.Fatal("Validate accepted a request with neither submission_id nor run_id")
+		t.Fatal("Validate accepted a request with no submission_id")
 	}
 }
 

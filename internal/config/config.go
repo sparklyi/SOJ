@@ -23,7 +23,6 @@ type Config struct {
 	Storage    StorageConfig    `yaml:"storage"`
 	Judge      JudgeConfig      `yaml:"judge"`
 	Agent      AgentConfig      `yaml:"agent"`
-	Retention  RetentionConfig  `yaml:"retention"`
 	Auth       AuthConfig       `yaml:"auth"`
 	Log        LogConfig        `yaml:"log"`
 	Migrations MigrationsConfig `yaml:"migrations"`
@@ -55,7 +54,6 @@ type DatabaseConfig struct {
 type RedisConfig struct {
 	Addr             string        `yaml:"addr"`
 	Stream           string        `yaml:"stream"`
-	Group            string        `yaml:"group"`
 	BatchSize        int           `yaml:"batch_size"`
 	Block            time.Duration `yaml:"block"`
 	StreamMaxLen     int64         `yaml:"stream_max_len"`
@@ -108,8 +106,9 @@ type JudgeConfig struct {
 	// RunPerUser caps in-flight self-runs per user. The agent's capacity is
 	// shared, so without this one caller can drain every slot.
 	RunPerUser int `yaml:"run_per_user"`
-	// RunStdinMaxBytes bounds the stdin a run may carry. It is stored in the
-	// run row and placed on the request event, so it cannot be unbounded.
+	// RunResultTTL starts at completion. The in-flight deadline uses Timeout.
+	RunResultTTL time.Duration `yaml:"run_result_ttl"`
+	// RunStdinMaxBytes bounds the temporary input stored in Redis.
 	RunStdinMaxBytes int `yaml:"run_stdin_max_bytes"`
 }
 
@@ -128,27 +127,9 @@ type RunnerConfig struct {
 	User    string `yaml:"user"`
 }
 
-// RetentionConfig bounds how long the data a self-run leaves behind is kept.
-//
-// Self-runs are scratch work, so unlike a submission nothing about them has to
-// survive -- but every one of them writes a source object to storage, and
-// nothing else would ever remove it.
-type RetentionConfig struct {
-	// RunDays is how long a finished self-run and its source object are kept.
-	// Zero disables the sweep; it is the default an operator should reach for
-	// when they want retention off, so it must not read as "keep nothing".
-	RunDays int `yaml:"run_days"`
-	// RunInterval is how often the worker sweeps.
-	RunInterval time.Duration `yaml:"run_interval"`
-	// RunBatch bounds how many runs one sweep removes, so a backlog drains
-	// over several sweeps instead of one long transaction.
-	RunBatch int `yaml:"run_batch"`
-}
-
 type AuthConfig struct {
-	JWTSecret       string        `yaml:"jwt_secret" secret:"true"`
-	AccessTokenTTL  time.Duration `yaml:"access_token_ttl"`
-	RefreshTokenTTL time.Duration `yaml:"refresh_token_ttl"`
+	JWTSecret      string        `yaml:"jwt_secret" secret:"true"`
+	AccessTokenTTL time.Duration `yaml:"access_token_ttl"`
 }
 
 type LogConfig struct {
@@ -184,9 +165,9 @@ func defaults() Config {
 			ReconcileInterval: 30 * time.Second,
 		},
 		Redis: RedisConfig{
-			Addr:             "localhost:6379",
-			Stream:           "soj:judge:tasks",
-			Group:            "judge-workers",
+			Addr:   "localhost:6379",
+			Stream: "soj:judge:tasks",
+
 			BatchSize:        16,
 			Block:            5 * time.Second,
 			StreamMaxLen:     queue.DefaultStreamMaxLen,
@@ -209,18 +190,13 @@ func defaults() Config {
 			RunParallelism:   1,
 			RunPerUser:       2,
 			RunStdinMaxBytes: 64 << 10,
+			RunResultTTL:     10 * time.Minute,
 		},
 		Agent: AgentConfig{
 			HealthAddr: ":8082",
 		},
-		Retention: RetentionConfig{
-			RunDays:     7,
-			RunInterval: 10 * time.Minute,
-			RunBatch:    200,
-		},
 		Auth: AuthConfig{
-			AccessTokenTTL:  15 * time.Minute,
-			RefreshTokenTTL: 30 * 24 * time.Hour,
+			AccessTokenTTL: 15 * time.Minute,
 		},
 		Log: LogConfig{
 			Level: "info",

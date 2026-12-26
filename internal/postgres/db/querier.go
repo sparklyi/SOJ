@@ -11,206 +11,176 @@ import (
 )
 
 type Querier interface {
-	AddContestProblem(ctx context.Context, arg AddContestProblemParams) (ContestProblem, error)
-	ArchiveContest(ctx context.Context, id int64) (Contest, error)
+	// Only a contest's own DELETE RETURNING may supply retained membership.
+	// The shared problem lock serializes admission with edits and soft deletion.
+	AddContestProblem(ctx context.Context, arg AddContestProblemParams) (int64, error)
+	AddRolePermissions(ctx context.Context, arg AddRolePermissionsParams) error
 	ArchiveProblem(ctx context.Context, id int64) (Problem, error)
-	CancelPendingJudgeTaskForRejudge(ctx context.Context, arg CancelPendingJudgeTaskForRejudgeParams) (JudgeTask, error)
-	CancelQueuedRejudgeBatchItems(ctx context.Context, arg CancelQueuedRejudgeBatchItemsParams) ([]RejudgeBatchItem, error)
-	CancelRejudgeBatch(ctx context.Context, arg CancelRejudgeBatchParams) (RejudgeBatch, error)
-	// Submission tasks only. Runs are claimed by ClaimPendingRunTasks so they can
-	// be published to their own stream: playground traffic must not sit in front of
-	// formal submissions.
-	ClaimPendingJudgeTasks(ctx context.Context, limit int32) ([]JudgeTask, error)
-	ClaimPendingRunTasks(ctx context.Context, limit int32) ([]JudgeTask, error)
-	ClearCurrentProblemStatement(ctx context.Context, problemID int64) error
+	AssignContestRole(ctx context.Context, arg AssignContestRoleParams) (RoleAssignment, error)
+	// An unconfirmed dispatch may have reached the agent. Disarm its retry
+	// without dropping the result. Previously delivered work can also be queued
+	// after a timeout, and must not be published again after cancellation.
+	CancelPendingRejudgeAttempts(ctx context.Context, rejudgeBatchID pgtype.Int8) error
+	CancelRejudgeBatch(ctx context.Context, arg CancelRejudgeBatchParams) (int64, error)
+	// Claim, change state and fetch the immutable request in one statement. Only
+	// the worker dispatch path reads source. The queue publish happens afterwards.
+	ClaimPendingJudgeAttempts(ctx context.Context, limit int32) ([]ClaimPendingJudgeAttemptsRow, error)
 	ClearCurrentTestcaseSet(ctx context.Context, problemID int64) error
 	ClearProblemTags(ctx context.Context, problemID int64) error
-	CompleteProblemCheckRun(ctx context.Context, arg CompleteProblemCheckRunParams) (ProblemCheckRun, error)
-	CompleteRejudgeBatch(ctx context.Context, arg CompleteRejudgeBatchParams) (RejudgeBatch, error)
-	// "Active" is what the per-user cap is about: a run the user is still waiting
-	// on. Counted in the database so the cap holds across API replicas, where an
-	// in-process counter would silently be N times the configured value.
-	CountActiveRunsByUser(ctx context.Context, userID int64) (int64, error)
+	ClearRejudgeStandingsFinalization(ctx context.Context, id int64) error
+	ClearRolePermissions(ctx context.Context, roleID int64) error
+	// Read in a separate statement after acquiring the contest lock. The lock
+	// statement itself may have waited across a schedule boundary.
+	ContestClock(ctx context.Context) (pgtype.Timestamptz, error)
 	CountAuditEvents(ctx context.Context, arg CountAuditEventsParams) (int64, error)
 	CountContests(ctx context.Context, arg CountContestsParams) (int64, error)
-	CountLanguages(ctx context.Context, arg CountLanguagesParams) (int64, error)
+	// Hidden attempts are a page-local overlay. Never select hidden verdicts or source.
+	CountHiddenContestSubmissions(ctx context.Context, arg CountHiddenContestSubmissionsParams) ([]CountHiddenContestSubmissionsRow, error)
+	CountLanguages(ctx context.Context, enabled pgtype.Bool) (int64, error)
 	CountProblems(ctx context.Context, arg CountProblemsParams) (int64, error)
 	CountProblemsForReview(ctx context.Context) (int64, error)
-	CountRejudgeBatches(ctx context.Context, arg CountRejudgeBatchesParams) (int64, error)
-	CountSubmissions(ctx context.Context, arg CountSubmissionsParams) (int64, error)
 	CountUsers(ctx context.Context, arg CountUsersParams) (int64, error)
-	// Owner: WP4 Submission/Run
-	CreateArtifact(ctx context.Context, arg CreateArtifactParams) (Artifact, error)
-	// Owner: WP5 Contest
 	CreateContest(ctx context.Context, arg CreateContestParams) (Contest, error)
-	CreateContestRegistration(ctx context.Context, arg CreateContestRegistrationParams) (ContestRegistration, error)
-	CreateContestScoreSnapshot(ctx context.Context, arg CreateContestScoreSnapshotParams) (ContestScoreSnapshot, error)
-	CreateContestScoreSnapshotRow(ctx context.Context, arg CreateContestScoreSnapshotRowParams) (ContestScoreSnapshotRow, error)
-	CreateJudgeAttempt(ctx context.Context, arg CreateJudgeAttemptParams) (JudgeAttempt, error)
-	CreateJudgeCaseResult(ctx context.Context, arg CreateJudgeCaseResultParams) (JudgeCaseResult, error)
-	// Exactly one subject per task; the table CHECK enforces it. A run task and a
-	// submission task share the whole lifecycle, which is why they share the table.
-	CreateJudgeTask(ctx context.Context, arg CreateJudgeTaskParams) (JudgeTask, error)
-	// Owner: WP3 Problem/Storage
+	CreateContestParticipant(ctx context.Context, arg CreateContestParticipantParams) (ContestParticipant, error)
+	// Read the current set in a fresh statement after acquiring the problem lock.
+	CreateInitialJudgeAttempt(ctx context.Context, arg CreateInitialJudgeAttemptParams) (int64, error)
 	CreateProblem(ctx context.Context, arg CreateProblemParams) (Problem, error)
-	CreateProblemCheckFindings(ctx context.Context, findings []byte) ([]ProblemCheckFinding, error)
-	CreateProblemCheckRun(ctx context.Context, arg CreateProblemCheckRunParams) (ProblemCheckRun, error)
-	// Problem review workflow.
+	// Use event time after taking the row lock, even if the transaction waited.
 	CreateProblemReviewEvent(ctx context.Context, arg CreateProblemReviewEventParams) (ProblemReviewEvent, error)
-	CreateProblemStatement(ctx context.Context, arg CreateProblemStatementParams) (ProblemStatement, error)
-	CreateProblemTag(ctx context.Context, arg CreateProblemTagParams) (ProblemTag, error)
-	CreateRefreshToken(ctx context.Context, arg CreateRefreshTokenParams) (RefreshToken, error)
-	CreateRejudgeBatch(ctx context.Context, arg CreateRejudgeBatchParams) (RejudgeBatch, error)
-	CreateRejudgeBatchItem(ctx context.Context, arg CreateRejudgeBatchItemParams) (RejudgeBatchItem, error)
-	// problem_id is optional: a run attached to a problem validates the problem
-	// first, a playground run passes nothing and skips that check entirely.
-	CreateRun(ctx context.Context, arg CreateRunParams) (Run, error)
-	CreateSubmission(ctx context.Context, arg CreateSubmissionParams) (Submission, error)
-	CreateTestcaseSet(ctx context.Context, arg CreateTestcaseSetParams) (TestcaseSet, error)
-	// Owner: WP2 Auth/User
-	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
-	DeleteArtifactByID(ctx context.Context, id int64) error
-	DeleteContestProblems(ctx context.Context, contestID int64) error
-	DeleteRunByID(ctx context.Context, id int64) error
-	DisableLanguagesNotListed(ctx context.Context, arg DisableLanguagesNotListedParams) (int64, error)
-	EnsureContestProblemResultProjection(ctx context.Context, arg EnsureContestProblemResultProjectionParams) error
-	FailActiveRejudgeBatchItemByTaskID(ctx context.Context, arg FailActiveRejudgeBatchItemByTaskIDParams) (RejudgeBatchItem, error)
-	FailProblemCheckRun(ctx context.Context, arg FailProblemCheckRunParams) (ProblemCheckRun, error)
-	FailRejudgeBatch(ctx context.Context, arg FailRejudgeBatchParams) (RejudgeBatch, error)
-	FinishRejudgeBatchItem(ctx context.Context, arg FinishRejudgeBatchItemParams) (RejudgeBatchItem, error)
-	GetArtifactByID(ctx context.Context, id int64) (Artifact, error)
+	// Reuse the original submission (including source and submission time), but
+	// pin the current package and limits. A failed initial attempt can be retried
+	// by a rejudge. A still-active one cannot be included.
+	CreateRejudgeAttempts(ctx context.Context, arg CreateRejudgeAttemptsParams) (int64, error)
+	CreateRejudgeBatch(ctx context.Context, arg CreateRejudgeBatchParams) (int64, error)
+	CreateSubmission(ctx context.Context, arg CreateSubmissionParams) (CreateSubmissionRow, error)
+	CreateTestcaseSet(ctx context.Context, arg CreateTestcaseSetParams) (TestCaseSet, error)
+	CreateUser(ctx context.Context, arg CreateUserParams) (CreateUserRow, error)
+	DeleteContestParticipant(ctx context.Context, arg DeleteContestParticipantParams) (int64, error)
+	DeleteContestProblems(ctx context.Context, contestID int64) ([]int64, error)
+	DisableLanguagesNotListed(ctx context.Context, slugs []string) error
+	// Insert in a common order. A second statement sees concurrent winners under
+	// READ COMMITTED without rewriting their original spelling.
+	EnsureProblemTags(ctx context.Context, names []string) error
+	// Run only after taking the contest lock, shared with rejudge batch creation.
+	FinalizeContestStandings(ctx context.Context, id int64) (int64, error)
+	// The database clock, after lock acquisition, determines the freeze cutoff.
+	FinishJudgeAttempt(ctx context.Context, arg FinishJudgeAttemptParams) error
+	// Source is fetched separately, only for an active account. Recheck grants
+	// here so a caller cannot read a source merely by knowing a submission ID.
+	GetAuthorizedSubmissionSource(ctx context.Context, arg GetAuthorizedSubmissionSourceParams) (GetAuthorizedSubmissionSourceRow, error)
 	GetContestByID(ctx context.Context, id int64) (Contest, error)
-	GetContestRegistration(ctx context.Context, arg GetContestRegistrationParams) (ContestRegistration, error)
-	GetContestScoreSnapshotByKey(ctx context.Context, arg GetContestScoreSnapshotByKeyParams) (ContestScoreSnapshot, error)
-	GetCurrentProblemStatement(ctx context.Context, problemID int64) (ProblemStatement, error)
-	GetCurrentTestcaseSet(ctx context.Context, problemID int64) (TestcaseSet, error)
-	GetJudgeAttemptByID(ctx context.Context, id int64) (JudgeAttempt, error)
-	GetJudgeTaskByID(ctx context.Context, id int64) (JudgeTask, error)
-	GetJudgeTaskByRunID(ctx context.Context, runID pgtype.Int8) (JudgeTask, error)
-	GetJudgeTaskBySubmissionID(ctx context.Context, submissionID pgtype.Int8) (JudgeTask, error)
+	// A soft-deleted contest still governs its participants' submission history.
+	// Catalog, source authorization, admission and rejudging must use active contests.
+	GetContestForResultVisibility(ctx context.Context, id int64) (Contest, error)
+	GetContestParticipant(ctx context.Context, arg GetContestParticipantParams) (ContestParticipant, error)
+	GetContestSubmissionEligibility(ctx context.Context, arg GetContestSubmissionEligibilityParams) (GetContestSubmissionEligibilityRow, error)
+	GetCurrentTestcaseSet(ctx context.Context, problemID int64) (TestCaseSet, error)
 	GetLanguageByID(ctx context.Context, id int64) (Language, error)
-	GetLatestCompletedProblemCheckRun(ctx context.Context, arg GetLatestCompletedProblemCheckRunParams) (ProblemCheckRun, error)
-	GetLatestContestScoreSnapshot(ctx context.Context, arg GetLatestContestScoreSnapshotParams) (ContestScoreSnapshot, error)
-	GetLatestJudgeAttemptByRunID(ctx context.Context, runID pgtype.Int8) (JudgeAttempt, error)
-	GetLatestJudgeAttemptBySubmissionID(ctx context.Context, submissionID pgtype.Int8) (JudgeAttempt, error)
+	// Read content, current package and review identity from the same snapshot.
 	GetProblemByID(ctx context.Context, id int64) (GetProblemByIDRow, error)
-	GetProblemBySlug(ctx context.Context, slug string) (GetProblemBySlugRow, error)
-	GetProblemCheckFindingByID(ctx context.Context, id int64) (ProblemCheckFinding, error)
-	GetProblemCheckRunByID(ctx context.Context, id int64) (ProblemCheckRun, error)
+	// An unfinished or failed rejudge never displaces an effective verdict.
 	GetProblemStats(ctx context.Context, problemID int64) (GetProblemStatsRow, error)
-	GetQueuedRejudgeBatchItemByTaskID(ctx context.Context, taskID int64) (RejudgeBatchItem, error)
-	GetReadyTestcaseSetByID(ctx context.Context, arg GetReadyTestcaseSetByIDParams) (TestcaseSet, error)
-	GetRefreshTokenByHash(ctx context.Context, tokenHash string) (RefreshToken, error)
-	GetRejudgeBatchByID(ctx context.Context, id int64) (RejudgeBatch, error)
-	GetRunByID(ctx context.Context, id int64) (Run, error)
-	GetSubmissionByID(ctx context.Context, id int64) (GetSubmissionByIDRow, error)
+	// The target is immutable. Authorize before loading a potentially large batch.
+	GetRejudgeTarget(ctx context.Context, id int64) (GetRejudgeTargetRow, error)
 	GetUserByEmail(ctx context.Context, lower string) (User, error)
-	GetUserByID(ctx context.Context, id int64) (User, error)
-	IncrementContestScoreRevision(ctx context.Context, id int64) (int64, error)
-	LinkProblemTag(ctx context.Context, arg LinkProblemTagParams) error
+	GetUserByID(ctx context.Context, id int64) (GetUserByIDRow, error)
+	GrantGlobalRole(ctx context.Context, arg GrantGlobalRoleParams) (RoleAssignment, error)
+	HasContestProblem(ctx context.Context, arg HasContestProblemParams) (bool, error)
+	InsertJudgeCaseResults(ctx context.Context, arg InsertJudgeCaseResultsParams) error
+	IsOnlyActiveRoleHolder(ctx context.Context, arg IsOnlyActiveRoleHolderParams) (pgtype.Bool, error)
+	LinkProblemTags(ctx context.Context, arg LinkProblemTagsParams) error
 	ListAuditEvents(ctx context.Context, arg ListAuditEventsParams) ([]ListAuditEventsRow, error)
-	ListContestProblemResults(ctx context.Context, contestID int64) ([]ContestProblemResult, error)
-	ListContestProblemResultsForUsers(ctx context.Context, arg ListContestProblemResultsForUsersParams) ([]ContestProblemResult, error)
-	ListContestProblemSubmissionsForProjection(ctx context.Context, arg ListContestProblemSubmissionsForProjectionParams) ([]ListContestProblemSubmissionsForProjectionRow, error)
+	ListAvailableContestRoles(ctx context.Context) ([]ListAvailableContestRolesRow, error)
+	// Freeze uses its historical cutoff. Live/final reads use PostgreSQL time,
+	// the same clock as finished_at, inside the ranking transaction's snapshot.
+	// The order within each cell determines the first solve and preceding failures.
+	ListContestEffectiveSubmissions(ctx context.Context, arg ListContestEffectiveSubmissionsParams) ([]ListContestEffectiveSubmissionsRow, error)
+	ListContestParticipants(ctx context.Context, contestID int64) ([]ContestParticipant, error)
+	// A later withdrawal must neither expose a title nor change historical standings columns.
 	ListContestProblems(ctx context.Context, contestID int64) ([]ListContestProblemsRow, error)
-	ListContestRegistrations(ctx context.Context, arg ListContestRegistrationsParams) ([]ContestRegistration, error)
-	ListContestScoreSnapshotCandidates(ctx context.Context, arg ListContestScoreSnapshotCandidatesParams) ([]ListContestScoreSnapshotCandidatesRow, error)
-	ListContestScoreSnapshotRows(ctx context.Context, arg ListContestScoreSnapshotRowsParams) ([]ContestScoreSnapshotRow, error)
-	ListContestTerminalSubmissions(ctx context.Context, dollar_1 int64) ([]ListContestTerminalSubmissionsRow, error)
+	ListContestRoleAssignments(ctx context.Context, contestID pgtype.Int8) ([]ListContestRoleAssignmentsRow, error)
+	ListContestRolePermissions(ctx context.Context, arg ListContestRolePermissionsParams) ([]ListContestRolePermissionsRow, error)
 	ListContests(ctx context.Context, arg ListContestsParams) ([]Contest, error)
-	ListEligibleContestSubmissionsForRejudge(ctx context.Context, contestID pgtype.Int8) ([]Submission, error)
-	ListEligibleProblemSubmissionsForRejudge(ctx context.Context, problemID int64) ([]Submission, error)
-	// Self-runs past the retention window, with the storage key of the object that
-	// has to be removed before the row.
-	//
-	// Terminal status only. A run that never finished is MarkStaleRunsSystemError's
-	// business; deleting something that might still be executing would be
-	// indefensible, and that sweep has already terminated anything older than half
-	// an hour anyway.
-	//
-	// LEFT JOIN so a run whose artifact is already gone is still deleted. An inner
-	// join would hide exactly the rows that most need removing.
-	ListExpiredRuns(ctx context.Context, arg ListExpiredRunsParams) ([]ListExpiredRunsRow, error)
-	ListJudgeAttemptsByRejudgeBatch(ctx context.Context, rejudgeBatchID pgtype.Int8) ([]JudgeAttempt, error)
-	ListJudgeAttemptsBySubmissionID(ctx context.Context, submissionID pgtype.Int8) ([]JudgeAttempt, error)
-	ListJudgeCaseResultsByAttemptID(ctx context.Context, attemptID int64) ([]JudgeCaseResult, error)
-	ListJudgeTasksBySubmissionIDs(ctx context.Context, submissionIds []int64) ([]JudgeTask, error)
+	// Avoid letting contests with pending judgments starve others in a bounded batch.
+	ListContestsDueForStandings(ctx context.Context, arg ListContestsDueForStandingsParams) ([]int64, error)
+	ListFrozenStandings(ctx context.Context, arg ListFrozenStandingsParams) ([]ListFrozenStandingsRow, error)
+	ListGlobalUserAccess(ctx context.Context, userIds []int64) ([]ListGlobalUserAccessRow, error)
+	ListJudgeCaseResultsByAttemptID(ctx context.Context, judgeAttemptID int64) ([]TestCaseResult, error)
 	ListLanguages(ctx context.Context, arg ListLanguagesParams) ([]Language, error)
-	// Run source objects that no run points at.
-	//
-	// These are left by a run whose source was uploaded and whose admission was then
-	// refused, or whose process died in between: the object is written before the
-	// decision is made, so the decision is the only place that can undo it, and a
-	// crash has no place at all. Without this sweep such an object is invisible to
-	// every other query in the system and stays forever.
-	//
-	// Scoped to owner_type = 'run' and kind = 'source' so a submission's source,
-	// which is kept for rejudge, can never be picked up.
-	ListOrphanedRunArtifacts(ctx context.Context, arg ListOrphanedRunArtifactsParams) ([]ListOrphanedRunArtifactsRow, error)
-	ListProblemCheckFindingsByRunID(ctx context.Context, runID int64) ([]ProblemCheckFinding, error)
-	ListProblemCheckRunsByProblemID(ctx context.Context, arg ListProblemCheckRunsByProblemIDParams) ([]ProblemCheckRun, error)
 	ListProblemReviewEvents(ctx context.Context, problemID int64) ([]ProblemReviewEvent, error)
-	// Batched submission counts for a page of problems, so a list view never
-	// issues one stats query per row.
+	// Batch counts and first publication for the current page only.
 	ListProblemSubmissionCounts(ctx context.Context, problemIds []int64) ([]ListProblemSubmissionCountsRow, error)
-	ListProblemTags(ctx context.Context, problemID int64) ([]ProblemTag, error)
 	ListProblemTagsByProblemIDs(ctx context.Context, problemIds []int64) ([]ListProblemTagsByProblemIDsRow, error)
 	ListProblems(ctx context.Context, arg ListProblemsParams) ([]ListProblemsRow, error)
-	ListProblemsForReview(ctx context.Context, arg ListProblemsForReviewParams) ([]Problem, error)
-	ListRejudgeBatchItems(ctx context.Context, batchID int64) ([]RejudgeBatchItem, error)
-	ListRejudgeBatches(ctx context.Context, arg ListRejudgeBatchesParams) ([]RejudgeBatch, error)
-	ListScoreboardRegistrations(ctx context.Context, arg ListScoreboardRegistrationsParams) ([]ContestRegistration, error)
-	// Callers pass the effective attempt IDs from the submission records they read.
+	ListProblemsForReview(ctx context.Context, arg ListProblemsForReviewParams) ([]ListProblemsForReviewRow, error)
+	ListReadableContestIDs(ctx context.Context, userID int64) ([]int64, error)
+	ListRejudgeBatchItems(ctx context.Context, rejudgeBatchID pgtype.Int8) ([]ListRejudgeBatchItemsRow, error)
+	// Filter aggregate status before pagination. The same query handles a single
+	// batch, including the read-back within the create/cancel transaction.
+	ListRejudgeBatches(ctx context.Context, arg ListRejudgeBatchesParams) ([]ListRejudgeBatchesRow, error)
+	ListRolePermissionCodes(ctx context.Context, roleID int64) ([]string, error)
+	ListRolesWithPermissions(ctx context.Context) ([]ListRolesWithPermissionsRow, error)
+	// Live continuation pages verify the anchor and its strict predecessors.
+	// Split mixed-direction ordering into three index ranges. The uncorrelated
+	// EXISTS is evaluated once for this page, never once per returned participant.
+	ListScoreboardParticipants(ctx context.Context, arg ListScoreboardParticipantsParams) ([]ContestParticipant, error)
+	// Page and detail reads pin attempt IDs before visibility checks. Aggregate
+	// only those visible IDs and never select source, stderr or case contents.
 	ListSubmissionOutcomesByAttemptIDs(ctx context.Context, attemptIds []int64) ([]ListSubmissionOutcomesByAttemptIDsRow, error)
-	ListSubmissions(ctx context.Context, arg ListSubmissionsParams) ([]ListSubmissionsRow, error)
-	ListSubmissionsByUserBefore(ctx context.Context, arg ListSubmissionsByUserBeforeParams) ([]ListSubmissionsByUserBeforeRow, error)
-	ListUsers(ctx context.Context, arg ListUsersParams) ([]User, error)
-	LockContestProblemResultProjection(ctx context.Context, arg LockContestProblemResultProjectionParams) (ContestProblemResult, error)
-	LockContestRegistration(ctx context.Context, arg LockContestRegistrationParams) (ContestRegistration, error)
-	LockJudgeAttemptByID(ctx context.Context, id int64) (JudgeAttempt, error)
-	LockJudgeTaskByID(ctx context.Context, id int64) (JudgeTask, error)
-	LockProblemForUpdate(ctx context.Context, id int64) (LockProblemForUpdateRow, error)
-	LockRunByID(ctx context.Context, id int64) (Run, error)
-	LockSubmissionByID(ctx context.Context, id int64) (Submission, error)
-	// Serialises run admission per user so the count above cannot race an insert.
-	LockUserForRunAdmission(ctx context.Context, id int64) (int64, error)
-	MarkJudgeAttemptFinished(ctx context.Context, arg MarkJudgeAttemptFinishedParams) (JudgeAttempt, error)
-	MarkJudgeTaskDead(ctx context.Context, arg MarkJudgeTaskDeadParams) (JudgeTask, error)
-	MarkJudgeTaskDispatched(ctx context.Context, arg MarkJudgeTaskDispatchedParams) (JudgeTask, error)
-	MarkJudgeTaskDone(ctx context.Context, id int64) (JudgeTask, error)
-	MarkJudgeTaskRunning(ctx context.Context, id int64) (JudgeTask, error)
-	MarkRunRunning(ctx context.Context, id int64) (Run, error)
-	MarkStaleRunsSystemError(ctx context.Context, arg MarkStaleRunsSystemErrorParams) ([]Run, error)
-	MarkSubmissionQueued(ctx context.Context, id int64) (Submission, error)
-	MarkSubmissionRunning(ctx context.Context, id int64) (Submission, error)
-	NextProblemStatementVersion(ctx context.Context, problemID int64) (int32, error)
-	NextTestcaseSetVersion(ctx context.Context, problemID int64) (int32, error)
-	PrepareJudgeTaskForRejudge(ctx context.Context, arg PrepareJudgeTaskForRejudgeParams) (JudgeTask, error)
-	PrepareSubmissionForRejudge(ctx context.Context, id int64) (Submission, error)
-	RecoverDeadJudgeTask(ctx context.Context, arg RecoverDeadJudgeTaskParams) (RecoverDeadJudgeTaskRow, error)
-	RefreshRejudgeBatchProgress(ctx context.Context, id int64) (RejudgeBatch, error)
-	ResetStaleJudgeTasks(ctx context.Context, arg ResetStaleJudgeTasksParams) ([]ResetStaleJudgeTasksRow, error)
+	ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUsersRow, error)
+	LockContestByID(ctx context.Context, id int64) (Contest, error)
+	LockContestRejudgeProblems(ctx context.Context, contestID int64) error
+	LockContestRole(ctx context.Context, code string) (LockContestRoleRow, error)
+	LockJudgeAttemptForResult(ctx context.Context, id int64) (LockJudgeAttemptForResultRow, error)
+	LockProblemForUpdate(ctx context.Context, id int64) (Problem, error)
+	LockRejudgeBatch(ctx context.Context, id int64) (RejudgeBatch, error)
+	// Rejudge creation and final publication take the same contest lock.
+	LockRejudgeContest(ctx context.Context, id int64) (LockRejudgeContestRow, error)
+	// Serialize overlapping practice batches. A contest batch locks its problems
+	// by ID as well, so a concurrent package switch cannot split the snapshot.
+	LockRejudgeProblem(ctx context.Context, id int64) (int64, error)
+	// The global actor never carries scoped permissions. Resolve only grants in
+	// this contest, from the current role matrix, at the point of admission.
+	LockSubmissionAccount(ctx context.Context, arg LockSubmissionAccountParams) (LockSubmissionAccountRow, error)
+	// Lock the schedule before the problem and read membership after any lock wait.
+	// Registration, authoring, rejudging and finalizing also lock the contest.
+	LockSubmissionContest(ctx context.Context, id int64) (LockSubmissionContestRow, error)
+	LockSubmissionLanguage(ctx context.Context, id int64) (Language, error)
+	// Synchronize with freeze publication and serialize only the affected user's
+	// score writes. A staff submission without a participant row has no score.
+	LockSubmissionParticipant(ctx context.Context, arg LockSubmissionParticipantParams) (pgtype.Timestamptz, error)
+	LockSubmissionProblem(ctx context.Context, id int64) (LockSubmissionProblemRow, error)
+	LockUserAccount(ctx context.Context, id int64) (LockUserAccountRow, error)
+	LockUserRoleByCode(ctx context.Context, code string) (Role, error)
+	MarkFrozenStandingsPublished(ctx context.Context, id int64) (int64, error)
+	MarkJudgeAttemptDispatched(ctx context.Context, arg MarkJudgeAttemptDispatchedParams) (int64, error)
+	// Every effective verdict before the first acceptance is a penalty. Because
+	// each submission has at most one selected verdict, retries cannot add points.
+	RecomputeSubmissionScore(ctx context.Context, arg RecomputeSubmissionScoreParams) error
+	RemoveContestRole(ctx context.Context, arg RemoveContestRoleParams) (int64, error)
+	// A missing receipt can also mean that the agent is already judging. Apply
+	// the larger of the caller's stale budget and 30s compile + 30s setup +
+	// every pinned case with 1s startup overhead. Numeric interval comparison
+	// avoids both int32 multiplication and overflowing PostgreSQL intervals.
+	ResetStaleJudgeAttempts(ctx context.Context, arg ResetStaleJudgeAttemptsParams) (int64, error)
 	RestoreProblem(ctx context.Context, id int64) (Problem, error)
-	RestoreSubmissionAfterCanceledRejudge(ctx context.Context, submissionID int64) (Submission, error)
-	RetryJudgeTask(ctx context.Context, arg RetryJudgeTaskParams) (JudgeTask, error)
-	RevokeRefreshToken(ctx context.Context, tokenHash string) error
-	RevokeUserDeviceRefreshTokens(ctx context.Context, arg RevokeUserDeviceRefreshTokensParams) error
-	StartRejudgeBatchItem(ctx context.Context, arg StartRejudgeBatchItemParams) (RejudgeBatchItem, error)
+	// A failed XADD response is not proof that no message was delivered. Keep
+	// such an attempt dispatching (1) with a retry deadline. Cancellation removes
+	// the deadline but still allows a late result. Pre-publish failures are safe
+	// to cancel immediately. Lock the batch before its member, as cancellation does.
+	RetryJudgeAttemptDispatch(ctx context.Context, arg RetryJudgeAttemptDispatchParams) (int64, error)
+	RevokeGlobalRole(ctx context.Context, arg RevokeGlobalRoleParams) (int64, error)
+	SaveProblemStatement(ctx context.Context, arg SaveProblemStatementParams) (Problem, error)
+	SetProblemStatus(ctx context.Context, arg SetProblemStatusParams) (Problem, error)
+	SoftDeleteContest(ctx context.Context, id int64) (Contest, error)
+	SubmissionClock(ctx context.Context) (pgtype.Timestamptz, error)
 	UpdateContest(ctx context.Context, arg UpdateContestParams) (Contest, error)
-	UpdateContestRegistrationScore(ctx context.Context, arg UpdateContestRegistrationScoreParams) (ContestRegistration, error)
-	UpdateJudgeTaskDispatching(ctx context.Context, id int64) (JudgeTask, error)
 	UpdateLanguageAdminFields(ctx context.Context, arg UpdateLanguageAdminFieldsParams) (Language, error)
 	UpdateProblem(ctx context.Context, arg UpdateProblemParams) (Problem, error)
-	UpdateRejudgeBatchProgress(ctx context.Context, arg UpdateRejudgeBatchProgressParams) (RejudgeBatch, error)
-	UpdateRunStatus(ctx context.Context, arg UpdateRunStatusParams) (Run, error)
-	UpdateSubmissionStatus(ctx context.Context, arg UpdateSubmissionStatusParams) (Submission, error)
-	UpdateUserAdminFields(ctx context.Context, arg UpdateUserAdminFieldsParams) (User, error)
-	// Owner: WP4 Submission/Language
-	// Reconcile intentionally preserves enabled and the limits on existing rows:
-	// the language directory owns identity and metadata, administrators own
-	// enablement and limits.
-	UpsertCatalogLanguage(ctx context.Context, arg UpsertCatalogLanguageParams) (Language, error)
-	UpsertContestProblemResult(ctx context.Context, arg UpsertContestProblemResultParams) (ContestProblemResult, error)
+	UpdateUserAdminFields(ctx context.Context, arg UpdateUserAdminFieldsParams) (UpdateUserAdminFieldsRow, error)
+	// The directory owns the slug and name. Admin changes to limits and enablement
+	// survive a resync, including when a removed slug reappears.
+	UpsertCatalogLanguage(ctx context.Context, arg UpsertCatalogLanguageParams) error
 }
 
 var _ Querier = (*Queries)(nil)

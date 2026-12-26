@@ -6,6 +6,7 @@ import (
 
 	"SOJ/internal/apperror"
 	"SOJ/internal/auth"
+	"SOJ/internal/authz"
 )
 
 type stubStore struct {
@@ -21,7 +22,7 @@ func (s *stubStore) ListEvents(_ context.Context, filter ListFilter) ([]Record, 
 
 func TestListEventsRequiresAuditRead(t *testing.T) {
 	service := NewService(&stubStore{})
-	_, err := service.ListEvents(context.Background(), auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleReviewer}, Permissions: seededPermissions(auth.RoleReviewer)}, ListFilter{})
+	_, err := service.ListEvents(context.Background(), auth.Actor{UserID: 7, Roles: []auth.Role{"admin"}, Permissions: []auth.Permission{authz.PermissionSystemManage}}, ListFilter{})
 	appErr, ok := apperror.From(err)
 	if !ok || appErr.HTTPStatus != 403 || appErr.Code != "forbidden" {
 		t.Fatalf("ListEvents() error = %v, want 403 forbidden", err)
@@ -31,7 +32,7 @@ func TestListEventsRequiresAuditRead(t *testing.T) {
 func TestListEventsNormalizesPaging(t *testing.T) {
 	store := &stubStore{}
 	service := NewService(store)
-	admin := auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}
+	admin := auth.Actor{UserID: 7, Permissions: []auth.Permission{authz.PermissionAuditRead}}
 
 	list, err := service.ListEvents(context.Background(), admin, ListFilter{ObjectType: ObjectProblem, ObjectID: 42})
 	if err != nil {
@@ -56,7 +57,7 @@ func TestListEventsNormalizesPaging(t *testing.T) {
 
 func TestListEventsRejectsUnknownFilters(t *testing.T) {
 	service := NewService(&stubStore{})
-	admin := auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleRoot}, Permissions: seededPermissions(auth.RoleRoot)}
+	admin := auth.Actor{UserID: 7, Permissions: []auth.Permission{authz.PermissionAuditRead}}
 
 	if _, err := service.ListEvents(context.Background(), admin, ListFilter{ObjectType: "sprocket"}); !isBadRequest(err, "audit.invalid_object_type") {
 		t.Fatalf("unknown object type error = %v", err)

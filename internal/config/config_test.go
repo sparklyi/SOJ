@@ -80,8 +80,7 @@ judge:
   cleanup_timeout: 7s
   run_parallelism: 3
   language_slots: go=2
-retention:
-  run_days: 0
+  run_result_ttl: 5m
 worker:
   reconcile_interval: 1s
 `)
@@ -101,8 +100,8 @@ worker:
 	if cfg.Judge.RunParallelism != 3 || cfg.Judge.LanguageSlots != "go=2" {
 		t.Fatalf("Judge runs = %+v", cfg.Judge)
 	}
-	if cfg.Retention.RunDays != 0 {
-		t.Fatalf("Retention.RunDays = %d, want 0", cfg.Retention.RunDays)
+	if cfg.Judge.RunResultTTL != 5*time.Minute {
+		t.Fatalf("Judge.RunResultTTL = %s, want 5m", cfg.Judge.RunResultTTL)
 	}
 	if cfg.Worker.ReconcileInterval != time.Second {
 		t.Fatalf("Worker.ReconcileInterval = %v, want 1s", cfg.Worker.ReconcileInterval)
@@ -179,7 +178,13 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 	}{
 		{"unknown sandbox backend", "judge:\n  sandbox_backend: nonsense\n", "judge.sandbox_backend"},
 		{"unknown agent streams", "redis:\n  agent_streams: sometimes\n", "redis.agent_streams"},
-		{"negative retention", "retention:\n  run_days: -1\n", "retention.run_days"},
+		{"sub-second JWT lifetime", "auth:\n  access_token_ttl: 990ms\n", "auth.access_token_ttl"},
+		{"sub-millisecond run ttl", "judge:\n  run_result_ttl: 5us\n", "judge.run_result_ttl"},
+		{"sub-millisecond run timeout", "judge:\n  timeout: 200ns\n", "judge.timeout"},
+		{"dead stream used for results", "redis:\n  stream: tasks\n  result_stream: tasks:dead\n", "must be distinct"},
+		{"empty stream", "redis:\n  run_stream: ' '\n", "must be distinct"},
+		{"negative run ttl", "judge:\n  run_result_ttl: -1s\n", "judge.run_result_ttl"},
+		{"shared streams", "redis:\n  run_stream: same\n  result_stream: same\n", "must be distinct"},
 		{"negative batch", "judge:\n  max_batch: -1\n", "judge.max_batch"},
 		{"zero reconcile interval", "worker:\n  reconcile_interval: 0s\n", "worker.reconcile_interval"},
 	}

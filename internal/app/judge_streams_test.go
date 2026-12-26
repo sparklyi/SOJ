@@ -5,8 +5,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"SOJ/internal/config"
+	"SOJ/internal/queue"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -304,5 +306,33 @@ func TestJudgeAgentRequestQueuesTargetConfiguredStreams(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type interruptedQueue struct {
+	queue.TaskQueue
+	claimed  int
+	consumed int
+}
+
+func (q *interruptedQueue) ClaimStale(context.Context, time.Duration, int) ([]queue.Message, error) {
+	q.claimed++
+	return []queue.Message{{ID: "pending"}}, nil
+}
+func (q *interruptedQueue) Consume(context.Context, int, time.Duration) ([]queue.Message, error) {
+	q.consumed++
+	return []queue.Message{{ID: "new"}}, nil
+}
+func TestStreamReaderReclaimsInterruptedDeliveryBeforeNewWork(t *testing.T) {
+	q := &interruptedQueue{}
+	reader := streamReader{queue: q, idle: time.Minute}
+	for _, want := range []string{"pending", "new"} {
+		got, err := reader.read(t.Context(), 2, time.Second)
+		if err != nil || len(got) != 1 || got[0].ID != want {
+			t.Fatalf("read = %v, %v, want %q", got, err, want)
+		}
+	}
+	if q.claimed != 1 || q.consumed != 1 {
+		t.Fatalf("claims=%d consumes=%d", q.claimed, q.consumed)
 	}
 }

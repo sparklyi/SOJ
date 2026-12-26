@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"testing"
 	"time"
@@ -15,6 +16,10 @@ import (
 
 type contestRoleMemoryStore struct {
 	roles map[[2]int64][]auth.Role
+}
+
+func (s *contestRoleMemoryStore) ListAvailableContestRoles(context.Context) ([]AvailableContestRole, error) {
+	return []AvailableContestRole{{Code: "contest_staff", DisplayName: "Contest Staff"}}, nil
 }
 
 func (s *contestRoleMemoryStore) ListContestIDs(_ context.Context, userID int64) ([]int64, error) {
@@ -73,6 +78,10 @@ func (privateContestReaderStore) GetContest(context.Context, int64) (ContestReco
 	return ContestRecord{ID: 9, OwnerUserID: 1, Visibility: VisibilityPrivate}, nil
 }
 
+func (s privateContestReaderStore) GetContestForResultVisibility(ctx context.Context, id int64) (ContestRecord, error) {
+	return s.GetContest(ctx, id)
+}
+
 func (privateContestReaderStore) ListContests(context.Context, ListContestFilter) ([]ContestRecord, int64, error) {
 	return nil, 0, nil
 }
@@ -81,16 +90,16 @@ func (privateContestReaderStore) ListContestsByCursor(context.Context, ListConte
 	return nil, nil
 }
 
+func (privateContestReaderStore) HasContestProblem(context.Context, int64, int64) (bool, error) {
+	return false, nil
+}
+
 func (privateContestReaderStore) ListContestProblems(context.Context, int64) ([]ContestProblem, error) {
 	return nil, nil
 }
 
 func (privateContestReaderStore) GetRegistration(context.Context, int64, int64) (ContestRegistration, error) {
 	return ContestRegistration{}, nil
-}
-
-func (privateContestReaderStore) ListRegistrations(context.Context, int64) ([]ContestRegistration, error) {
-	return nil, nil
 }
 
 type recordingContestReaderStore struct {
@@ -102,6 +111,10 @@ func (s *recordingContestReaderStore) GetContest(context.Context, int64) (Contes
 	return ContestRecord{}, nil
 }
 
+func (s *recordingContestReaderStore) GetContestForResultVisibility(ctx context.Context, id int64) (ContestRecord, error) {
+	return s.GetContest(ctx, id)
+}
+
 func (s *recordingContestReaderStore) ListContests(_ context.Context, filter ListContestFilter) ([]ContestRecord, int64, error) {
 	s.filter = filter
 	return append([]ContestRecord(nil), s.contests...), int64(len(s.contests)), nil
@@ -109,6 +122,10 @@ func (s *recordingContestReaderStore) ListContests(_ context.Context, filter Lis
 
 func (s *recordingContestReaderStore) ListContestsByCursor(context.Context, ListContestFilter) ([]ContestRecord, error) {
 	return nil, nil
+}
+
+func (s *recordingContestReaderStore) HasContestProblem(context.Context, int64, int64) (bool, error) {
+	return false, nil
 }
 
 func (s *recordingContestReaderStore) ListContestProblems(context.Context, int64) ([]ContestProblem, error) {
@@ -119,13 +136,9 @@ func (s *recordingContestReaderStore) GetRegistration(context.Context, int64, in
 	return ContestRegistration{}, nil
 }
 
-func (s *recordingContestReaderStore) ListRegistrations(context.Context, int64) ([]ContestRegistration, error) {
-	return nil, nil
-}
-
 func TestContestRoleMakesOnlyItsContestReadable(t *testing.T) {
 	roles := &contestRoleMemoryStore{roles: map[[2]int64][]auth.Role{
-		{9, 7}: {auth.RoleContestStaff},
+		{9, 7}: {"contest_staff"},
 	}}
 	reader := NewContestReader(privateContestReaderStore{}, nil, roles)
 
@@ -139,7 +152,7 @@ func TestContestRoleMakesOnlyItsContestReadable(t *testing.T) {
 
 func TestContestRoleIsIncludedInListVisibilityFilter(t *testing.T) {
 	store := &recordingContestReaderStore{contests: []ContestRecord{{ID: 9, Visibility: VisibilityPrivate}}}
-	roles := &contestRoleMemoryStore{roles: map[[2]int64][]auth.Role{{9, 7}: {auth.RoleContestStaff}}}
+	roles := &contestRoleMemoryStore{roles: map[[2]int64][]auth.Role{{9, 7}: {"contest_staff"}}}
 	reader := NewContestReader(store, nil, roles)
 
 	list, err := reader.ListContests(t.Context(), auth.Actor{UserID: 7}, ListContestFilter{PageSize: 20})
@@ -149,7 +162,7 @@ func TestContestRoleIsIncludedInListVisibilityFilter(t *testing.T) {
 	if len(list.Items) != 1 || list.Items[0].ID != 9 {
 		t.Fatalf("list items = %+v, want contest 9", list.Items)
 	}
-	if !containsContestID(store.filter.VisibleToContestIDs, 9) {
+	if !slices.Contains(store.filter.VisibleToContestIDs, 9) {
 		t.Fatalf("visible contest ids = %v, want contest 9", store.filter.VisibleToContestIDs)
 	}
 }
@@ -194,21 +207,21 @@ func TestListContestsOffsetRange(t *testing.T) {
 }
 
 func TestContestManagerCanWriteWithoutGlobalAdmin(t *testing.T) {
-	err := requireContestManager(auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleContestManager}, Permissions: seededPermissions(auth.RoleContestManager)}, ContestRecord{ID: 9, OwnerUserID: 1})
+	err := requireContestManager(auth.Actor{UserID: 7, Roles: []auth.Role{"contest_manager"}, Permissions: seededPermissions("contest_manager")}, ContestRecord{ID: 9, OwnerUserID: 1})
 	if err != nil {
 		t.Fatalf("contest manager write error = %v", err)
 	}
-	if err := requireContestManager(auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleContestStaff}, Permissions: seededPermissions(auth.RoleContestStaff)}, ContestRecord{ID: 9, OwnerUserID: 1}); err == nil {
+	if err := requireContestManager(auth.Actor{UserID: 7, Roles: []auth.Role{"contest_staff"}, Permissions: seededPermissions("contest_staff")}, ContestRecord{ID: 9, OwnerUserID: 1}); err == nil {
 		t.Fatal("contest staff unexpectedly received manager permission")
 	}
 }
 
 func TestContestJudgeCanRejudgeButStaffCannot(t *testing.T) {
 	contest := ContestRecord{ID: 9, OwnerUserID: 1}
-	if err := requireContestJudge(auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleContestJudge}, Permissions: seededPermissions(auth.RoleContestJudge)}, contest); err != nil {
+	if err := requireContestJudge(auth.Actor{UserID: 7, Roles: []auth.Role{"contest_judge"}, Permissions: seededPermissions("contest_judge")}, contest); err != nil {
 		t.Fatalf("contest judge rejudge error = %v", err)
 	}
-	if err := requireContestJudge(auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleContestStaff}, Permissions: seededPermissions(auth.RoleContestStaff)}, contest); err == nil {
+	if err := requireContestJudge(auth.Actor{UserID: 7, Roles: []auth.Role{"contest_staff"}, Permissions: seededPermissions("contest_staff")}, contest); err == nil {
 		t.Fatal("contest staff unexpectedly received judge permission")
 	}
 }
@@ -219,11 +232,11 @@ func TestContestStaffCannotSeeFullSubmissionDiagnostics(t *testing.T) {
 	judgedAt := now
 	sub := submission.ContestSubmissionVisibility{SubmittedAt: now.Add(-2 * time.Hour), JudgedAt: &judgedAt}
 
-	staff := submissionResultVisibility(contest, auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleContestStaff}, Permissions: seededPermissions(auth.RoleContestStaff)}, sub, now)
+	staff := submissionResultVisibility(contest, auth.Actor{UserID: 7, Roles: []auth.Role{"contest_staff"}, Permissions: seededPermissions("contest_staff")}, sub, now)
 	if staff.Visibility != "frozen" || staff.ShowAdminDiagnostics {
 		t.Fatalf("staff visibility = %+v, want frozen without diagnostics", staff)
 	}
-	judge := submissionResultVisibility(contest, auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleContestJudge}, Permissions: seededPermissions(auth.RoleContestJudge)}, sub, now)
+	judge := submissionResultVisibility(contest, auth.Actor{UserID: 7, Roles: []auth.Role{"contest_judge"}, Permissions: seededPermissions("contest_judge")}, sub, now)
 	if judge.Visibility != "visible" || !judge.ShowAdminDiagnostics {
 		t.Fatalf("judge visibility = %+v, want visible diagnostics", judge)
 	}
@@ -232,12 +245,12 @@ func TestContestStaffCannotSeeFullSubmissionDiagnostics(t *testing.T) {
 type publicContestReaderStore struct{ privateContestReaderStore }
 
 func (publicContestReaderStore) GetContest(context.Context, int64) (ContestRecord, error) {
-	return ContestRecord{ID: 9, OwnerUserID: 1, Visibility: VisibilityPublic}, nil
+	return ContestRecord{ID: 9, OwnerUserID: 1, Visibility: VisibilityPublic, Status: StatusPublished}, nil
 }
 
 func TestContestRecordExposesCurrentUserRoles(t *testing.T) {
 	roles := &contestRoleMemoryStore{roles: map[[2]int64][]auth.Role{
-		{9, 7}: {auth.RoleContestStaff, auth.RoleContestJudge},
+		{9, 7}: {"contest_staff", "contest_judge"},
 	}}
 	reader := NewContestReader(privateContestReaderStore{}, nil, roles)
 
@@ -245,7 +258,7 @@ func TestContestRecordExposesCurrentUserRoles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetContest error = %v", err)
 	}
-	want := []auth.Role{auth.RoleContestJudge, auth.RoleContestStaff}
+	want := []auth.Role{"contest_judge", "contest_staff"}
 	if len(record.CurrentUserRoles) != len(want) {
 		t.Fatalf("current user roles = %v, want %v", record.CurrentUserRoles, want)
 	}
@@ -259,9 +272,12 @@ func TestContestRecordExposesCurrentUserRoles(t *testing.T) {
 func TestContestRecordExposesEmptyRolesForViewersWithoutRoles(t *testing.T) {
 	reader := NewContestReader(publicContestReaderStore{}, nil, nil)
 
-	record, err := reader.GetContest(t.Context(), auth.Actor{UserID: 42, Role: auth.RoleUser}, 9)
+	record, err := reader.GetContest(t.Context(), auth.Actor{UserID: 42, Roles: []auth.Role{auth.RoleUser}}, 9)
 	if err != nil {
 		t.Fatalf("GetContest error = %v", err)
+	}
+	if record.CurrentUserPermissions == nil || len(record.CurrentUserPermissions) != 0 {
+		t.Fatalf("unexpected permissions: %v", record.CurrentUserPermissions)
 	}
 	if record.CurrentUserRoles == nil {
 		t.Fatal("current user roles = nil, want empty array")
@@ -275,8 +291,8 @@ func TestListContestRolesRequiresContestManager(t *testing.T) {
 	repo := newMemoryRepository()
 	repo.contests[9] = ContestRecord{ID: 9, OwnerUserID: 1, Visibility: VisibilityPrivate, Status: StatusPublished}
 	roles := &contestRoleMemoryStore{roles: map[[2]int64][]auth.Role{
-		{9, 7}: {auth.RoleContestManager},
-		{9, 8}: {auth.RoleContestStaff},
+		{9, 7}: {"contest_manager"},
+		{9, 8}: {"contest_staff"},
 	}}
 	reader := NewContestReader(repo, nil, roles)
 	service := NewService(
@@ -301,7 +317,7 @@ func TestListContestRolesRequiresContestManager(t *testing.T) {
 	if _, err := service.ListContestRoles(t.Context(), auth.Actor{}, 9); err == nil {
 		t.Fatal("anonymous actor can list role assignments")
 	}
-	admin := auth.Actor{UserID: 5, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}
+	admin := auth.Actor{UserID: 5, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}
 	if _, err := service.ListContestRoles(t.Context(), admin, 9); err != nil {
 		t.Fatalf("admin ListContestRoles error = %v", err)
 	}

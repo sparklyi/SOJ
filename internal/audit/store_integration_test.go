@@ -10,13 +10,14 @@ import (
 
 	"SOJ/internal/postgres/db"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Requires a disposable Postgres database seeded by the repository migrations:
 //
 //	SOJ_TEST_DATABASE_DSN=postgres://... go test ./internal/audit/...
-func newIntegrationStore(t *testing.T) (*PostgresStore, *pgxpool.Pool) {
+func newIntegrationStore(t *testing.T) (*PostgresStore, pgx.Tx) {
 	t.Helper()
 	dsn := os.Getenv("SOJ_TEST_DATABASE_DSN")
 	if dsn == "" {
@@ -25,28 +26,28 @@ func newIntegrationStore(t *testing.T) (*PostgresStore, *pgxpool.Pool) {
 	ctx := context.Background()
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
-		t.Fatalf("connect postgres: %v", err)
+		t.Fatal("invalid test database configuration")
 	}
 	t.Cleanup(pool.Close)
-	if err := pool.Ping(ctx); err != nil {
-		t.Fatalf("ping postgres: %v", err)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal("cannot begin audit integration test transaction")
 	}
-	return NewPostgresStore(db.New(pool)), pool
+	t.Cleanup(func() { _ = tx.Rollback(ctx) })
+	return NewPostgresStore(db.New(tx)), tx
 }
 
 func TestPostgresStoreFiltersByObjectAndResolvesActor(t *testing.T) {
-	store, pool := newIntegrationStore(t)
+	store, tx := newIntegrationStore(t)
 	ctx := context.Background()
-	base := (time.Now().UnixNano() & ((1 << 50) - 1)) * 16
-	userID, objectID := base+1, base+2
-	username := fmt.Sprintf("it-audit-%d", userID)
-
-	if _, err := pool.Exec(ctx, `INSERT INTO users (id, email, password_hash, username, status)
-		VALUES ($1, $2, 'hash', $3, 'active')`,
-		userID, fmt.Sprintf("it-audit-%d@example.test", userID), username); err != nil {
+	objectID := time.Now().UnixNano()
+	username := fmt.Sprintf("it-audit-%d", objectID)
+	var userID int64
+	if err := tx.QueryRow(ctx, `INSERT INTO users (email, password_hash, username)
+        VALUES ($1, 'hash', $2) RETURNING id`, username+"@example.test", username).Scan(&userID); err != nil {
 		t.Fatalf("seed user: %v", err)
 	}
-	if err := Insert(ctx, pool, Event{
+	if err := Insert(ctx, tx, Event{
 		ActorUserID: userID,
 		Action:      ActionProblemArchived,
 		ObjectType:  ObjectProblem,
@@ -56,7 +57,7 @@ func TestPostgresStoreFiltersByObjectAndResolvesActor(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Insert(archive) error = %v", err)
 	}
-	if err := Insert(ctx, pool, Event{
+	if err := Insert(ctx, tx, Event{
 		ActorUserID: userID,
 		Action:      ActionProblemRestored,
 		ObjectType:  ObjectProblem,
@@ -65,7 +66,7 @@ func TestPostgresStoreFiltersByObjectAndResolvesActor(t *testing.T) {
 		t.Fatalf("Insert(restore) error = %v", err)
 	}
 	// A different object and type must not leak into the filtered page.
-	if err := Insert(ctx, pool, Event{
+	if err := Insert(ctx, tx, Event{
 		ActorUserID: userID,
 		Action:      ActionUserDisabled,
 		ObjectType:  ObjectUser,
@@ -83,6 +84,9 @@ func TestPostgresStoreFiltersByObjectAndResolvesActor(t *testing.T) {
 	}
 	if page[0].Action != ActionProblemRestored || page[1].Action != ActionProblemArchived {
 		t.Fatalf("ListEvents() order = [%s, %s], want newest first", page[0].Action, page[1].Action)
+	}
+	if page[0].ObjectID != objectID || page[0].ObjectType != ObjectProblem || page[0].Reason != "" || page[1].Reason != "retired" {
+		t.Fatal("unexpected object or reason")
 	}
 	if page[0].ActorUsername != username {
 		t.Fatalf("actor username = %q, want %q", page[0].ActorUsername, username)

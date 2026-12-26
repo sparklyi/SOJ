@@ -3,7 +3,6 @@ package submission
 import (
 	"archive/zip"
 	"bytes"
-	"context"
 	"errors"
 	"io"
 	"strings"
@@ -11,16 +10,13 @@ import (
 	"time"
 
 	"SOJ/internal/problem"
-	"SOJ/internal/storage"
 )
 
-func TestObjectSourceStoreGetReturnsCloseError(t *testing.T) {
-	closeErr := errors.New("close source object")
-	store := &recordingObjectStorage{body: &closeErrorReadCloser{Reader: strings.NewReader("source"), err: closeErr}}
-
-	_, err := NewObjectSourceStore(store).Get(context.Background(), "submissions/1/source")
-	if !errors.Is(err, closeErr) {
-		t.Fatalf("Get error = %v, want close error %v", err, closeErr)
+func TestReadLimitedObjectReturnsCloseError(t *testing.T) {
+	closeErr := errors.New("close test archive")
+	body := &closeErrorReadCloser{Reader: strings.NewReader("archive"), err: closeErr}
+	if _, err := readLimitedObject(body, 1024); !errors.Is(err, closeErr) {
+		t.Fatalf("readLimitedObject error = %v, want close error %v", err, closeErr)
 	}
 }
 
@@ -68,24 +64,4 @@ type closeErrorReadCloser struct {
 
 func (r *closeErrorReadCloser) Close() error {
 	return r.err
-}
-
-type recordingObjectStorage struct {
-	body io.ReadCloser
-}
-
-func (s *recordingObjectStorage) Put(context.Context, storage.Object) (storage.ObjectInfo, error) {
-	return storage.ObjectInfo{}, nil
-}
-
-func (s *recordingObjectStorage) Get(context.Context, string) (io.ReadCloser, storage.ObjectInfo, error) {
-	return s.body, storage.ObjectInfo{}, nil
-}
-
-func (s *recordingObjectStorage) Delete(context.Context, string) error {
-	return nil
-}
-
-func (s *recordingObjectStorage) Stat(context.Context, string) (storage.ObjectInfo, error) {
-	return storage.ObjectInfo{}, nil
 }

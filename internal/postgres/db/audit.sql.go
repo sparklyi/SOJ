@@ -14,14 +14,14 @@ import (
 const countAuditEvents = `-- name: CountAuditEvents :one
 SELECT count(*)::bigint
 FROM audit_events AS e
-WHERE ($1::text IS NULL OR e.object_type = $1::text)
+WHERE ($1::smallint IS NULL OR e.object_type = $1::smallint)
   AND ($2::bigint IS NULL OR e.object_id = $2::bigint)
   AND ($3::bigint IS NULL OR e.actor_user_id = $3::bigint)
   AND ($4::text IS NULL OR e.action = $4::text)
 `
 
 type CountAuditEventsParams struct {
-	ObjectType pgtype.Text `db:"object_type" json:"object_type"`
+	ObjectType pgtype.Int2 `db:"object_type" json:"object_type"`
 	ObjectID   pgtype.Int8 `db:"object_id" json:"object_id"`
 	ActorID    pgtype.Int8 `db:"actor_id" json:"actor_id"`
 	Action     pgtype.Text `db:"action" json:"action"`
@@ -52,20 +52,20 @@ SELECT
     e.created_at
 FROM audit_events AS e
 LEFT JOIN users AS u ON u.id = e.actor_user_id
-WHERE ($1::text IS NULL OR e.object_type = $1::text)
+WHERE ($1::smallint IS NULL OR e.object_type = $1::smallint)
   AND ($2::bigint IS NULL OR e.object_id = $2::bigint)
   AND ($3::bigint IS NULL OR e.actor_user_id = $3::bigint)
   AND ($4::text IS NULL OR e.action = $4::text)
 ORDER BY e.created_at DESC, e.id DESC
-LIMIT $6 OFFSET $5
+LIMIT $6 OFFSET $5::bigint
 `
 
 type ListAuditEventsParams struct {
-	ObjectType pgtype.Text `db:"object_type" json:"object_type"`
+	ObjectType pgtype.Int2 `db:"object_type" json:"object_type"`
 	ObjectID   pgtype.Int8 `db:"object_id" json:"object_id"`
 	ActorID    pgtype.Int8 `db:"actor_id" json:"actor_id"`
 	Action     pgtype.Text `db:"action" json:"action"`
-	Offset     int32       `db:"offset" json:"offset"`
+	Offset     int64       `db:"offset" json:"offset"`
 	Limit      int32       `db:"limit" json:"limit"`
 }
 
@@ -74,9 +74,9 @@ type ListAuditEventsRow struct {
 	ActorUserID   pgtype.Int8        `db:"actor_user_id" json:"actor_user_id"`
 	ActorUsername pgtype.Text        `db:"actor_username" json:"actor_username"`
 	Action        string             `db:"action" json:"action"`
-	ObjectType    string             `db:"object_type" json:"object_type"`
-	ObjectID      pgtype.Int8        `db:"object_id" json:"object_id"`
-	Reason        string             `db:"reason" json:"reason"`
+	ObjectType    int16              `db:"object_type" json:"object_type"`
+	ObjectID      int64              `db:"object_id" json:"object_id"`
+	Reason        pgtype.Text        `db:"reason" json:"reason"`
 	Metadata      []byte             `db:"metadata" json:"metadata"`
 	CreatedAt     pgtype.Timestamptz `db:"created_at" json:"created_at"`
 }

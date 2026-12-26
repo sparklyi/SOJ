@@ -23,7 +23,7 @@ func TestMetricsExposeJudgeAgentAndSandboxSignals(t *testing.T) {
 	metrics.RecordSandboxCleanupFailure("docker", "container")
 	metrics.RecordSandboxCleanupTimeout("docker", "workspace")
 	metrics.RecordReadinessCheck("redis.request_stream", "success", 10*time.Millisecond)
-	metrics.RecordJudgeTaskRecovery("recover_dead_task", "success")
+	metrics.RecordReconcilerAction("reset_stale_tasks", "success", 0)
 	metrics.RecordReconcilerAction("reset_stale_tasks", "success", 2)
 	metrics.RecordRejudgeBatch("create", "problem", "success")
 	metrics.RecordJudgeRequestPayloadSize(1024)
@@ -53,8 +53,7 @@ func TestMetricsExposeJudgeAgentAndSandboxSignals(t *testing.T) {
 		`soj_sandbox_cleanup_timeouts_total{backend="docker",resource="workspace",service="test"} 1`,
 		"soj_readiness_checks_total",
 		"soj_readiness_check_duration_seconds",
-		"soj_worker_judge_task_recovery_total",
-		"soj_worker_reconciliation_total",
+		`soj_worker_reconciliation_total{action="reset_stale_tasks",result="success",service="test"} 2`,
 		`soj_rejudge_batches_total{action="create",result="success",service="test",target="problem"} 1`,
 		"soj_worker_judge_request_payload_size_bytes",
 		"soj_judge_agent_testcase_cache_total",

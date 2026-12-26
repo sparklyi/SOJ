@@ -13,11 +13,11 @@ func TestRBACProblemPolicyCanCreate(t *testing.T) {
 		role auth.Role
 		want bool
 	}{
-		{name: "admin", role: auth.RoleAdmin, want: true},
+		{name: "admin", role: "admin", want: true},
 		{name: "root", role: auth.RoleRoot, want: true},
-		{name: "author", role: auth.RoleAuthor, want: true},
+		{name: "author", role: "author", want: true},
 		{name: "user", role: auth.RoleUser, want: false},
-		{name: "reviewer", role: auth.RoleReviewer, want: false},
+		{name: "reviewer", role: "reviewer", want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -34,7 +34,7 @@ func TestRBACProblemPolicyFullAccessRolesBypassOwnership(t *testing.T) {
 	policy := RBACProblemPolicy{}
 	other := ProblemRecord{ID: 1, OwnerUserID: 99}
 
-	for _, role := range []auth.Role{auth.RoleAdmin, auth.RoleRoot} {
+	for _, role := range []auth.Role{"admin", auth.RoleRoot} {
 		actor := auth.Actor{UserID: 11, Roles: []auth.Role{role}, Permissions: seededPermissions(role)}
 		if err := policy.CanEdit(actor, other); err != nil {
 			t.Fatalf("%s CanEdit error = %v", role, err)
@@ -58,7 +58,7 @@ func TestRBACProblemPolicyAuthorIsScopedToOwnProblems(t *testing.T) {
 	policy := RBACProblemPolicy{}
 	own := ProblemRecord{ID: 1, OwnerUserID: 11}
 	other := ProblemRecord{ID: 2, OwnerUserID: 99}
-	author := auth.Actor{UserID: 11, Roles: []auth.Role{auth.RoleAuthor}, Permissions: seededPermissions(auth.RoleAuthor)}
+	author := auth.Actor{UserID: 11, Roles: []auth.Role{"author"}, Permissions: seededPermissions("author")}
 
 	if err := policy.CanEdit(author, own); err != nil {
 		t.Fatalf("author CanEdit(own) error = %v", err)
@@ -84,12 +84,12 @@ func TestRBACProblemPolicyReviewerCannotDecideOwnProblem(t *testing.T) {
 	policy := RBACProblemPolicy{}
 	problem := ProblemRecord{ID: 1, OwnerUserID: 11}
 
-	self := auth.Actor{UserID: 11, Roles: []auth.Role{auth.RoleReviewer, auth.RoleAuthor}, Permissions: seededPermissions(auth.RoleReviewer, auth.RoleAuthor)}
+	self := auth.Actor{UserID: 11, Roles: []auth.Role{"reviewer", "author"}, Permissions: seededPermissions("reviewer", "author")}
 	if err := policy.CanDecideReview(self, problem); err == nil {
 		t.Fatal("self review allowed, want forbidden")
 	}
 
-	peer := auth.Actor{UserID: 12, Roles: []auth.Role{auth.RoleReviewer}, Permissions: seededPermissions(auth.RoleReviewer)}
+	peer := auth.Actor{UserID: 12, Roles: []auth.Role{"reviewer"}, Permissions: seededPermissions("reviewer")}
 	if err := policy.CanDecideReview(peer, problem); err != nil {
 		t.Fatalf("reviewer CanDecideReview error = %v", err)
 	}
@@ -100,7 +100,7 @@ func TestRBACProblemPolicyReviewerCannotDecideOwnProblem(t *testing.T) {
 
 func TestRBACProblemPolicyOperatorCannotAuthorProblems(t *testing.T) {
 	policy := RBACProblemPolicy{}
-	operator := auth.Actor{UserID: 11, Roles: []auth.Role{auth.RoleOperator}, Permissions: seededPermissions(auth.RoleOperator)}
+	operator := auth.Actor{UserID: 11, Roles: []auth.Role{"operator"}, Permissions: seededPermissions("operator")}
 	if err := policy.CanRejudge(operator); err != nil {
 		t.Fatalf("operator CanRejudge error = %v", err)
 	}

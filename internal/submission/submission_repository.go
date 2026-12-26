@@ -3,259 +3,235 @@ package submission
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
-	"SOJ/internal/judge"
-	"SOJ/internal/postgres"
+	"SOJ/internal/apperror"
+	"SOJ/internal/authz"
 	"SOJ/internal/postgres/db"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-func (r *SQLRepository) CreateSubmission(ctx context.Context, arg SubmissionRecord) (SubmissionRecord, error) {
-	row, err := createSubmissionRow(ctx, r.q, arg)
-	return submissionRecord(row), err
-}
+const (
+	publishedContest   = 1
+	publicProblem      = 1
+	contestOnlyProblem = 2
+)
 
-func (r *SQLRepository) CreateSubmissionWithTask(ctx context.Context, arg SubmissionRecord, nextRunAt time.Time) (SubmissionRecord, JudgeTaskRecord, error) {
-	if r.txRunner == nil {
-		return SubmissionRecord{}, JudgeTaskRecord{}, errors.New("transaction runner is required to create submission with judge task")
-	}
-
-	var submission SubmissionRecord
-	var task JudgeTaskRecord
-	err := postgres.WithTx(ctx, r.txRunner, func(tx pgx.Tx) error {
-		q := r.q.WithTx(tx)
-		submissionRow, err := createSubmissionRow(ctx, q, arg)
+// Lock contest before problem. Read the current test set only after the
+// problem lock, in a fresh READ COMMITTED snapshot after any package swap.
+func (r *SQLRepository) CreateSubmissionWithAttempt(ctx context.Context, userID int64, input CreateSubmissionInput) (SubmissionRecord, error) {
+	var record SubmissionRecord
+	err := r.withTx(ctx, func(q *db.Queries, _ pgx.Tx) error {
+		var contest db.LockSubmissionContestRow
+		var err error
+		if input.ContestID != nil {
+			contest, err = q.LockSubmissionContest(ctx, *input.ContestID)
+			if err != nil {
+				return mapNotFound(err, "contest.not_found", "contest not found")
+			}
+		}
+		problem, err := q.LockSubmissionProblem(ctx, input.ProblemID)
+		if err != nil {
+			return mapNotFound(err, "problem.not_ready", "problem is not ready for judge")
+		}
+		if problem.TimeLimitMs <= 0 || problem.MemoryLimitKb <= 0 {
+			return apperror.Conflict("problem.invalid_limits", "problem limits must be positive")
+		}
+		account, err := lockSubmissionAccount(ctx, q, userID, input.ContestID)
 		if err != nil {
 			return err
 		}
-		submission = submissionRecord(submissionRow)
-		taskRow, err := q.CreateJudgeTask(ctx, db.CreateJudgeTaskParams{
-			SubmissionID: validInt8(submission.ID),
-			Status:       "pending",
-			NextRunAt:    timestamptz(nextRunAt),
+		if input.ContestID == nil {
+			if problem.Visibility != publicProblem && problem.OwnerUserID != userID &&
+				!slices.Contains(account.Permissions, string(authz.PermissionProblemManageAll)) {
+				return apperror.NotFound("problem.not_found", "problem not found")
+			}
+		} else if err := authorizeContestSubmission(ctx, q, account, problem, contest); err != nil {
+			return err
+		}
+		language, err := q.LockSubmissionLanguage(ctx, input.LanguageID)
+		if err != nil {
+			return mapNotFound(err, "submission.language_not_found", "language not found")
+		}
+		if err := requireLanguageEnabled(languageRecord(language)); err != nil {
+			return err
+		}
+		// Do not backdate a submission to the start of a transaction that
+		// waited for a lock across the end of the contest.
+		now, err := q.SubmissionClock(ctx)
+		if err != nil {
+			return err
+		}
+		if input.ContestID != nil {
+			if err := validateSubmissionWindow(contest, now.Time); err != nil {
+				return err
+			}
+		}
+		row, err := q.CreateSubmission(ctx, db.CreateSubmissionParams{
+			UserID: userID, ProblemID: problem.ID, ContestID: int8Ptr(input.ContestID),
+			LanguageID: language.ID, SourceCode: string(input.Source), SubmittedAt: now,
 		})
 		if err != nil {
 			return err
 		}
-		task = judgeTaskRecord(taskRow)
+		id, err := q.CreateInitialJudgeAttempt(ctx, db.CreateInitialJudgeAttemptParams{
+			SubmissionID: row.ID, ProblemID: problem.ID, TimeLimitMs: problem.TimeLimitMs,
+			MemoryLimitKb: problem.MemoryLimitKb, SubmittedAt: now,
+		})
+		if err != nil {
+			return mapNotFound(err, "problem.not_ready", "problem has no current test cases")
+		}
+		record = submissionRecord(db.ListSubmissionsByCursorRow{Submission: row, LatestAttemptID: id, UpdatedAt: now, OutcomeStatus: StatusQueued})
 		return nil
 	})
 	if err != nil {
-		return SubmissionRecord{}, JudgeTaskRecord{}, err
+		return SubmissionRecord{}, err
 	}
-	return submission, task, nil
+	return record, nil
 }
 
-func createSubmissionRow(ctx context.Context, q *db.Queries, arg SubmissionRecord) (db.Submission, error) {
-	return q.CreateSubmission(ctx, db.CreateSubmissionParams{
-		UserID:           arg.UserID,
-		ProblemID:        arg.ProblemID,
-		ContestID:        int8Ptr(arg.ContestID),
-		LanguageID:       arg.LanguageID,
-		TestcaseSetID:    arg.TestcaseSetID,
-		Status:           arg.Status,
-		SourceArtifactID: validInt8(arg.SourceArtifactID),
+func lockSubmissionAccount(ctx context.Context, q *db.Queries, userID int64, contestID *int64) (db.LockSubmissionAccountRow, error) {
+	account, err := q.LockSubmissionAccount(ctx, db.LockSubmissionAccountParams{UserID: userID, ContestID: int8Ptr(contestID)})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return account, apperror.Forbidden("submission.account_inactive", "active account required")
+	}
+	return account, err
+}
+
+func managesSubmissionContest(account db.LockSubmissionAccountRow, ownerID int64) bool {
+	return account.ID == ownerID || slices.Contains(account.Permissions, string(authz.PermissionContestManageAll)) ||
+		slices.Contains(account.Permissions, string(authz.PermissionContestManage))
+}
+
+func authorizeContestSubmission(ctx context.Context, q *db.Queries, account db.LockSubmissionAccountRow, problem db.LockSubmissionProblemRow, contest db.LockSubmissionContestRow) error {
+	eligibility, err := q.GetContestSubmissionEligibility(ctx, db.GetContestSubmissionEligibilityParams{
+		ContestID: contest.ID, UserID: account.ID, ProblemID: problem.ID,
 	})
+	if err != nil {
+		return err
+	}
+	if !eligibility.Registered && !managesSubmissionContest(account, contest.OwnerUserID) &&
+		!slices.Contains(account.Permissions, string(authz.PermissionContestJudge)) &&
+		!slices.Contains(account.Permissions, string(authz.PermissionContestRead)) {
+		return apperror.Forbidden("contest.registration_required", "contest registration required")
+	}
+	// A contest link survives withdrawal. Use the visibility of the locked
+	// problem even when the submitter owns the problem or manages the contest.
+	if !eligibility.HasProblem || (problem.Visibility != publicProblem && problem.Visibility != contestOnlyProblem) {
+		return apperror.NotFound("contest.problem_not_found", "problem is not in contest")
+	}
+	return nil
+}
+
+func validateSubmissionWindow(contest db.LockSubmissionContestRow, at time.Time) error {
+	if contest.Status != publishedContest || at.Before(contest.StartAt.Time) {
+		return apperror.Forbidden("contest.not_started", "contest is not accepting submissions")
+	}
+	if !at.Before(contest.EndAt.Time) {
+		return apperror.Forbidden("contest.ended", "contest has ended")
+	}
+	return nil
 }
 
 func (r *SQLRepository) GetSubmission(ctx context.Context, id int64) (SubmissionRecord, error) {
 	row, err := r.q.GetSubmissionByID(ctx, id)
-	return submissionRecordWithStatus(row.Submission, row.OutcomeStatus), mapNotFound(err, "submission.not_found", "submission not found")
+	return submissionRecord(row), mapNotFound(err, "submission.not_found", "submission not found")
+}
+
+func (r *SQLRepository) GetAuthorizedSubmissionSource(ctx context.Context, viewerID, id int64) (SubmissionSource, error) {
+	row, err := r.q.GetAuthorizedSubmissionSource(ctx, db.GetAuthorizedSubmissionSourceParams{
+		ViewerID: viewerID, SubmissionID: id,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SubmissionSource{}, sourceDenied()
+	}
+	return SubmissionSource{SourceCode: row.SourceCode, LanguageID: row.LanguageID}, err
+}
+
+func submissionQuery(input ListSubmissionsInput) db.ListSubmissionsByCursorParams {
+	arg := db.ListSubmissionsByCursorParams{
+		UserID: int8Ptr(input.UserID), ProblemID: int8Ptr(input.ProblemID), ContestID: int8Ptr(input.ContestID),
+		Status: textPtr(input.Status), ViewerID: input.viewerID, Limit: input.Limit,
+	}
+	if input.Cursor != nil {
+		arg.BeforeID = input.Cursor.ID
+		arg.BeforeSubmittedAt = timestamptz(input.Cursor.SubmittedAt)
+	}
+	return arg
 }
 
 func (r *SQLRepository) ListSubmissions(ctx context.Context, input ListSubmissionsInput) ([]SubmissionRecord, int64, error) {
-	params := db.ListSubmissionsParams{
-		UserID:    int8Ptr(input.UserID),
-		ProblemID: int8Ptr(input.ProblemID),
-		ContestID: int8Ptr(input.ContestID),
-		Status:    textPtr(input.Status),
-		Offset:    input.Offset,
-		Limit:     input.Limit,
-	}
-	rows, err := r.q.ListSubmissions(ctx, params)
-	if err != nil {
-		return nil, 0, err
-	}
-	total, err := r.q.CountSubmissions(ctx, db.CountSubmissionsParams{
-		UserID:    params.UserID,
-		ProblemID: params.ProblemID,
-		ContestID: params.ContestID,
-		Status:    params.Status,
-	})
-	if err != nil {
-		return nil, 0, err
-	}
-	out := make([]SubmissionRecord, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, submissionRecordWithStatus(row.Submission, row.OutcomeStatus))
-	}
-	return out, total, nil
+	rows, total, err := r.q.ListSubmissionsPage(ctx, submissionQuery(input), input.Offset)
+	return submissionRecords(rows), total, err
 }
 
 func (r *SQLRepository) ListSubmissionsByCursor(ctx context.Context, input ListSubmissionsInput) ([]SubmissionRecord, error) {
-	cursor := input.Cursor
-	if cursor == nil {
-		cursor = &SubmissionCursor{SubmittedAt: time.Date(9999, time.December, 31, 23, 59, 59, 999999999, time.UTC), ID: 1<<63 - 1}
-	}
-	rows, err := r.q.ListSubmissionsByCursor(ctx, db.ListSubmissionsByCursorParams{
-		UserID:            int8Ptr(input.UserID),
-		ProblemID:         int8Ptr(input.ProblemID),
-		ContestID:         int8Ptr(input.ContestID),
-		Status:            textPtr(input.Status),
-		BeforeSubmittedAt: pgtype.Timestamptz{Time: cursor.SubmittedAt.UTC(), Valid: true},
-		BeforeID:          cursor.ID,
-		Limit:             input.Limit,
-	})
-	if err != nil {
-		return nil, err
-	}
-	out := make([]SubmissionRecord, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, submissionRecordWithStatus(row.Submission, row.OutcomeStatus))
-	}
-	return out, nil
+	rows, err := r.q.ListSubmissionsByCursor(ctx, submissionQuery(input))
+	return submissionRecords(rows), err
 }
 
-func (r *SQLRepository) ListSubmissionsByUserBefore(ctx context.Context, userID int64, cursor SubmissionCursor, limit int32) ([]SubmissionRecord, error) {
-	rows, err := r.q.ListSubmissionsByUserBefore(ctx, db.ListSubmissionsByUserBeforeParams{
-		UserID:            userID,
-		BeforeSubmittedAt: pgtype.Timestamptz{Time: cursor.SubmittedAt, Valid: true},
-		BeforeID:          cursor.ID,
-		Limit:             limit,
-	})
-	if err != nil {
-		return nil, err
+func submissionRecords(rows []db.ListSubmissionsByCursorRow) []SubmissionRecord {
+	records := make([]SubmissionRecord, len(rows))
+	for i, row := range rows {
+		records[i] = submissionRecord(row)
 	}
-	out := make([]SubmissionRecord, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, submissionRecordWithStatus(row.Submission, row.OutcomeStatus))
-	}
-	return out, nil
+	return records
 }
 
-// ListSubmissionSummaries uses the exact effective pointers captured by the
-// preceding submission read. A concurrent rejudge cannot mix another attempt's
-// diagnostics or cases with those rows.
+func submissionRecord(row db.ListSubmissionsByCursorRow) SubmissionRecord {
+	s := row.Submission
+	return SubmissionRecord{
+		ID: s.ID, UserID: s.UserID, ProblemID: s.ProblemID, ContestID: int8Value(s.ContestID), LanguageID: s.LanguageID,
+		Status: row.OutcomeStatus, LatestAttemptID: row.LatestAttemptID, EffectiveAttemptID: int8Value(row.EffectiveAttemptID),
+		SubmittedAt: s.SubmittedAt.Time, JudgedAt: timeValue(row.JudgedAt), UpdatedAt: row.UpdatedAt.Time,
+	}
+}
+
 func (r *SQLRepository) ListSubmissionSummaries(ctx context.Context, attemptIDs []int64) (map[int64]SubmissionListSummary, error) {
-	summaries := make(map[int64]SubmissionListSummary, len(attemptIDs))
-	if len(attemptIDs) == 0 {
-		return summaries, nil
-	}
 	rows, err := r.q.ListSubmissionOutcomesByAttemptIDs(ctx, attemptIDs)
 	if err != nil {
 		return nil, err
 	}
+	summaries := make(map[int64]SubmissionListSummary, len(rows))
 	for _, row := range rows {
-		attempt := judgeAttemptRecord(row.JudgeAttempt)
-		if attempt.SubmissionID == nil {
-			continue
+		attempt := JudgeAttemptRecord{
+			ID: row.ID, Status: attemptStatus(row.Status, row.Verdict.Int16),
+			TraceID: textValue(row.TraceID), LanguageRuntime: textValue(row.LanguageRuntime),
+			CompileOutput: textValue(row.CompileOutput), ErrorMessage: textValue(row.ErrorMessage),
+			DispatchedAt: timeValue(row.DispatchedAt), FinishedAt: timeValue(row.FinishedAt), UpdatedAt: row.UpdatedAt.Time,
 		}
-		result, err := submissionResultRecord(attempt, textValue(row.FirstFailedCaseDiff))
-		if err != nil {
-			return nil, err
+		summary := SubmissionListSummary{SubmissionID: row.SubmissionID, Attempt: attempt}
+		if row.Status == attemptCompleted && row.Verdict.Valid {
+			summary.Result = &SubmissionResultRecord{
+				AttemptID: row.ID, Status: attempt.Status, UpdatedAt: row.FinishedAt.Time,
+				TimeMS:        int4Value(pgtype.Int4{Int32: row.MaxTimeMs, Valid: row.MaxTimeMs >= 0}),
+				MemoryKB:      int4Value(pgtype.Int4{Int32: row.MaxMemoryKb, Valid: row.MaxMemoryKb >= 0}),
+				CompileOutput: attempt.CompileOutput,
+			}
+			if row.FirstFailedCaseIndex > 0 {
+				summary.Result.FirstFailedCaseIndex = &row.FirstFailedCaseIndex
+			}
 		}
-		summaries[attempt.ID] = SubmissionListSummary{Result: &result, EffectiveAttempt: &attempt}
+		summaries[attempt.ID] = summary
 	}
 	return summaries, nil
 }
 
-func (r *SQLRepository) MarkSubmissionRunning(ctx context.Context, id int64) (SubmissionRecord, error) {
-	row, err := r.q.MarkSubmissionRunning(ctx, id)
-	return submissionRecord(row), err
-}
-
-func (r *SQLRepository) MarkSubmissionQueued(ctx context.Context, id int64) (SubmissionRecord, error) {
-	row, err := r.q.MarkSubmissionQueued(ctx, id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return r.GetSubmission(ctx, id)
-	}
-	return submissionRecord(row), err
-}
-
-func (r *SQLRepository) MarkSubmissionSystemError(ctx context.Context, id int64, reason string) (SubmissionRecord, error) {
-	if r.txRunner == nil {
-		return SubmissionRecord{}, errors.New("transaction runner is required to mark submission system_error")
-	}
-	var record SubmissionRecord
-	err := postgres.WithTx(ctx, r.txRunner, func(tx pgx.Tx) error {
-		var err error
-		record, err = markSubmissionSystemError(ctx, r.q.WithTx(tx), id, reason)
-		return err
-	})
-	return record, err
-}
-
-func markSubmissionSystemError(ctx context.Context, q *db.Queries, id int64, reason string) (SubmissionRecord, error) {
-	current, err := q.LockSubmissionByID(ctx, id)
+func (r *SQLRepository) ListJudgeCaseResults(ctx context.Context, attemptID int64) ([]JudgeCaseResultRecord, error) {
+	rows, err := r.q.ListJudgeCaseResultsByAttemptID(ctx, attemptID)
 	if err != nil {
-		return SubmissionRecord{}, err
+		return nil, err
 	}
-	record := submissionRecord(current)
-	if terminalStatus(record.Status) {
-		return record, nil
-	}
-	projectionLock, err := lockContestProblemProjection(ctx, q, record)
-	if err != nil {
-		return SubmissionRecord{}, err
-	}
-	// Dispatch and transport failures can happen before any worker creates a
-	// judge attempt. Give a terminal failure the same single outcome source.
-	return completeLockedSubmission(ctx, q, record, projectionLock, judge.Result{
-		Verdict: judge.VerdictSystemError, ErrorMessage: reason,
-	})
-}
-
-func (r *SQLRepository) CompleteSubmissionWithResult(ctx context.Context, id int64, result judge.Result) (SubmissionRecord, error) {
-	if r.txRunner == nil {
-		return SubmissionRecord{}, errors.New("transaction runner is required to complete submission with judge result")
-	}
-	var record SubmissionRecord
-	err := postgres.WithTx(ctx, r.txRunner, func(tx pgx.Tx) error {
-		q := r.q.WithTx(tx)
-		current, err := q.LockSubmissionByID(ctx, id)
-		if err != nil {
-			return err
+	cases := make([]JudgeCaseResultRecord, len(rows))
+	for i, row := range rows {
+		status := verdictStatus(row.Verdict)
+		cases[i] = JudgeCaseResultRecord{
+			CaseIndex: row.CaseIndex, Status: status, TimeMS: row.TimeMs, MemoryKB: int4Value(row.MemoryKb),
+			CheckerMessage: caseMessage(status),
 		}
-		record = submissionRecord(current)
-		if terminalStatus(record.Status) {
-			return nil
-		}
-		projectionLock, err := lockContestProblemProjection(ctx, q, record)
-		if err != nil {
-			return err
-		}
-		record, err = completeLockedSubmission(ctx, q, record, projectionLock, result)
-		return err
-	})
-	return record, err
-}
-
-func completeLockedSubmission(ctx context.Context, q *db.Queries, record SubmissionRecord, projectionLock contestProblemProjectionLock, result judge.Result) (SubmissionRecord, error) {
-	attempt, err := persistJudgeResult(ctx, q, record, result)
-	if err != nil {
-		return SubmissionRecord{}, err
 	}
-	row, err := publishEffectiveAttempt(ctx, q, record.ID, attempt)
-	if err != nil {
-		return SubmissionRecord{}, err
-	}
-	record = submissionRecordWithStatus(row, attempt.Status)
-	if err := rebuildContestProblemResult(ctx, q, record, projectionLock); err != nil {
-		return SubmissionRecord{}, err
-	}
-	applyEffectiveOutcome(&record, judgeAttemptRecord(attempt))
-	return record, nil
-}
-
-func submissionRecord(row db.Submission) SubmissionRecord {
-	return SubmissionRecord{ID: row.ID, UserID: row.UserID, ProblemID: row.ProblemID, ContestID: int8Value(row.ContestID), LanguageID: row.LanguageID, TestcaseSetID: row.TestcaseSetID, Status: row.Status, SourceArtifactID: row.SourceArtifactID.Int64, EffectiveAttemptID: int8Value(row.EffectiveAttemptID), SubmittedAt: row.SubmittedAt.Time, JudgedAt: timeValue(row.JudgedAt), FirstJudgedAt: timeValue(row.FirstJudgedAt), UpdatedAt: row.UpdatedAt.Time}
-}
-
-func submissionRecordWithStatus(row db.Submission, status string) SubmissionRecord {
-	record := submissionRecord(row)
-	record.Status = status
-	return record
+	return cases, nil
 }

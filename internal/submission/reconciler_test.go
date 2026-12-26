@@ -7,219 +7,45 @@ import (
 	"time"
 )
 
-type recordingReconciliationStore struct {
-	runs       []RunRecord
-	tasks      []JudgeTaskRecord
-	runErr     error
-	taskErr    error
-	runCutoff  time.Time
-	taskCutoff time.Time
-	runReason  string
-	taskReason string
+type staleAttempts struct {
+	cutoff time.Time
+	count  int64
+	err    error
 }
 
-func (s *recordingReconciliationStore) MarkStaleRunsSystemError(
-	_ context.Context,
-	cutoff time.Time,
-	reason string,
-) ([]RunRecord, error) {
-	s.runCutoff = cutoff
-	s.runReason = reason
-	return s.runs, s.runErr
+func (s *staleAttempts) ResetStaleJudgeAttempts(_ context.Context, before time.Time) (int64, error) {
+	s.cutoff = before
+	return s.count, s.err
 }
 
-func (s *recordingReconciliationStore) ResetStaleJudgeTasks(
-	_ context.Context,
-	cutoff time.Time,
-	reason string,
-) ([]JudgeTaskRecord, error) {
-	s.taskCutoff = cutoff
-	s.taskReason = reason
-	return s.tasks, s.taskErr
+type reconciliationMetric struct {
+	action, result string
+	count          int
 }
 
-type reconciliationMetricCall struct {
-	action string
-	result string
-	count  int
-}
-
-type recordingReconciliationMetrics struct {
-	calls []reconciliationMetricCall
-}
-
-func (m *recordingReconciliationMetrics) RecordReconcilerAction(
-	action, result string,
-	count int,
-) {
-	m.calls = append(m.calls, reconciliationMetricCall{
-		action: action,
-		result: result,
-		count:  count,
-	})
-}
-
-func TestReconcilerMarkStaleRuns(t *testing.T) {
-	now := time.Date(2026, time.November, 28, 12, 0, 0, 0, time.UTC)
-	maxAge := 17 * time.Minute
-	cutoff := now.Add(-maxAge)
-	sentinelErr := errors.New("mark stale runs failed")
-
-	tests := []struct {
-		name       string
-		runs       []RunRecord
-		storeErr   error
-		wantCount  int
-		wantErr    error
-		wantMetric reconciliationMetricCall
-	}{
-		{
-			name:      "multiple rows",
-			runs:      []RunRecord{{ID: 1}, {ID: 2}, {ID: 3}},
-			wantCount: 3,
-			wantMetric: reconciliationMetricCall{
-				action: "mark_stale_runs",
-				result: "success",
-				count:  3,
-			},
-		},
-		{
-			name:      "no rows",
-			runs:      nil,
-			wantCount: 0,
-			wantMetric: reconciliationMetricCall{
-				action: "mark_stale_runs",
-				result: "success",
-				count:  0,
-			},
-		},
-		{
-			name:      "store error",
-			storeErr:  sentinelErr,
-			wantCount: 0,
-			wantErr:   sentinelErr,
-			wantMetric: reconciliationMetricCall{
-				action: "mark_stale_runs",
-				result: "error",
-				count:  1,
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			store := &recordingReconciliationStore{
-				runs:   tt.runs,
-				runErr: tt.storeErr,
-			}
-			metrics := &recordingReconciliationMetrics{}
-			reconciler := NewReconciler(
-				store,
-				nil,
-				nil,
-				func() time.Time { return now },
-				metrics,
-			)
-
-			gotCount, err := reconciler.MarkStaleRuns(t.Context(), maxAge)
-
-			if gotCount != tt.wantCount {
-				t.Fatalf("MarkStaleRuns() count = %d, want %d", gotCount, tt.wantCount)
-			}
-			if !errors.Is(err, tt.wantErr) {
-				t.Fatalf("MarkStaleRuns() error = %v, want %v", err, tt.wantErr)
-			}
-			if !store.runCutoff.Equal(cutoff) {
-				t.Errorf("cutoff = %v, want %v", store.runCutoff, cutoff)
-			}
-			if store.runReason != "run reconciliation marked stale run as system_error" {
-				t.Errorf("reason = %q", store.runReason)
-			}
-			if len(metrics.calls) != 1 || metrics.calls[0] != tt.wantMetric {
-				t.Fatalf("metrics = %#v, want one call %#v", metrics.calls, tt.wantMetric)
-			}
-		})
-	}
+func (m *reconciliationMetric) RecordReconcilerAction(action, result string, count int) {
+	*m = reconciliationMetric{action, result, count}
 }
 
 func TestReconcilerResetStaleTasks(t *testing.T) {
-	now := time.Date(2026, time.November, 28, 12, 0, 0, 0, time.UTC)
-	maxAge := 23 * time.Minute
-	cutoff := now.Add(-maxAge)
-	sentinelErr := errors.New("reset stale tasks failed")
-
-	tests := []struct {
-		name       string
-		tasks      []JudgeTaskRecord
-		storeErr   error
-		wantCount  int
-		wantErr    error
-		wantMetric reconciliationMetricCall
+	now := time.Date(2026, time.January, 1, 1, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		count  int64
+		err    error
+		metric reconciliationMetric
 	}{
-		{
-			name:      "multiple rows",
-			tasks:     []JudgeTaskRecord{{ID: 1}, {ID: 2}},
-			wantCount: 2,
-			wantMetric: reconciliationMetricCall{
-				action: "reset_stale_tasks",
-				result: "success",
-				count:  2,
-			},
-		},
-		{
-			name:      "no rows",
-			tasks:     nil,
-			wantCount: 0,
-			wantMetric: reconciliationMetricCall{
-				action: "reset_stale_tasks",
-				result: "success",
-				count:  0,
-			},
-		},
-		{
-			name:      "store error",
-			storeErr:  sentinelErr,
-			wantCount: 0,
-			wantErr:   sentinelErr,
-			wantMetric: reconciliationMetricCall{
-				action: "reset_stale_tasks",
-				result: "error",
-				count:  1,
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			store := &recordingReconciliationStore{
-				tasks:   tt.tasks,
-				taskErr: tt.storeErr,
-			}
-			metrics := &recordingReconciliationMetrics{}
-			reconciler := NewReconciler(
-				store,
-				nil,
-				nil,
-				func() time.Time { return now },
-				metrics,
-			)
-
-			gotCount, err := reconciler.ResetStaleTasks(t.Context(), maxAge)
-
-			if gotCount != tt.wantCount {
-				t.Fatalf("ResetStaleTasks() count = %d, want %d", gotCount, tt.wantCount)
-			}
-			if !errors.Is(err, tt.wantErr) {
-				t.Fatalf("ResetStaleTasks() error = %v, want %v", err, tt.wantErr)
-			}
-			if !store.taskCutoff.Equal(cutoff) {
-				t.Errorf("cutoff = %v, want %v", store.taskCutoff, cutoff)
-			}
-			if store.taskReason != "judge task reconciliation reset stale task to pending" {
-				t.Errorf("reason = %q", store.taskReason)
-			}
-			if len(metrics.calls) != 1 || metrics.calls[0] != tt.wantMetric {
-				t.Fatalf("metrics = %#v, want one call %#v", metrics.calls, tt.wantMetric)
+		{"empty", 0, nil, reconciliationMetric{"reset_stale_tasks", "success", 0}},
+		{"stale", 2, nil, reconciliationMetric{"reset_stale_tasks", "success", 2}},
+		{"error", 0, errors.New("failure"), reconciliationMetric{"reset_stale_tasks", "error", 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &staleAttempts{count: tc.count, err: tc.err}
+			var metric reconciliationMetric
+			r := NewReconciler(store, func() time.Time { return now }, &metric)
+			n, err := r.ResetStaleTasks(t.Context(), time.Minute)
+			if !errors.Is(err, tc.err) || int64(n) != tc.count || !store.cutoff.Equal(now.Add(-time.Minute)) || metric != tc.metric {
+				t.Fatalf("reset = %d, %v; cutoff=%v, metric=%+v", n, err, store.cutoff, metric)
 			}
 		})
 	}

@@ -9,24 +9,9 @@ import (
 )
 
 const (
-	RequestEventType    = "judge.request.v2"
-	ProgressEventType   = "judge.progress.v1"
-	ResultEventType     = "judge.result.v1"
-	DeadLetterEventType = "judge.dead_letter.v1"
+	RequestEventType = "judge.request.v2"
+	ResultEventType  = "judge.result.v1"
 )
-
-// Request priorities. The agent may use them to serve formal work first; they
-// exist so a playground flood never has to be expressed as a queue change.
-const (
-	PriorityFormal  = "formal"
-	PriorityScratch = "scratch"
-)
-
-type ArtifactRef struct {
-	ID          int64  `json:"id"`
-	StorageKey  string `json:"storage_key"`
-	ContentHash string `json:"content_hash"`
-}
 
 type TestcaseSetRef struct {
 	ID             int64  `json:"id"`
@@ -46,91 +31,49 @@ func (c TraceContext) Empty() bool {
 	return c.Traceparent == "" && c.Tracestate == ""
 }
 
+// RequestEvent carries the source only on the private agent stream. The
+// worker reads it from submissions when dispatching a pinned judge attempt.
 type RequestEvent struct {
 	ProtocolVersion string         `json:"protocol_version"`
 	EventID         string         `json:"event_id"`
 	AttemptID       string         `json:"attempt_id"`
 	TraceID         string         `json:"trace_id"`
 	TraceContext    TraceContext   `json:"trace_context,omitempty,omitzero"`
-	SubmissionID    int64          `json:"submission_id,omitempty"`
-	RunID           int64          `json:"run_id,omitempty"`
-	LanguageSlug    string         `json:"language_slug,omitempty"`
-	SourceArtifact  ArtifactRef    `json:"source_artifact"`
-	TestcaseSet     TestcaseSetRef `json:"testcase_set,omitzero"`
-	// Stdin is the run's input. It is carried in the event rather than stored as
-	// an artifact: it is small, bounded, and the request is meaningless without
-	// it. Only a run sets it.
-	Stdin     string    `json:"stdin,omitempty"`
-	TimeoutMS int64     `json:"timeout_ms,omitempty"`
-	MemoryKB  int64     `json:"memory_kb,omitempty"`
-	Priority  string    `json:"priority,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	SubmissionID    int64          `json:"submission_id"`
+	LanguageSlug    string         `json:"language_slug"`
+	SourceCode      string         `json:"source_code"`
+	TestcaseSet     TestcaseSetRef `json:"testcase_set"`
+	TimeoutMS       int64          `json:"timeout_ms"`
+	MemoryKB        int64          `json:"memory_kb"`
+	CreatedAt       time.Time      `json:"created_at"`
 }
 
 func (e RequestEvent) Validate() error {
-	if e.ProtocolVersion != "" && e.ProtocolVersion != RequestEventType {
+	switch {
+	case e.ProtocolVersion != "" && e.ProtocolVersion != RequestEventType:
 		return fmt.Errorf("protocol_version must be %s", RequestEventType)
-	}
-	if e.EventID == "" {
+	case e.EventID == "":
 		return fmt.Errorf("event_id is required")
-	}
-	if e.AttemptID == "" {
+	case e.AttemptID == "":
 		return fmt.Errorf("attempt_id is required")
-	}
-	if e.TraceID == "" {
+	case e.TraceID == "":
 		return fmt.Errorf("trace_id is required")
-	}
-	if e.SubmissionID == 0 && e.RunID == 0 {
-		return fmt.Errorf("submission_id or run_id is required")
-	}
-	if e.LanguageSlug == "" {
+	case e.SubmissionID <= 0:
+		return fmt.Errorf("submission_id must be positive")
+	case e.LanguageSlug == "":
 		return fmt.Errorf("language_slug is required")
-	}
-	if e.SourceArtifact.ID == 0 {
-		return fmt.Errorf("source_artifact.id is required")
-	}
-	if e.SourceArtifact.StorageKey == "" {
-		return fmt.Errorf("source_artifact.storage_key is required")
-	}
-	if e.SourceArtifact.ContentHash == "" {
-		return fmt.Errorf("source_artifact.content_hash is required")
-	}
-	// A run executes source against stdin and judges nothing, so it has no
-	// testcase set to describe. Requiring one only of submissions keeps the
-	// "nothing to judge" case from being spelled as a zero-case testcase set.
-	if e.SubmissionID != 0 {
-		if e.TestcaseSet.ID == 0 {
-			return fmt.Errorf("testcase_set.id is required")
-		}
-		if e.TestcaseSet.ChecksumSHA256 == "" {
-			return fmt.Errorf("testcase_set.checksum_sha256 is required")
-		}
-		if e.TestcaseSet.StorageKey == "" {
-			return fmt.Errorf("testcase_set.storage_key is required")
-		}
-		if e.TestcaseSet.CaseCount <= 0 {
-			return fmt.Errorf("testcase_set.case_count must be positive")
-		}
+	case e.SourceCode == "":
+		return fmt.Errorf("source_code is required")
+	case e.TestcaseSet.ID <= 0:
+		return fmt.Errorf("testcase_set.id must be positive")
+	case e.TestcaseSet.ChecksumSHA256 == "":
+		return fmt.Errorf("testcase_set.checksum_sha256 is required")
+	case e.TestcaseSet.StorageKey == "":
+		return fmt.Errorf("testcase_set.storage_key is required")
+	case e.TestcaseSet.CaseCount <= 0:
+		return fmt.Errorf("testcase_set.case_count must be positive")
 	}
 	return nil
-}
-
-type ProgressEvent struct {
-	ProtocolVersion string       `json:"protocol_version"`
-	EventID         string       `json:"event_id"`
-	RequestEventID  string       `json:"request_event_id"`
-	AttemptID       string       `json:"attempt_id"`
-	TraceID         string       `json:"trace_id"`
-	TraceContext    TraceContext `json:"trace_context,omitempty,omitzero"`
-	Phase           string       `json:"phase"`
-	CreatedAt       time.Time    `json:"created_at"`
-}
-
-func (e ProgressEvent) Validate() error {
-	if e.ProtocolVersion != "" && e.ProtocolVersion != ProgressEventType {
-		return fmt.Errorf("protocol_version must be %s", ProgressEventType)
-	}
-	return validateResponseIdentity(e.EventID, e.RequestEventID, e.AttemptID, e.TraceID)
 }
 
 type ResultEvent struct {
@@ -142,10 +85,6 @@ type ResultEvent struct {
 	TraceContext    TraceContext  `json:"trace_context,omitempty,omitzero"`
 	Status          judge.Verdict `json:"status"`
 	Result          judge.Result  `json:"result"`
-	ErrorClass      string        `json:"error_class,omitempty"`
-	Retryable       bool          `json:"retryable,omitempty"`
-	SafeMessage     string        `json:"safe_message,omitempty"`
-	InternalMessage string        `json:"internal_message,omitempty"`
 	JudgedAt        time.Time     `json:"judged_at"`
 }
 
@@ -158,35 +97,6 @@ func (e ResultEvent) Validate() error {
 	}
 	if _, err := NormalizeVerdict(e.Status); err != nil {
 		return fmt.Errorf("status: %w", err)
-	}
-	return nil
-}
-
-type DeadLetterEvent struct {
-	ProtocolVersion string       `json:"protocol_version"`
-	EventID         string       `json:"event_id"`
-	RequestEventID  string       `json:"request_event_id"`
-	AttemptID       string       `json:"attempt_id"`
-	TraceID         string       `json:"trace_id"`
-	TraceContext    TraceContext `json:"trace_context,omitempty,omitzero"`
-	ErrorClass      string       `json:"error_class"`
-	SafeMessage     string       `json:"safe_message"`
-	InternalMessage string       `json:"internal_message,omitempty"`
-	CreatedAt       time.Time    `json:"created_at"`
-}
-
-func (e DeadLetterEvent) Validate() error {
-	if e.ProtocolVersion != "" && e.ProtocolVersion != DeadLetterEventType {
-		return fmt.Errorf("protocol_version must be %s", DeadLetterEventType)
-	}
-	if err := validateResponseIdentity(e.EventID, e.RequestEventID, e.AttemptID, e.TraceID); err != nil {
-		return err
-	}
-	if e.ErrorClass == "" {
-		return fmt.Errorf("error_class is required")
-	}
-	if e.SafeMessage == "" {
-		return fmt.Errorf("safe_message is required")
 	}
 	return nil
 }

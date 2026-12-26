@@ -1,8 +1,10 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"SOJ/internal/config"
 	"SOJ/internal/queue"
@@ -10,19 +12,10 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-// Self-runs travel on their own request stream.
+// Formal requests carry the source and a pinned test case reference. Self-runs
+// carry only an ID. Start new groups at 0 so work queued before agent startup
+// is consumed as well.
 //
-// A run and a submission are the same kind of work, so they share a table, a
-// task lifecycle and a result stream. They do not share a request stream, for
-// two reasons: playground traffic is high-volume and disposable, so it must
-// never queue in front of a formal submission; and separating the streams is
-// what makes it possible to run a second agent dedicated to runs, with its own
-// parallelism, without changing any code.
-//
-// The stream names live in the configuration (redis.run_stream and friends),
-// which derives them from redis.stream when they are left empty. The worker
-// publishes to them and the agent consumes them, so there is one definition.
-
 // judgeAgentStreams selects which request streams an agent consumes.
 type judgeAgentStreams struct {
 	submissions bool
@@ -65,6 +58,7 @@ func judgeAgentRequestQueues(client *redis.Client, cfg config.Config, streams ju
 				Stream:     cfg.Redis.Stream,
 				Group:      cfg.Redis.AgentGroup,
 				Consumer:   judgeAgentConsumerName(),
+				StartID:    "0",
 				MaxLen:     cfg.Redis.StreamMaxLen,
 				DeadMaxLen: cfg.Redis.DeadStreamMaxLen,
 			}),
@@ -77,10 +71,42 @@ func judgeAgentRequestQueues(client *redis.Client, cfg config.Config, streams ju
 				Stream:     cfg.Redis.RunStream,
 				Group:      cfg.Redis.RunGroup,
 				Consumer:   judgeAgentConsumerName(),
+				StartID:    "0",
 				MaxLen:     cfg.Redis.StreamMaxLen,
 				DeadMaxLen: cfg.Redis.DeadStreamMaxLen,
 			}),
 		})
 	}
 	return queues
+}
+
+// XREADGROUP with ">" returns only new entries. Periodically reclaim pending
+// entries left by disconnected agents and workers before waiting for new ones.
+// Each reader belongs to one consume loop.
+type streamReader struct {
+	queue     queue.TaskQueue
+	idle      time.Duration
+	nextClaim time.Time
+}
+
+func (r *streamReader) read(ctx context.Context, limit int, block time.Duration) ([]queue.Message, error) {
+	if now := time.Now(); !now.Before(r.nextClaim) {
+		messages, err := r.queue.ClaimStale(ctx, r.idle, limit)
+		if len(messages) < limit {
+			r.nextClaim = now.Add(min(r.idle, 5*time.Second))
+		}
+		if err != nil || len(messages) > 0 {
+			return messages, err
+		}
+	}
+	return r.queue.Consume(ctx, limit, block)
+}
+
+// Only the identifier and a fixed reason go to the dead-letter stream. If
+// recording it fails, preserve the original delivery for a later retry.
+func discardInvalidMessage(ctx context.Context, stream queue.TaskQueue, message queue.Message, reason string) error {
+	if err := stream.DeadLetter(ctx, message, reason); err != nil {
+		return err
+	}
+	return stream.Ack(ctx, message.ID)
 }

@@ -1,42 +1,45 @@
 package submission
 
 import (
-	"context"
+	"math"
+	"strings"
+	"time"
 
-	"SOJ/internal/postgres/db"
+	"SOJ/internal/judge"
 )
 
-// completeRunAttempt writes a finished self-run. It is the run counterpart of
-// completeSubmissionAttempt: the attempt and task bookkeeping is shared, and all
-// that differs is which row the verdict lands on.
-//
-// A run has no testcases, no score and no contest projection, so none of that
-// appears here. Its stdout, stderr and compile output are the payload.
-func completeRunAttempt(ctx context.Context, q *db.Queries, attempt db.JudgeAttempt, input CompleteJudgeAttemptResultInput, status string, persisted *bool) error {
-	runRow, err := q.LockRunByID(ctx, attempt.RunID.Int64)
-	if err != nil {
-		return err
+const (
+	// Match the sandbox's shared stdout/stderr budget even for other executors.
+	runOutputMaxBytes = 1 << 20
+	runErrorMaxBytes  = 500
+)
+
+func runWithResult(run RunRecord, result judge.Result) RunRecord {
+	finished := time.Now().UTC()
+	run.Status = dbStatus(result.Verdict)
+	run.Stdout = runText(result.Stdout, runOutputMaxBytes)
+	run.Stderr = runText(result.Stderr, runOutputMaxBytes-len(run.Stdout))
+	if len(result.Stdout)+len(result.Stderr) > runOutputMaxBytes && run.Status == StatusAccepted {
+		run.Status = StatusOutputLimit
 	}
-	if terminalStatus(runRow.Status) {
-		// The result stream is at-least-once. Re-delivery must not rewrite a
-		// finished run.
-		return nil
+	run.CompileOutput = truncateCompileOutput(result.CompileOutput)
+	if message := runText(result.ErrorMessage, runErrorMaxBytes); message != "" {
+		run.ErrorMessage = &message
 	}
-	if _, err := q.UpdateRunStatus(ctx, db.UpdateRunStatusParams{
-		Status:        status,
-		Stdout:        text(input.Result.Stdout),
-		Stderr:        text(input.Result.Stderr),
-		CompileOutput: text(input.Result.CompileOutput),
-		TimeMs:        int4(input.Result.TimeMS),
-		MemoryKb:      int4(input.Result.MemoryKB),
-		ErrorMessage:  text(input.Result.ErrorMessage),
-		ID:            attempt.RunID.Int64,
-	}); err != nil {
-		return err
+	if result.TimeMS > 0 && result.TimeMS <= math.MaxInt32 {
+		run.TimeMS = new(int32(result.TimeMS))
 	}
-	if _, err := finishJudgeAttempt(ctx, q, attempt, input, status); err != nil {
-		return err
+	if result.MemoryKB > 0 && result.MemoryKB <= math.MaxInt32 {
+		run.MemoryKB = new(int32(result.MemoryKB))
 	}
-	*persisted = true
-	return nil
+	run.FinishedAt = &finished
+	run.UpdatedAt = finished
+	return run
+}
+
+func runText(value string, limit int) string {
+	if len(value) > limit {
+		value = value[:limit]
+	}
+	return strings.ToValidUTF8(value, "")
 }

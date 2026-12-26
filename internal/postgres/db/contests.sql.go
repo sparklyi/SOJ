@@ -11,168 +11,215 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const addContestProblem = `-- name: AddContestProblem :one
-INSERT INTO contest_problems (
-    contest_id,
-    problem_id,
-    alias,
-    sort_order
-) VALUES (
-    $1, $2, $3, $4
-)
-RETURNING contest_id, problem_id, alias, sort_order
+const addContestProblem = `-- name: AddContestProblem :execrows
+INSERT INTO contest_problems (contest_id, problem_id, label, display_order)
+SELECT $1::bigint, p.id, $2::varchar, $3::integer
+FROM problems p
+WHERE p.id = $4 AND p.deleted_at IS NULL AND p.status = 3
+  AND (p.visibility = 1 OR (p.visibility = 2 AND (
+      p.owner_user_id = $5 OR $6::boolean OR $7::boolean
+  )))
+FOR SHARE OF p
 `
 
 type AddContestProblemParams struct {
-	ContestID int64  `db:"contest_id" json:"contest_id"`
-	ProblemID int64  `db:"problem_id" json:"problem_id"`
-	Alias     string `db:"alias" json:"alias"`
-	SortOrder int32  `db:"sort_order" json:"sort_order"`
+	ContestID         int64  `db:"contest_id" json:"contest_id"`
+	Label             string `db:"label" json:"label"`
+	DisplayOrder      int32  `db:"display_order" json:"display_order"`
+	ProblemID         int64  `db:"problem_id" json:"problem_id"`
+	ActorUserID       int64  `db:"actor_user_id" json:"actor_user_id"`
+	ManageAllProblems bool   `db:"manage_all_problems" json:"manage_all_problems"`
+	Retained          bool   `db:"retained" json:"retained"`
 }
 
-func (q *Queries) AddContestProblem(ctx context.Context, arg AddContestProblemParams) (ContestProblem, error) {
-	row := q.db.QueryRow(ctx, addContestProblem,
+// Only a contest's own DELETE RETURNING may supply retained membership.
+// The shared problem lock serializes admission with edits and soft deletion.
+func (q *Queries) AddContestProblem(ctx context.Context, arg AddContestProblemParams) (int64, error) {
+	result, err := q.db.Exec(ctx, addContestProblem,
 		arg.ContestID,
+		arg.Label,
+		arg.DisplayOrder,
 		arg.ProblemID,
-		arg.Alias,
-		arg.SortOrder,
+		arg.ActorUserID,
+		arg.ManageAllProblems,
+		arg.Retained,
 	)
-	var i ContestProblem
-	err := row.Scan(
-		&i.ContestID,
-		&i.ProblemID,
-		&i.Alias,
-		&i.SortOrder,
-	)
-	return i, err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-const archiveContest = `-- name: ArchiveContest :one
-UPDATE contests
-SET status = 'archived',
-    updated_at = now()
-WHERE id = $1
-RETURNING id, owner_user_id, title, description, visibility, status, start_at, end_at, freeze_at, invite_code_hash, score_revision, created_at, updated_at
+const assignContestRole = `-- name: AssignContestRole :one
+INSERT INTO role_assignments (contest_id, user_id, role_id, granted_by_user_id)
+SELECT c.id, u.id, $1::bigint, $2::bigint
+FROM contests c, users u
+WHERE c.id = $3 AND c.deleted_at IS NULL
+  AND u.id = $4 AND u.deleted_at IS NULL
+FOR SHARE OF c, u
+RETURNING id, user_id, role_id, contest_id, granted_by_user_id, granted_at
 `
 
-func (q *Queries) ArchiveContest(ctx context.Context, id int64) (Contest, error) {
-	row := q.db.QueryRow(ctx, archiveContest, id)
-	var i Contest
+type AssignContestRoleParams struct {
+	RoleID          int64 `db:"role_id" json:"role_id"`
+	GrantedByUserID int64 `db:"granted_by_user_id" json:"granted_by_user_id"`
+	ContestID       int64 `db:"contest_id" json:"contest_id"`
+	UserID          int64 `db:"user_id" json:"user_id"`
+}
+
+func (q *Queries) AssignContestRole(ctx context.Context, arg AssignContestRoleParams) (RoleAssignment, error) {
+	row := q.db.QueryRow(ctx, assignContestRole,
+		arg.RoleID,
+		arg.GrantedByUserID,
+		arg.ContestID,
+		arg.UserID,
+	)
+	var i RoleAssignment
 	err := row.Scan(
 		&i.ID,
-		&i.OwnerUserID,
-		&i.Title,
-		&i.Description,
-		&i.Visibility,
-		&i.Status,
-		&i.StartAt,
-		&i.EndAt,
-		&i.FreezeAt,
-		&i.InviteCodeHash,
-		&i.ScoreRevision,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.UserID,
+		&i.RoleID,
+		&i.ContestID,
+		&i.GrantedByUserID,
+		&i.GrantedAt,
 	)
 	return i, err
+}
+
+const contestClock = `-- name: ContestClock :one
+SELECT clock_timestamp()::timestamptz AS observed_at
+`
+
+// Read in a separate statement after acquiring the contest lock. The lock
+// statement itself may have waited across a schedule boundary.
+func (q *Queries) ContestClock(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, contestClock)
+	var observed_at pgtype.Timestamptz
+	err := row.Scan(&observed_at)
+	return observed_at, err
 }
 
 const countContests = `-- name: CountContests :one
-SELECT count(*)::bigint
+SELECT count(*)
 FROM contests c
-WHERE ($1::text IS NULL OR c.status = $1::text)
-  AND ($2::text IS NULL OR c.visibility = $2::text)
-  AND (
-      $3::text IS NULL
-      OR c.title ILIKE '%' || $3::text || '%'
-  )
-  AND (
-      $4::boolean
-      OR c.visibility = 'public'
-      OR (
-          $5::bigint IS NOT NULL
-          AND (
-              c.owner_user_id = $5::bigint
-              OR EXISTS (
-                  SELECT 1
-                  FROM contest_registrations cr
-                  WHERE cr.contest_id = c.id
-                    AND cr.user_id = $5::bigint
-                    AND cr.status = 'active'
-              )
-          )
-      )
-      OR (
-          $6::bigint[] IS NOT NULL
-          AND c.id = ANY($6::bigint[])
-      )
-  )
+WHERE c.deleted_at IS NULL
+  AND ($1::text IS NULL OR $1::text =
+       CASE WHEN c.status = 0 THEN 'draft'
+            WHEN c.start_at > $2::timestamptz THEN 'published'
+            WHEN c.end_at > $2::timestamptz THEN 'running'
+            ELSE 'ended' END)
+  AND ($3::smallint IS NULL OR c.visibility = $3::smallint)
+  AND ($4::text IS NULL OR c.title ILIKE '%' || $4::text || '%')
+  AND ($5::boolean
+       OR c.owner_user_id = $6::bigint
+       OR c.id = ANY($7::bigint[])
+       OR (c.status = 1 AND (c.visibility = 1 OR EXISTS (
+           SELECT 1 FROM contest_participants p
+           WHERE p.contest_id = c.id AND p.user_id = $6::bigint
+       ))))
 `
 
 type CountContestsParams struct {
-	Status              pgtype.Text `db:"status" json:"status"`
-	Visibility          pgtype.Text `db:"visibility" json:"visibility"`
-	Keyword             pgtype.Text `db:"keyword" json:"keyword"`
-	IncludePrivate      bool        `db:"include_private" json:"include_private"`
-	VisibleToUserID     pgtype.Int8 `db:"visible_to_user_id" json:"visible_to_user_id"`
-	VisibleToContestIds []int64     `db:"visible_to_contest_ids" json:"visible_to_contest_ids"`
+	Status              pgtype.Text        `db:"status" json:"status"`
+	AsOf                pgtype.Timestamptz `db:"as_of" json:"as_of"`
+	Visibility          pgtype.Int2        `db:"visibility" json:"visibility"`
+	Keyword             pgtype.Text        `db:"keyword" json:"keyword"`
+	IncludePrivate      bool               `db:"include_private" json:"include_private"`
+	VisibleToUserID     pgtype.Int8        `db:"visible_to_user_id" json:"visible_to_user_id"`
+	VisibleToContestIds []int64            `db:"visible_to_contest_ids" json:"visible_to_contest_ids"`
 }
 
 func (q *Queries) CountContests(ctx context.Context, arg CountContestsParams) (int64, error) {
 	row := q.db.QueryRow(ctx, countContests,
 		arg.Status,
+		arg.AsOf,
 		arg.Visibility,
 		arg.Keyword,
 		arg.IncludePrivate,
 		arg.VisibleToUserID,
 		arg.VisibleToContestIds,
 	)
-	var column_1 int64
-	err := row.Scan(&column_1)
-	return column_1, err
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const countHiddenContestSubmissions = `-- name: CountHiddenContestSubmissions :many
+SELECT s.user_id, s.problem_id, count(*)::integer AS hidden_count
+FROM submissions s
+WHERE s.contest_id = $1::bigint
+  AND s.user_id = ANY($2::bigint[])
+  AND (s.submitted_at >= $3::timestamptz
+       OR NOT EXISTS (
+           SELECT 1 FROM judge_attempts a
+           WHERE a.submission_id = s.id AND a.finished_at <= $3::timestamptz
+       ))
+GROUP BY s.user_id, s.problem_id
+`
+
+type CountHiddenContestSubmissionsParams struct {
+	ContestID int64              `db:"contest_id" json:"contest_id"`
+	UserIds   []int64            `db:"user_ids" json:"user_ids"`
+	FreezeAt  pgtype.Timestamptz `db:"freeze_at" json:"freeze_at"`
+}
+
+type CountHiddenContestSubmissionsRow struct {
+	UserID      int64 `db:"user_id" json:"user_id"`
+	ProblemID   int64 `db:"problem_id" json:"problem_id"`
+	HiddenCount int32 `db:"hidden_count" json:"hidden_count"`
+}
+
+// Hidden attempts are a page-local overlay. Never select hidden verdicts or source.
+func (q *Queries) CountHiddenContestSubmissions(ctx context.Context, arg CountHiddenContestSubmissionsParams) ([]CountHiddenContestSubmissionsRow, error) {
+	rows, err := q.db.Query(ctx, countHiddenContestSubmissions, arg.ContestID, arg.UserIds, arg.FreezeAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CountHiddenContestSubmissionsRow
+	for rows.Next() {
+		var i CountHiddenContestSubmissionsRow
+		if err := rows.Scan(&i.UserID, &i.ProblemID, &i.HiddenCount); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const createContest = `-- name: CreateContest :one
-
 INSERT INTO contests (
-    owner_user_id,
-    title,
-    description,
-    visibility,
-    status,
-    start_at,
-    end_at,
-    freeze_at,
-    invite_code_hash
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9
-)
-RETURNING id, owner_user_id, title, description, visibility, status, start_at, end_at, freeze_at, invite_code_hash, score_revision, created_at, updated_at
+    owner_user_id, title, description, visibility, invite_code_hash, status, start_at, freeze_at, end_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+RETURNING id, owner_user_id, title, description, visibility, invite_code_hash, status, start_at, freeze_at, end_at, frozen_standings_published_at, standings_finalized_at, created_at, updated_at, deleted_at
 `
 
 type CreateContestParams struct {
 	OwnerUserID    int64              `db:"owner_user_id" json:"owner_user_id"`
 	Title          string             `db:"title" json:"title"`
 	Description    pgtype.Text        `db:"description" json:"description"`
-	Visibility     string             `db:"visibility" json:"visibility"`
-	Status         string             `db:"status" json:"status"`
-	StartAt        pgtype.Timestamptz `db:"start_at" json:"start_at"`
-	EndAt          pgtype.Timestamptz `db:"end_at" json:"end_at"`
-	FreezeAt       pgtype.Timestamptz `db:"freeze_at" json:"freeze_at"`
+	Visibility     int16              `db:"visibility" json:"visibility"`
 	InviteCodeHash pgtype.Text        `db:"invite_code_hash" json:"invite_code_hash"`
+	Status         int16              `db:"status" json:"status"`
+	StartAt        pgtype.Timestamptz `db:"start_at" json:"start_at"`
+	FreezeAt       pgtype.Timestamptz `db:"freeze_at" json:"freeze_at"`
+	EndAt          pgtype.Timestamptz `db:"end_at" json:"end_at"`
 }
 
-// Owner: WP5 Contest
 func (q *Queries) CreateContest(ctx context.Context, arg CreateContestParams) (Contest, error) {
 	row := q.db.QueryRow(ctx, createContest,
 		arg.OwnerUserID,
 		arg.Title,
 		arg.Description,
 		arg.Visibility,
+		arg.InviteCodeHash,
 		arg.Status,
 		arg.StartAt,
-		arg.EndAt,
 		arg.FreezeAt,
-		arg.InviteCodeHash,
+		arg.EndAt,
 	)
 	var i Contest
 	err := row.Scan(
@@ -181,165 +228,112 @@ func (q *Queries) CreateContest(ctx context.Context, arg CreateContestParams) (C
 		&i.Title,
 		&i.Description,
 		&i.Visibility,
+		&i.InviteCodeHash,
 		&i.Status,
 		&i.StartAt,
-		&i.EndAt,
 		&i.FreezeAt,
-		&i.InviteCodeHash,
-		&i.ScoreRevision,
+		&i.EndAt,
+		&i.FrozenStandingsPublishedAt,
+		&i.StandingsFinalizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeletedAt,
 	)
 	return i, err
 }
 
-const createContestRegistration = `-- name: CreateContestRegistration :one
-INSERT INTO contest_registrations (
-    contest_id,
-    user_id,
-    display_name,
-    email,
-    status
-) VALUES (
-    $1, $2, $3, $4, 'active'
-)
-RETURNING id, contest_id, user_id, display_name, email, status, registered_at, accepted_count, penalty_minutes
+const createContestParticipant = `-- name: CreateContestParticipant :one
+INSERT INTO contest_participants (contest_id, user_id, display_name, registered_at)
+VALUES ($1, $2, $3, $4)
+RETURNING contest_id, user_id, display_name, registered_at, solved_count, penalty_minutes
 `
 
-type CreateContestRegistrationParams struct {
-	ContestID   int64  `db:"contest_id" json:"contest_id"`
-	UserID      int64  `db:"user_id" json:"user_id"`
-	DisplayName string `db:"display_name" json:"display_name"`
-	Email       string `db:"email" json:"email"`
+type CreateContestParticipantParams struct {
+	ContestID    int64              `db:"contest_id" json:"contest_id"`
+	UserID       int64              `db:"user_id" json:"user_id"`
+	DisplayName  string             `db:"display_name" json:"display_name"`
+	RegisteredAt pgtype.Timestamptz `db:"registered_at" json:"registered_at"`
 }
 
-func (q *Queries) CreateContestRegistration(ctx context.Context, arg CreateContestRegistrationParams) (ContestRegistration, error) {
-	row := q.db.QueryRow(ctx, createContestRegistration,
+func (q *Queries) CreateContestParticipant(ctx context.Context, arg CreateContestParticipantParams) (ContestParticipant, error) {
+	row := q.db.QueryRow(ctx, createContestParticipant,
 		arg.ContestID,
 		arg.UserID,
 		arg.DisplayName,
-		arg.Email,
+		arg.RegisteredAt,
 	)
-	var i ContestRegistration
+	var i ContestParticipant
 	err := row.Scan(
-		&i.ID,
 		&i.ContestID,
 		&i.UserID,
 		&i.DisplayName,
-		&i.Email,
-		&i.Status,
 		&i.RegisteredAt,
-		&i.AcceptedCount,
+		&i.SolvedCount,
 		&i.PenaltyMinutes,
 	)
 	return i, err
 }
 
-const createContestScoreSnapshot = `-- name: CreateContestScoreSnapshot :one
-INSERT INTO contest_score_snapshots (
-    contest_id,
-    kind,
-    problems,
-    source_revision
-) VALUES (
-    $1, $2, $3, $4
+const deleteContestParticipant = `-- name: DeleteContestParticipant :execrows
+DELETE FROM contest_participants WHERE contest_id = $1 AND user_id = $2
+`
+
+type DeleteContestParticipantParams struct {
+	ContestID int64 `db:"contest_id" json:"contest_id"`
+	UserID    int64 `db:"user_id" json:"user_id"`
+}
+
+func (q *Queries) DeleteContestParticipant(ctx context.Context, arg DeleteContestParticipantParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteContestParticipant, arg.ContestID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteContestProblems = `-- name: DeleteContestProblems :many
+DELETE FROM contest_problems WHERE contest_id = $1 RETURNING problem_id
+`
+
+func (q *Queries) DeleteContestProblems(ctx context.Context, contestID int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, deleteContestProblems, contestID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var problem_id int64
+		if err := rows.Scan(&problem_id); err != nil {
+			return nil, err
+		}
+		items = append(items, problem_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const finalizeContestStandings = `-- name: FinalizeContestStandings :execrows
+UPDATE contests c SET standings_finalized_at = clock_timestamp()
+WHERE c.id = $1 AND c.end_at <= statement_timestamp() AND c.standings_finalized_at IS NULL AND NOT EXISTS (
+    SELECT 1 FROM submissions s JOIN judge_attempts a ON a.submission_id = s.id
+    WHERE s.contest_id = c.id AND a.finished_at IS NULL
 )
-ON CONFLICT (contest_id, kind, source_revision) DO NOTHING
-RETURNING id, contest_id, kind, problems, source_revision, generated_at
 `
 
-type CreateContestScoreSnapshotParams struct {
-	ContestID      int64  `db:"contest_id" json:"contest_id"`
-	Kind           string `db:"kind" json:"kind"`
-	Problems       []byte `db:"problems" json:"problems"`
-	SourceRevision int64  `db:"source_revision" json:"source_revision"`
-}
-
-func (q *Queries) CreateContestScoreSnapshot(ctx context.Context, arg CreateContestScoreSnapshotParams) (ContestScoreSnapshot, error) {
-	row := q.db.QueryRow(ctx, createContestScoreSnapshot,
-		arg.ContestID,
-		arg.Kind,
-		arg.Problems,
-		arg.SourceRevision,
-	)
-	var i ContestScoreSnapshot
-	err := row.Scan(
-		&i.ID,
-		&i.ContestID,
-		&i.Kind,
-		&i.Problems,
-		&i.SourceRevision,
-		&i.GeneratedAt,
-	)
-	return i, err
-}
-
-const createContestScoreSnapshotRow = `-- name: CreateContestScoreSnapshotRow :one
-INSERT INTO contest_score_snapshot_rows (
-    snapshot_id,
-    ordinal,
-    rank,
-    user_id,
-    display_name,
-    accepted_count,
-    penalty_minutes,
-    cells
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8
-)
-RETURNING snapshot_id, ordinal, rank, user_id, display_name, accepted_count, penalty_minutes, cells
-`
-
-type CreateContestScoreSnapshotRowParams struct {
-	SnapshotID     int64  `db:"snapshot_id" json:"snapshot_id"`
-	Ordinal        int32  `db:"ordinal" json:"ordinal"`
-	Rank           int32  `db:"rank" json:"rank"`
-	UserID         int64  `db:"user_id" json:"user_id"`
-	DisplayName    string `db:"display_name" json:"display_name"`
-	AcceptedCount  int32  `db:"accepted_count" json:"accepted_count"`
-	PenaltyMinutes int32  `db:"penalty_minutes" json:"penalty_minutes"`
-	Cells          []byte `db:"cells" json:"cells"`
-}
-
-func (q *Queries) CreateContestScoreSnapshotRow(ctx context.Context, arg CreateContestScoreSnapshotRowParams) (ContestScoreSnapshotRow, error) {
-	row := q.db.QueryRow(ctx, createContestScoreSnapshotRow,
-		arg.SnapshotID,
-		arg.Ordinal,
-		arg.Rank,
-		arg.UserID,
-		arg.DisplayName,
-		arg.AcceptedCount,
-		arg.PenaltyMinutes,
-		arg.Cells,
-	)
-	var i ContestScoreSnapshotRow
-	err := row.Scan(
-		&i.SnapshotID,
-		&i.Ordinal,
-		&i.Rank,
-		&i.UserID,
-		&i.DisplayName,
-		&i.AcceptedCount,
-		&i.PenaltyMinutes,
-		&i.Cells,
-	)
-	return i, err
-}
-
-const deleteContestProblems = `-- name: DeleteContestProblems :exec
-DELETE FROM contest_problems
-WHERE contest_id = $1
-`
-
-func (q *Queries) DeleteContestProblems(ctx context.Context, contestID int64) error {
-	_, err := q.db.Exec(ctx, deleteContestProblems, contestID)
-	return err
+// Run only after taking the contest lock, shared with rejudge batch creation.
+func (q *Queries) FinalizeContestStandings(ctx context.Context, id int64) (int64, error) {
+	result, err := q.db.Exec(ctx, finalizeContestStandings, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getContestByID = `-- name: GetContestByID :one
-SELECT id, owner_user_id, title, description, visibility, status, start_at, end_at, freeze_at, invite_code_hash, score_revision, created_at, updated_at
-FROM contests
-WHERE id = $1
+SELECT id, owner_user_id, title, description, visibility, invite_code_hash, status, start_at, freeze_at, end_at, frozen_standings_published_at, standings_finalized_at, created_at, updated_at, deleted_at FROM contests WHERE id = $1 AND deleted_at IS NULL
 `
 
 func (q *Queries) GetContestByID(ctx context.Context, id int64) (Contest, error) {
@@ -351,144 +345,177 @@ func (q *Queries) GetContestByID(ctx context.Context, id int64) (Contest, error)
 		&i.Title,
 		&i.Description,
 		&i.Visibility,
+		&i.InviteCodeHash,
 		&i.Status,
 		&i.StartAt,
-		&i.EndAt,
 		&i.FreezeAt,
-		&i.InviteCodeHash,
-		&i.ScoreRevision,
+		&i.EndAt,
+		&i.FrozenStandingsPublishedAt,
+		&i.StandingsFinalizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeletedAt,
 	)
 	return i, err
 }
 
-const getContestRegistration = `-- name: GetContestRegistration :one
-SELECT id, contest_id, user_id, display_name, email, status, registered_at, accepted_count, penalty_minutes
-FROM contest_registrations
-WHERE contest_id = $1
-  AND user_id = $2
+const getContestForResultVisibility = `-- name: GetContestForResultVisibility :one
+SELECT id, owner_user_id, title, description, visibility, invite_code_hash, status, start_at, freeze_at, end_at, frozen_standings_published_at, standings_finalized_at, created_at, updated_at, deleted_at FROM contests WHERE id = $1
 `
 
-type GetContestRegistrationParams struct {
+// A soft-deleted contest still governs its participants' submission history.
+// Catalog, source authorization, admission and rejudging must use active contests.
+func (q *Queries) GetContestForResultVisibility(ctx context.Context, id int64) (Contest, error) {
+	row := q.db.QueryRow(ctx, getContestForResultVisibility, id)
+	var i Contest
+	err := row.Scan(
+		&i.ID,
+		&i.OwnerUserID,
+		&i.Title,
+		&i.Description,
+		&i.Visibility,
+		&i.InviteCodeHash,
+		&i.Status,
+		&i.StartAt,
+		&i.FreezeAt,
+		&i.EndAt,
+		&i.FrozenStandingsPublishedAt,
+		&i.StandingsFinalizedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const getContestParticipant = `-- name: GetContestParticipant :one
+SELECT contest_id, user_id, display_name, registered_at, solved_count, penalty_minutes FROM contest_participants WHERE contest_id = $1 AND user_id = $2
+`
+
+type GetContestParticipantParams struct {
 	ContestID int64 `db:"contest_id" json:"contest_id"`
 	UserID    int64 `db:"user_id" json:"user_id"`
 }
 
-func (q *Queries) GetContestRegistration(ctx context.Context, arg GetContestRegistrationParams) (ContestRegistration, error) {
-	row := q.db.QueryRow(ctx, getContestRegistration, arg.ContestID, arg.UserID)
-	var i ContestRegistration
+func (q *Queries) GetContestParticipant(ctx context.Context, arg GetContestParticipantParams) (ContestParticipant, error) {
+	row := q.db.QueryRow(ctx, getContestParticipant, arg.ContestID, arg.UserID)
+	var i ContestParticipant
 	err := row.Scan(
-		&i.ID,
 		&i.ContestID,
 		&i.UserID,
 		&i.DisplayName,
-		&i.Email,
-		&i.Status,
 		&i.RegisteredAt,
-		&i.AcceptedCount,
+		&i.SolvedCount,
 		&i.PenaltyMinutes,
 	)
 	return i, err
 }
 
-const getContestScoreSnapshotByKey = `-- name: GetContestScoreSnapshotByKey :one
-SELECT id, contest_id, kind, problems, source_revision, generated_at
-FROM contest_score_snapshots
-WHERE contest_id = $1
-  AND kind = $2
-  AND source_revision = $3
+const hasContestProblem = `-- name: HasContestProblem :one
+SELECT EXISTS (
+    SELECT 1 FROM contest_problems cp
+    JOIN problems p ON p.id = cp.problem_id
+    WHERE cp.contest_id = $1 AND cp.problem_id = $2
+      AND p.deleted_at IS NULL AND p.status = 3 AND p.visibility IN (1, 2)
+)
 `
 
-type GetContestScoreSnapshotByKeyParams struct {
-	ContestID      int64  `db:"contest_id" json:"contest_id"`
-	Kind           string `db:"kind" json:"kind"`
-	SourceRevision int64  `db:"source_revision" json:"source_revision"`
+type HasContestProblemParams struct {
+	ContestID int64 `db:"contest_id" json:"contest_id"`
+	ProblemID int64 `db:"problem_id" json:"problem_id"`
 }
 
-func (q *Queries) GetContestScoreSnapshotByKey(ctx context.Context, arg GetContestScoreSnapshotByKeyParams) (ContestScoreSnapshot, error) {
-	row := q.db.QueryRow(ctx, getContestScoreSnapshotByKey, arg.ContestID, arg.Kind, arg.SourceRevision)
-	var i ContestScoreSnapshot
-	err := row.Scan(
-		&i.ID,
-		&i.ContestID,
-		&i.Kind,
-		&i.Problems,
-		&i.SourceRevision,
-		&i.GeneratedAt,
-	)
-	return i, err
+func (q *Queries) HasContestProblem(ctx context.Context, arg HasContestProblemParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasContestProblem, arg.ContestID, arg.ProblemID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
-const getLatestContestScoreSnapshot = `-- name: GetLatestContestScoreSnapshot :one
-SELECT id, contest_id, kind, problems, source_revision, generated_at
-FROM contest_score_snapshots
-WHERE contest_id = $1
-  AND kind = $2
-ORDER BY generated_at DESC, id DESC
-LIMIT 1
+const listAvailableContestRoles = `-- name: ListAvailableContestRoles :many
+SELECT code, display_name FROM roles WHERE scope = 2 ORDER BY code
 `
 
-type GetLatestContestScoreSnapshotParams struct {
-	ContestID int64  `db:"contest_id" json:"contest_id"`
-	Kind      string `db:"kind" json:"kind"`
+type ListAvailableContestRolesRow struct {
+	Code        string `db:"code" json:"code"`
+	DisplayName string `db:"display_name" json:"display_name"`
 }
 
-func (q *Queries) GetLatestContestScoreSnapshot(ctx context.Context, arg GetLatestContestScoreSnapshotParams) (ContestScoreSnapshot, error) {
-	row := q.db.QueryRow(ctx, getLatestContestScoreSnapshot, arg.ContestID, arg.Kind)
-	var i ContestScoreSnapshot
-	err := row.Scan(
-		&i.ID,
-		&i.ContestID,
-		&i.Kind,
-		&i.Problems,
-		&i.SourceRevision,
-		&i.GeneratedAt,
-	)
-	return i, err
-}
-
-const incrementContestScoreRevision = `-- name: IncrementContestScoreRevision :one
-UPDATE contests
-SET score_revision = score_revision + 1,
-    updated_at = now()
-WHERE id = $1
-RETURNING score_revision
-`
-
-func (q *Queries) IncrementContestScoreRevision(ctx context.Context, id int64) (int64, error) {
-	row := q.db.QueryRow(ctx, incrementContestScoreRevision, id)
-	var score_revision int64
-	err := row.Scan(&score_revision)
-	return score_revision, err
-}
-
-const listContestProblemResults = `-- name: ListContestProblemResults :many
-SELECT contest_id, user_id, problem_id, status, attempts, accepted_at, penalty_minutes, last_submission_id, updated_at
-FROM contest_problem_results
-WHERE contest_id = $1
-ORDER BY user_id, problem_id
-`
-
-func (q *Queries) ListContestProblemResults(ctx context.Context, contestID int64) ([]ContestProblemResult, error) {
-	rows, err := q.db.Query(ctx, listContestProblemResults, contestID)
+func (q *Queries) ListAvailableContestRoles(ctx context.Context) ([]ListAvailableContestRolesRow, error) {
+	rows, err := q.db.Query(ctx, listAvailableContestRoles)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ContestProblemResult
+	var items []ListAvailableContestRolesRow
 	for rows.Next() {
-		var i ContestProblemResult
+		var i ListAvailableContestRolesRow
+		if err := rows.Scan(&i.Code, &i.DisplayName); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listContestEffectiveSubmissions = `-- name: ListContestEffectiveSubmissions :many
+SELECT s.id, s.user_id, s.problem_id, s.submitted_at, effective.verdict
+FROM submissions s
+JOIN LATERAL (
+    SELECT a.verdict
+    FROM judge_attempts a
+    WHERE a.submission_id = s.id AND a.status = 3 AND a.verdict IS NOT NULL
+      AND a.finished_at <= coalesce($1::timestamptz, statement_timestamp())
+    ORDER BY a.finished_at DESC, a.id DESC
+    LIMIT 1
+) effective ON true
+WHERE s.contest_id = $2::bigint
+  AND s.user_id = ANY($3::bigint[])
+  AND s.submitted_at < $4::timestamptz
+ORDER BY s.user_id, s.problem_id, s.submitted_at, s.id
+`
+
+type ListContestEffectiveSubmissionsParams struct {
+	AsOf            pgtype.Timestamptz `db:"as_of" json:"as_of"`
+	ContestID       int64              `db:"contest_id" json:"contest_id"`
+	UserIds         []int64            `db:"user_ids" json:"user_ids"`
+	SubmittedBefore pgtype.Timestamptz `db:"submitted_before" json:"submitted_before"`
+}
+
+type ListContestEffectiveSubmissionsRow struct {
+	ID          int64              `db:"id" json:"id"`
+	UserID      int64              `db:"user_id" json:"user_id"`
+	ProblemID   int64              `db:"problem_id" json:"problem_id"`
+	SubmittedAt pgtype.Timestamptz `db:"submitted_at" json:"submitted_at"`
+	Verdict     pgtype.Int2        `db:"verdict" json:"verdict"`
+}
+
+// Freeze uses its historical cutoff. Live/final reads use PostgreSQL time,
+// the same clock as finished_at, inside the ranking transaction's snapshot.
+// The order within each cell determines the first solve and preceding failures.
+func (q *Queries) ListContestEffectiveSubmissions(ctx context.Context, arg ListContestEffectiveSubmissionsParams) ([]ListContestEffectiveSubmissionsRow, error) {
+	rows, err := q.db.Query(ctx, listContestEffectiveSubmissions,
+		arg.AsOf,
+		arg.ContestID,
+		arg.UserIds,
+		arg.SubmittedBefore,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListContestEffectiveSubmissionsRow
+	for rows.Next() {
+		var i ListContestEffectiveSubmissionsRow
 		if err := rows.Scan(
-			&i.ContestID,
+			&i.ID,
 			&i.UserID,
 			&i.ProblemID,
-			&i.Status,
-			&i.Attempts,
-			&i.AcceptedAt,
-			&i.PenaltyMinutes,
-			&i.LastSubmissionID,
-			&i.UpdatedAt,
+			&i.SubmittedAt,
+			&i.Verdict,
 		); err != nil {
 			return nil, err
 		}
@@ -500,38 +527,26 @@ func (q *Queries) ListContestProblemResults(ctx context.Context, contestID int64
 	return items, nil
 }
 
-const listContestProblemResultsForUsers = `-- name: ListContestProblemResultsForUsers :many
-SELECT contest_id, user_id, problem_id, status, attempts, accepted_at, penalty_minutes, last_submission_id, updated_at
-FROM contest_problem_results
-WHERE contest_id = $1
-  AND user_id = ANY($2::bigint[])
-ORDER BY user_id, problem_id
+const listContestParticipants = `-- name: ListContestParticipants :many
+SELECT contest_id, user_id, display_name, registered_at, solved_count, penalty_minutes FROM contest_participants WHERE contest_id = $1
 `
 
-type ListContestProblemResultsForUsersParams struct {
-	ContestID int64   `db:"contest_id" json:"contest_id"`
-	UserIds   []int64 `db:"user_ids" json:"user_ids"`
-}
-
-func (q *Queries) ListContestProblemResultsForUsers(ctx context.Context, arg ListContestProblemResultsForUsersParams) ([]ContestProblemResult, error) {
-	rows, err := q.db.Query(ctx, listContestProblemResultsForUsers, arg.ContestID, arg.UserIds)
+func (q *Queries) ListContestParticipants(ctx context.Context, contestID int64) ([]ContestParticipant, error) {
+	rows, err := q.db.Query(ctx, listContestParticipants, contestID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ContestProblemResult
+	var items []ContestParticipant
 	for rows.Next() {
-		var i ContestProblemResult
+		var i ContestParticipant
 		if err := rows.Scan(
 			&i.ContestID,
 			&i.UserID,
-			&i.ProblemID,
-			&i.Status,
-			&i.Attempts,
-			&i.AcceptedAt,
+			&i.DisplayName,
+			&i.RegisteredAt,
+			&i.SolvedCount,
 			&i.PenaltyMinutes,
-			&i.LastSubmissionID,
-			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -544,26 +559,22 @@ func (q *Queries) ListContestProblemResultsForUsers(ctx context.Context, arg Lis
 }
 
 const listContestProblems = `-- name: ListContestProblems :many
-SELECT
-    cp.contest_id,
-    cp.problem_id,
-    cp.alias,
-    cp.sort_order,
-    p.title
+SELECT cp.contest_id, cp.problem_id, cp.label, cp.display_order, coalesce(p.title, '')::text AS title
 FROM contest_problems cp
-JOIN problems p ON p.id = cp.problem_id
+LEFT JOIN problems p ON p.id = cp.problem_id AND p.deleted_at IS NULL AND p.status = 3 AND p.visibility IN (1, 2)
 WHERE cp.contest_id = $1
-ORDER BY cp.sort_order
+ORDER BY cp.display_order
 `
 
 type ListContestProblemsRow struct {
-	ContestID int64  `db:"contest_id" json:"contest_id"`
-	ProblemID int64  `db:"problem_id" json:"problem_id"`
-	Alias     string `db:"alias" json:"alias"`
-	SortOrder int32  `db:"sort_order" json:"sort_order"`
-	Title     string `db:"title" json:"title"`
+	ContestID    int64  `db:"contest_id" json:"contest_id"`
+	ProblemID    int64  `db:"problem_id" json:"problem_id"`
+	Label        string `db:"label" json:"label"`
+	DisplayOrder int32  `db:"display_order" json:"display_order"`
+	Title        string `db:"title" json:"title"`
 }
 
+// A later withdrawal must neither expose a title nor change historical standings columns.
 func (q *Queries) ListContestProblems(ctx context.Context, contestID int64) ([]ListContestProblemsRow, error) {
 	rows, err := q.db.Query(ctx, listContestProblems, contestID)
 	if err != nil {
@@ -576,8 +587,8 @@ func (q *Queries) ListContestProblems(ctx context.Context, contestID int64) ([]L
 		if err := rows.Scan(
 			&i.ContestID,
 			&i.ProblemID,
-			&i.Alias,
-			&i.SortOrder,
+			&i.Label,
+			&i.DisplayOrder,
 			&i.Title,
 		); err != nil {
 			return nil, err
@@ -590,39 +601,42 @@ func (q *Queries) ListContestProblems(ctx context.Context, contestID int64) ([]L
 	return items, nil
 }
 
-const listContestRegistrations = `-- name: ListContestRegistrations :many
-SELECT id, contest_id, user_id, display_name, email, status, registered_at, accepted_count, penalty_minutes
-FROM contest_registrations
-WHERE contest_id = $1
-ORDER BY registered_at DESC, id DESC
-LIMIT $2 OFFSET $3
+const listContestRoleAssignments = `-- name: ListContestRoleAssignments :many
+SELECT a.id, a.contest_id, a.user_id, r.code, a.granted_by_user_id, a.granted_at, u.username
+FROM role_assignments a
+JOIN roles r ON r.id = a.role_id AND r.scope = 2
+JOIN users u ON u.id = a.user_id
+WHERE a.contest_id = $1
+ORDER BY a.user_id, r.code
 `
 
-type ListContestRegistrationsParams struct {
-	ContestID int64 `db:"contest_id" json:"contest_id"`
-	Limit     int32 `db:"limit" json:"limit"`
-	Offset    int32 `db:"offset" json:"offset"`
+type ListContestRoleAssignmentsRow struct {
+	ID              int64              `db:"id" json:"id"`
+	ContestID       pgtype.Int8        `db:"contest_id" json:"contest_id"`
+	UserID          int64              `db:"user_id" json:"user_id"`
+	Code            string             `db:"code" json:"code"`
+	GrantedByUserID pgtype.Int8        `db:"granted_by_user_id" json:"granted_by_user_id"`
+	GrantedAt       pgtype.Timestamptz `db:"granted_at" json:"granted_at"`
+	Username        string             `db:"username" json:"username"`
 }
 
-func (q *Queries) ListContestRegistrations(ctx context.Context, arg ListContestRegistrationsParams) ([]ContestRegistration, error) {
-	rows, err := q.db.Query(ctx, listContestRegistrations, arg.ContestID, arg.Limit, arg.Offset)
+func (q *Queries) ListContestRoleAssignments(ctx context.Context, contestID pgtype.Int8) ([]ListContestRoleAssignmentsRow, error) {
+	rows, err := q.db.Query(ctx, listContestRoleAssignments, contestID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ContestRegistration
+	var items []ListContestRoleAssignmentsRow
 	for rows.Next() {
-		var i ContestRegistration
+		var i ListContestRoleAssignmentsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.ContestID,
 			&i.UserID,
-			&i.DisplayName,
-			&i.Email,
-			&i.Status,
-			&i.RegisteredAt,
-			&i.AcceptedCount,
-			&i.PenaltyMinutes,
+			&i.Code,
+			&i.GrantedByUserID,
+			&i.GrantedAt,
+			&i.Username,
 		); err != nil {
 			return nil, err
 		}
@@ -634,245 +648,35 @@ func (q *Queries) ListContestRegistrations(ctx context.Context, arg ListContestR
 	return items, nil
 }
 
-const listContestScoreSnapshotCandidates = `-- name: ListContestScoreSnapshotCandidates :many
-SELECT id,
-       owner_user_id,
-       title,
-       description,
-       visibility,
-       status,
-       start_at,
-       end_at,
-       freeze_at,
-       invite_code_hash,
-       score_revision,
-       created_at,
-       updated_at,
-       snapshot_kind
-FROM (
-    SELECT c.id,
-           c.owner_user_id,
-           c.title,
-           c.description,
-           c.visibility,
-           c.status,
-           c.start_at,
-           c.end_at,
-           c.freeze_at,
-           c.invite_code_hash,
-           c.score_revision,
-           c.created_at,
-           c.updated_at,
-           'frozen'::text AS snapshot_kind,
-           c.freeze_at AS due_at
-    FROM contests c
-    WHERE c.status IN ('published', 'running', 'ended')
-      AND c.freeze_at <= $1
-      AND NOT EXISTS (
-          SELECT 1
-          FROM contest_score_snapshots css
-          WHERE css.contest_id = c.id
-            AND css.kind = 'frozen'
-      )
-    UNION ALL
-    SELECT c.id,
-           c.owner_user_id,
-           c.title,
-           c.description,
-           c.visibility,
-           c.status,
-           c.start_at,
-           c.end_at,
-           c.freeze_at,
-           c.invite_code_hash,
-           c.score_revision,
-           c.created_at,
-           c.updated_at,
-           'final'::text AS snapshot_kind,
-           c.end_at AS due_at
-    FROM contests c
-    WHERE c.status IN ('published', 'running', 'ended')
-      AND c.end_at <= $1
-      AND NOT EXISTS (
-          SELECT 1
-          FROM submissions s
-          LEFT JOIN judge_tasks jt ON jt.submission_id = s.id
-          WHERE s.contest_id = c.id
-            AND (
-                s.status IN ('queued', 'running')
-                OR jt.status IN ('pending', 'dispatching', 'dispatched', 'running')
-            )
-      )
-      AND NOT EXISTS (
-          SELECT 1
-          FROM rejudge_batches rb
-          WHERE rb.contest_id = c.id
-            AND rb.status IN ('queued', 'running')
-      )
-      AND (
-          NOT EXISTS (
-              SELECT 1
-              FROM contest_score_snapshots css
-              WHERE css.contest_id = c.id
-                AND css.kind = 'final'
-          )
-          OR EXISTS (
-              SELECT 1
-              FROM contest_registrations cr
-              WHERE cr.contest_id = c.id
-                AND c.score_revision > coalesce((
-                    SELECT max(css.source_revision)
-                    FROM contest_score_snapshots css
-                    WHERE css.contest_id = c.id
-                      AND css.kind = 'final'
-                ), -1)
-          )
-      )
-) due
-ORDER BY due_at, id, snapshot_kind
-LIMIT $2
+const listContestRolePermissions = `-- name: ListContestRolePermissions :many
+SELECT r.code, rp.permission_code
+FROM role_assignments a
+JOIN roles r ON r.id = a.role_id AND r.scope = 2
+LEFT JOIN role_permissions rp ON rp.role_id = r.id
+WHERE a.contest_id = $1 AND a.user_id = $2
+ORDER BY r.code, rp.permission_code
 `
 
-type ListContestScoreSnapshotCandidatesParams struct {
-	FreezeAt pgtype.Timestamptz `db:"freeze_at" json:"freeze_at"`
-	Limit    int32              `db:"limit" json:"limit"`
+type ListContestRolePermissionsParams struct {
+	ContestID pgtype.Int8 `db:"contest_id" json:"contest_id"`
+	UserID    int64       `db:"user_id" json:"user_id"`
 }
 
-type ListContestScoreSnapshotCandidatesRow struct {
-	ID             int64              `db:"id" json:"id"`
-	OwnerUserID    int64              `db:"owner_user_id" json:"owner_user_id"`
-	Title          string             `db:"title" json:"title"`
-	Description    pgtype.Text        `db:"description" json:"description"`
-	Visibility     string             `db:"visibility" json:"visibility"`
-	Status         string             `db:"status" json:"status"`
-	StartAt        pgtype.Timestamptz `db:"start_at" json:"start_at"`
-	EndAt          pgtype.Timestamptz `db:"end_at" json:"end_at"`
-	FreezeAt       pgtype.Timestamptz `db:"freeze_at" json:"freeze_at"`
-	InviteCodeHash pgtype.Text        `db:"invite_code_hash" json:"invite_code_hash"`
-	ScoreRevision  int64              `db:"score_revision" json:"score_revision"`
-	CreatedAt      pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-	SnapshotKind   string             `db:"snapshot_kind" json:"snapshot_kind"`
+type ListContestRolePermissionsRow struct {
+	Code           string      `db:"code" json:"code"`
+	PermissionCode pgtype.Text `db:"permission_code" json:"permission_code"`
 }
 
-func (q *Queries) ListContestScoreSnapshotCandidates(ctx context.Context, arg ListContestScoreSnapshotCandidatesParams) ([]ListContestScoreSnapshotCandidatesRow, error) {
-	rows, err := q.db.Query(ctx, listContestScoreSnapshotCandidates, arg.FreezeAt, arg.Limit)
+func (q *Queries) ListContestRolePermissions(ctx context.Context, arg ListContestRolePermissionsParams) ([]ListContestRolePermissionsRow, error) {
+	rows, err := q.db.Query(ctx, listContestRolePermissions, arg.ContestID, arg.UserID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ListContestScoreSnapshotCandidatesRow
+	var items []ListContestRolePermissionsRow
 	for rows.Next() {
-		var i ListContestScoreSnapshotCandidatesRow
-		if err := rows.Scan(
-			&i.ID,
-			&i.OwnerUserID,
-			&i.Title,
-			&i.Description,
-			&i.Visibility,
-			&i.Status,
-			&i.StartAt,
-			&i.EndAt,
-			&i.FreezeAt,
-			&i.InviteCodeHash,
-			&i.ScoreRevision,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.SnapshotKind,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listContestScoreSnapshotRows = `-- name: ListContestScoreSnapshotRows :many
-SELECT snapshot_id, ordinal, rank, user_id, display_name, accepted_count, penalty_minutes, cells
-FROM contest_score_snapshot_rows
-WHERE snapshot_id = $1
-  AND ordinal > $2
-ORDER BY ordinal
-LIMIT $3
-`
-
-type ListContestScoreSnapshotRowsParams struct {
-	SnapshotID   int64 `db:"snapshot_id" json:"snapshot_id"`
-	AfterOrdinal int32 `db:"after_ordinal" json:"after_ordinal"`
-	Limit        int32 `db:"limit" json:"limit"`
-}
-
-func (q *Queries) ListContestScoreSnapshotRows(ctx context.Context, arg ListContestScoreSnapshotRowsParams) ([]ContestScoreSnapshotRow, error) {
-	rows, err := q.db.Query(ctx, listContestScoreSnapshotRows, arg.SnapshotID, arg.AfterOrdinal, arg.Limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ContestScoreSnapshotRow
-	for rows.Next() {
-		var i ContestScoreSnapshotRow
-		if err := rows.Scan(
-			&i.SnapshotID,
-			&i.Ordinal,
-			&i.Rank,
-			&i.UserID,
-			&i.DisplayName,
-			&i.AcceptedCount,
-			&i.PenaltyMinutes,
-			&i.Cells,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listContestTerminalSubmissions = `-- name: ListContestTerminalSubmissions :many
-SELECT s.id, s.user_id, s.problem_id, s.contest_id, a.status, s.submitted_at, s.judged_at, s.first_judged_at
-FROM submissions s
-JOIN judge_attempts a ON a.id = s.effective_attempt_id
-WHERE s.contest_id = $1::bigint
-  AND s.status = 'judged'
-ORDER BY s.submitted_at, s.id
-`
-
-type ListContestTerminalSubmissionsRow struct {
-	ID            int64              `db:"id" json:"id"`
-	UserID        int64              `db:"user_id" json:"user_id"`
-	ProblemID     int64              `db:"problem_id" json:"problem_id"`
-	ContestID     pgtype.Int8        `db:"contest_id" json:"contest_id"`
-	Status        string             `db:"status" json:"status"`
-	SubmittedAt   pgtype.Timestamptz `db:"submitted_at" json:"submitted_at"`
-	JudgedAt      pgtype.Timestamptz `db:"judged_at" json:"judged_at"`
-	FirstJudgedAt pgtype.Timestamptz `db:"first_judged_at" json:"first_judged_at"`
-}
-
-func (q *Queries) ListContestTerminalSubmissions(ctx context.Context, dollar_1 int64) ([]ListContestTerminalSubmissionsRow, error) {
-	rows, err := q.db.Query(ctx, listContestTerminalSubmissions, dollar_1)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListContestTerminalSubmissionsRow
-	for rows.Next() {
-		var i ListContestTerminalSubmissionsRow
-		if err := rows.Scan(
-			&i.ID,
-			&i.UserID,
-			&i.ProblemID,
-			&i.ContestID,
-			&i.Status,
-			&i.SubmittedAt,
-			&i.JudgedAt,
-			&i.FirstJudgedAt,
-		); err != nil {
+		var i ListContestRolePermissionsRow
+		if err := rows.Scan(&i.Code, &i.PermissionCode); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -884,53 +688,43 @@ func (q *Queries) ListContestTerminalSubmissions(ctx context.Context, dollar_1 i
 }
 
 const listContests = `-- name: ListContests :many
-SELECT c.id, c.owner_user_id, c.title, c.description, c.visibility, c.status, c.start_at, c.end_at, c.freeze_at, c.invite_code_hash, c.score_revision, c.created_at, c.updated_at
+SELECT c.id, c.owner_user_id, c.title, c.description, c.visibility, c.invite_code_hash, c.status, c.start_at, c.freeze_at, c.end_at, c.frozen_standings_published_at, c.standings_finalized_at, c.created_at, c.updated_at, c.deleted_at
 FROM contests c
-WHERE ($1::text IS NULL OR c.status = $1::text)
-  AND ($2::text IS NULL OR c.visibility = $2::text)
-  AND (
-      $3::text IS NULL
-      OR c.title ILIKE '%' || $3::text || '%'
-  )
-  AND (
-      $4::boolean
-      OR c.visibility = 'public'
-      OR (
-          $5::bigint IS NOT NULL
-          AND (
-              c.owner_user_id = $5::bigint
-              OR EXISTS (
-                  SELECT 1
-                  FROM contest_registrations cr
-                  WHERE cr.contest_id = c.id
-                    AND cr.user_id = $5::bigint
-                    AND cr.status = 'active'
-              )
-          )
-      )
-      OR (
-          $6::bigint[] IS NOT NULL
-          AND c.id = ANY($6::bigint[])
-      )
-  )
+WHERE c.deleted_at IS NULL
+  AND ($1::text IS NULL OR $1::text =
+       CASE WHEN c.status = 0 THEN 'draft'
+            WHEN c.start_at > $2::timestamptz THEN 'published'
+            WHEN c.end_at > $2::timestamptz THEN 'running'
+            ELSE 'ended' END)
+  AND ($3::smallint IS NULL OR c.visibility = $3::smallint)
+  AND ($4::text IS NULL OR c.title ILIKE '%' || $4::text || '%')
+  AND ($5::boolean
+       OR c.owner_user_id = $6::bigint
+       OR c.id = ANY($7::bigint[])
+       OR (c.status = 1 AND (c.visibility = 1 OR EXISTS (
+           SELECT 1 FROM contest_participants p
+           WHERE p.contest_id = c.id AND p.user_id = $6::bigint
+       ))))
 ORDER BY c.start_at DESC, c.id DESC
-LIMIT $8 OFFSET $7
+LIMIT $9 OFFSET $8
 `
 
 type ListContestsParams struct {
-	Status              pgtype.Text `db:"status" json:"status"`
-	Visibility          pgtype.Text `db:"visibility" json:"visibility"`
-	Keyword             pgtype.Text `db:"keyword" json:"keyword"`
-	IncludePrivate      bool        `db:"include_private" json:"include_private"`
-	VisibleToUserID     pgtype.Int8 `db:"visible_to_user_id" json:"visible_to_user_id"`
-	VisibleToContestIds []int64     `db:"visible_to_contest_ids" json:"visible_to_contest_ids"`
-	Offset              int32       `db:"offset" json:"offset"`
-	Limit               int32       `db:"limit" json:"limit"`
+	Status              pgtype.Text        `db:"status" json:"status"`
+	AsOf                pgtype.Timestamptz `db:"as_of" json:"as_of"`
+	Visibility          pgtype.Int2        `db:"visibility" json:"visibility"`
+	Keyword             pgtype.Text        `db:"keyword" json:"keyword"`
+	IncludePrivate      bool               `db:"include_private" json:"include_private"`
+	VisibleToUserID     pgtype.Int8        `db:"visible_to_user_id" json:"visible_to_user_id"`
+	VisibleToContestIds []int64            `db:"visible_to_contest_ids" json:"visible_to_contest_ids"`
+	Offset              int32              `db:"offset" json:"offset"`
+	Limit               int32              `db:"limit" json:"limit"`
 }
 
 func (q *Queries) ListContests(ctx context.Context, arg ListContestsParams) ([]Contest, error) {
 	rows, err := q.db.Query(ctx, listContests,
 		arg.Status,
+		arg.AsOf,
 		arg.Visibility,
 		arg.Keyword,
 		arg.IncludePrivate,
@@ -952,14 +746,16 @@ func (q *Queries) ListContests(ctx context.Context, arg ListContestsParams) ([]C
 			&i.Title,
 			&i.Description,
 			&i.Visibility,
+			&i.InviteCodeHash,
 			&i.Status,
 			&i.StartAt,
-			&i.EndAt,
 			&i.FreezeAt,
-			&i.InviteCodeHash,
-			&i.ScoreRevision,
+			&i.EndAt,
+			&i.FrozenStandingsPublishedAt,
+			&i.StandingsFinalizedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -971,71 +767,201 @@ func (q *Queries) ListContests(ctx context.Context, arg ListContestsParams) ([]C
 	return items, nil
 }
 
-const listScoreboardRegistrations = `-- name: ListScoreboardRegistrations :many
-SELECT id, contest_id, user_id, display_name, email, status, registered_at, accepted_count, penalty_minutes
-FROM contest_registrations
-WHERE contest_id = $1
-  AND status = 'active'
-  AND (
-      NOT $2::boolean
-      OR accepted_count < $3
-      OR (
-          accepted_count = $3
-          AND (
-              penalty_minutes > $4
-              OR (
-                  penalty_minutes = $4
-                  AND (
-                      display_name COLLATE "C" > $5
-                      OR (
-                          display_name COLLATE "C" = $5
-                          AND user_id > $6
-                      )
-                  )
-              )
-          )
-      )
-  )
-ORDER BY accepted_count DESC, penalty_minutes ASC, display_name COLLATE "C" ASC, user_id ASC
-LIMIT $7
+const listContestsDueForStandings = `-- name: ListContestsDueForStandings :many
+SELECT c.id FROM contests c
+WHERE c.deleted_at IS NULL AND c.status = 1 AND (
+    (c.freeze_at <= least($1::timestamptz, statement_timestamp()) AND c.frozen_standings_published_at IS NULL)
+    OR (c.end_at <= least($1::timestamptz, statement_timestamp()) AND c.standings_finalized_at IS NULL AND NOT EXISTS (
+        SELECT 1 FROM submissions s JOIN judge_attempts a ON a.submission_id = s.id
+        WHERE s.contest_id = c.id AND a.finished_at IS NULL
+    ))
+)
+ORDER BY c.freeze_at, c.id
+LIMIT $2
 `
 
-type ListScoreboardRegistrationsParams struct {
+type ListContestsDueForStandingsParams struct {
+	AsOf  pgtype.Timestamptz `db:"as_of" json:"as_of"`
+	Limit int32              `db:"limit" json:"limit"`
+}
+
+// Avoid letting contests with pending judgments starve others in a bounded batch.
+func (q *Queries) ListContestsDueForStandings(ctx context.Context, arg ListContestsDueForStandingsParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listContestsDueForStandings, arg.AsOf, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFrozenStandings = `-- name: ListFrozenStandings :many
+SELECT f.user_id, f.display_order, f.rank, f.solved_count, f.penalty_minutes,
+       f.problem_results, p.display_name
+FROM contest_frozen_standings f
+JOIN contest_participants p ON p.contest_id = f.contest_id AND p.user_id = f.user_id
+WHERE f.contest_id = $1 AND f.display_order > $2
+ORDER BY f.display_order
+LIMIT $3
+`
+
+type ListFrozenStandingsParams struct {
+	ContestID    int64 `db:"contest_id" json:"contest_id"`
+	DisplayOrder int32 `db:"display_order" json:"display_order"`
+	Limit        int32 `db:"limit" json:"limit"`
+}
+
+type ListFrozenStandingsRow struct {
+	UserID         int64  `db:"user_id" json:"user_id"`
+	DisplayOrder   int32  `db:"display_order" json:"display_order"`
+	Rank           int32  `db:"rank" json:"rank"`
+	SolvedCount    int32  `db:"solved_count" json:"solved_count"`
+	PenaltyMinutes int32  `db:"penalty_minutes" json:"penalty_minutes"`
+	ProblemResults []byte `db:"problem_results" json:"problem_results"`
+	DisplayName    string `db:"display_name" json:"display_name"`
+}
+
+func (q *Queries) ListFrozenStandings(ctx context.Context, arg ListFrozenStandingsParams) ([]ListFrozenStandingsRow, error) {
+	rows, err := q.db.Query(ctx, listFrozenStandings, arg.ContestID, arg.DisplayOrder, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFrozenStandingsRow
+	for rows.Next() {
+		var i ListFrozenStandingsRow
+		if err := rows.Scan(
+			&i.UserID,
+			&i.DisplayOrder,
+			&i.Rank,
+			&i.SolvedCount,
+			&i.PenaltyMinutes,
+			&i.ProblemResults,
+			&i.DisplayName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listReadableContestIDs = `-- name: ListReadableContestIDs :many
+SELECT DISTINCT a.contest_id::bigint AS contest_id
+FROM role_assignments a
+JOIN roles r ON r.id = a.role_id AND r.scope = 2
+JOIN role_permissions rp ON rp.role_id = r.id AND rp.permission_code = 'contest.read'
+WHERE a.user_id = $1 AND a.contest_id IS NOT NULL
+ORDER BY contest_id
+`
+
+func (q *Queries) ListReadableContestIDs(ctx context.Context, userID int64) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listReadableContestIDs, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var contest_id int64
+		if err := rows.Scan(&contest_id); err != nil {
+			return nil, err
+		}
+		items = append(items, contest_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listScoreboardParticipants = `-- name: ListScoreboardParticipants :many
+SELECT p.contest_id, p.user_id, p.display_name, p.registered_at, p.solved_count, p.penalty_minutes FROM contest_participants p
+WHERE p.contest_id = $1
+  AND (NOT $2::boolean OR EXISTS (
+      SELECT 1 FROM contest_participants a
+      WHERE a.contest_id = $1 AND a.user_id = $3
+        AND a.solved_count = $4
+        AND a.penalty_minutes = $5
+        AND a.display_name COLLATE "C" = $6::varchar COLLATE "C"
+        AND 1 + (SELECT count(*) FROM contest_participants b
+                 WHERE b.contest_id = a.contest_id AND b.solved_count > a.solved_count)
+              + (SELECT count(*) FROM contest_participants b
+                 WHERE b.contest_id = a.contest_id AND b.solved_count = a.solved_count
+                   AND b.penalty_minutes < a.penalty_minutes) = $7::integer
+        AND (SELECT count(*) FROM contest_participants b
+             WHERE b.contest_id = a.contest_id AND b.solved_count = a.solved_count
+               AND b.penalty_minutes = a.penalty_minutes
+               AND (b.display_name COLLATE "C", b.user_id) < (a.display_name COLLATE "C", a.user_id))
+            = $8::integer - $7::integer
+  ))
+  AND (NOT $9::boolean
+       OR p.solved_count < $4
+       OR (p.solved_count = $4
+           AND (p.penalty_minutes, p.display_name COLLATE "C", p.user_id)
+               > ($5::integer,
+                  $6::varchar COLLATE "C",
+                  $3::bigint)))
+ORDER BY p.solved_count DESC, p.penalty_minutes, p.display_name COLLATE "C", p.user_id
+LIMIT $10
+`
+
+type ListScoreboardParticipantsParams struct {
 	ContestID           int64  `db:"contest_id" json:"contest_id"`
-	HasCursor           bool   `db:"has_cursor" json:"has_cursor"`
-	AfterAcceptedCount  int32  `db:"after_accepted_count" json:"after_accepted_count"`
+	ValidateAnchor      bool   `db:"validate_anchor" json:"validate_anchor"`
+	AfterUserID         int64  `db:"after_user_id" json:"after_user_id"`
+	AfterSolvedCount    int32  `db:"after_solved_count" json:"after_solved_count"`
 	AfterPenaltyMinutes int32  `db:"after_penalty_minutes" json:"after_penalty_minutes"`
 	AfterDisplayName    string `db:"after_display_name" json:"after_display_name"`
-	AfterUserID         int64  `db:"after_user_id" json:"after_user_id"`
+	LastRank            int32  `db:"last_rank" json:"last_rank"`
+	RowsSeen            int32  `db:"rows_seen" json:"rows_seen"`
+	HasCursor           bool   `db:"has_cursor" json:"has_cursor"`
 	Limit               int32  `db:"limit" json:"limit"`
 }
 
-func (q *Queries) ListScoreboardRegistrations(ctx context.Context, arg ListScoreboardRegistrationsParams) ([]ContestRegistration, error) {
-	rows, err := q.db.Query(ctx, listScoreboardRegistrations,
+// Live continuation pages verify the anchor and its strict predecessors.
+// Split mixed-direction ordering into three index ranges. The uncorrelated
+// EXISTS is evaluated once for this page, never once per returned participant.
+func (q *Queries) ListScoreboardParticipants(ctx context.Context, arg ListScoreboardParticipantsParams) ([]ContestParticipant, error) {
+	rows, err := q.db.Query(ctx, listScoreboardParticipants,
 		arg.ContestID,
-		arg.HasCursor,
-		arg.AfterAcceptedCount,
+		arg.ValidateAnchor,
+		arg.AfterUserID,
+		arg.AfterSolvedCount,
 		arg.AfterPenaltyMinutes,
 		arg.AfterDisplayName,
-		arg.AfterUserID,
+		arg.LastRank,
+		arg.RowsSeen,
+		arg.HasCursor,
 		arg.Limit,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ContestRegistration
+	var items []ContestParticipant
 	for rows.Next() {
-		var i ContestRegistration
+		var i ContestParticipant
 		if err := rows.Scan(
-			&i.ID,
 			&i.ContestID,
 			&i.UserID,
 			&i.DisplayName,
-			&i.Email,
-			&i.Status,
 			&i.RegisteredAt,
-			&i.AcceptedCount,
+			&i.SolvedCount,
 			&i.PenaltyMinutes,
 		); err != nil {
 			return nil, err
@@ -1048,74 +974,141 @@ func (q *Queries) ListScoreboardRegistrations(ctx context.Context, arg ListScore
 	return items, nil
 }
 
-const lockContestRegistration = `-- name: LockContestRegistration :one
-SELECT id, contest_id, user_id, display_name, email, status, registered_at, accepted_count, penalty_minutes
-FROM contest_registrations
-WHERE contest_id = $1
-  AND user_id = $2
-FOR UPDATE
+const lockContestByID = `-- name: LockContestByID :one
+SELECT id, owner_user_id, title, description, visibility, invite_code_hash, status, start_at, freeze_at, end_at, frozen_standings_published_at, standings_finalized_at, created_at, updated_at, deleted_at FROM contests WHERE id = $1 AND deleted_at IS NULL FOR UPDATE
 `
 
-type LockContestRegistrationParams struct {
-	ContestID int64 `db:"contest_id" json:"contest_id"`
-	UserID    int64 `db:"user_id" json:"user_id"`
-}
-
-func (q *Queries) LockContestRegistration(ctx context.Context, arg LockContestRegistrationParams) (ContestRegistration, error) {
-	row := q.db.QueryRow(ctx, lockContestRegistration, arg.ContestID, arg.UserID)
-	var i ContestRegistration
+func (q *Queries) LockContestByID(ctx context.Context, id int64) (Contest, error) {
+	row := q.db.QueryRow(ctx, lockContestByID, id)
+	var i Contest
 	err := row.Scan(
 		&i.ID,
-		&i.ContestID,
-		&i.UserID,
-		&i.DisplayName,
-		&i.Email,
+		&i.OwnerUserID,
+		&i.Title,
+		&i.Description,
+		&i.Visibility,
+		&i.InviteCodeHash,
 		&i.Status,
-		&i.RegisteredAt,
-		&i.AcceptedCount,
-		&i.PenaltyMinutes,
+		&i.StartAt,
+		&i.FreezeAt,
+		&i.EndAt,
+		&i.FrozenStandingsPublishedAt,
+		&i.StandingsFinalizedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const lockContestRole = `-- name: LockContestRole :one
+SELECT id, scope FROM roles WHERE code = $1 FOR UPDATE
+`
+
+type LockContestRoleRow struct {
+	ID    int64 `db:"id" json:"id"`
+	Scope int16 `db:"scope" json:"scope"`
+}
+
+func (q *Queries) LockContestRole(ctx context.Context, code string) (LockContestRoleRow, error) {
+	row := q.db.QueryRow(ctx, lockContestRole, code)
+	var i LockContestRoleRow
+	err := row.Scan(&i.ID, &i.Scope)
+	return i, err
+}
+
+const markFrozenStandingsPublished = `-- name: MarkFrozenStandingsPublished :execrows
+UPDATE contests SET frozen_standings_published_at = clock_timestamp()
+WHERE id = $1 AND freeze_at <= statement_timestamp() AND frozen_standings_published_at IS NULL
+`
+
+func (q *Queries) MarkFrozenStandingsPublished(ctx context.Context, id int64) (int64, error) {
+	result, err := q.db.Exec(ctx, markFrozenStandingsPublished, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const removeContestRole = `-- name: RemoveContestRole :execrows
+DELETE FROM role_assignments
+WHERE contest_id = $1 AND user_id = $2 AND role_id = $3
+`
+
+type RemoveContestRoleParams struct {
+	ContestID pgtype.Int8 `db:"contest_id" json:"contest_id"`
+	UserID    int64       `db:"user_id" json:"user_id"`
+	RoleID    int64       `db:"role_id" json:"role_id"`
+}
+
+func (q *Queries) RemoveContestRole(ctx context.Context, arg RemoveContestRoleParams) (int64, error) {
+	result, err := q.db.Exec(ctx, removeContestRole, arg.ContestID, arg.UserID, arg.RoleID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const softDeleteContest = `-- name: SoftDeleteContest :one
+UPDATE contests SET deleted_at = clock_timestamp(), updated_at = clock_timestamp()
+WHERE id = $1 AND deleted_at IS NULL
+RETURNING id, owner_user_id, title, description, visibility, invite_code_hash, status, start_at, freeze_at, end_at, frozen_standings_published_at, standings_finalized_at, created_at, updated_at, deleted_at
+`
+
+func (q *Queries) SoftDeleteContest(ctx context.Context, id int64) (Contest, error) {
+	row := q.db.QueryRow(ctx, softDeleteContest, id)
+	var i Contest
+	err := row.Scan(
+		&i.ID,
+		&i.OwnerUserID,
+		&i.Title,
+		&i.Description,
+		&i.Visibility,
+		&i.InviteCodeHash,
+		&i.Status,
+		&i.StartAt,
+		&i.FreezeAt,
+		&i.EndAt,
+		&i.FrozenStandingsPublishedAt,
+		&i.StandingsFinalizedAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const updateContest = `-- name: UpdateContest :one
 UPDATE contests
-SET title = coalesce($1, title),
-    description = coalesce($2, description),
-    visibility = coalesce($3, visibility),
-    status = coalesce($4, status),
-    start_at = coalesce($5, start_at),
-    end_at = coalesce($6, end_at),
-    freeze_at = coalesce($7, freeze_at),
-    invite_code_hash = coalesce($8, invite_code_hash),
-    updated_at = now()
-WHERE id = $9
-RETURNING id, owner_user_id, title, description, visibility, status, start_at, end_at, freeze_at, invite_code_hash, score_revision, created_at, updated_at
+SET title = $2, description = $3, visibility = $4, invite_code_hash = $5,
+    status = $6, start_at = $7, freeze_at = $8, end_at = $9, updated_at = clock_timestamp()
+WHERE id = $1 AND deleted_at IS NULL
+RETURNING id, owner_user_id, title, description, visibility, invite_code_hash, status, start_at, freeze_at, end_at, frozen_standings_published_at, standings_finalized_at, created_at, updated_at, deleted_at
 `
 
 type UpdateContestParams struct {
-	Title          pgtype.Text        `db:"title" json:"title"`
-	Description    pgtype.Text        `db:"description" json:"description"`
-	Visibility     pgtype.Text        `db:"visibility" json:"visibility"`
-	Status         pgtype.Text        `db:"status" json:"status"`
-	StartAt        pgtype.Timestamptz `db:"start_at" json:"start_at"`
-	EndAt          pgtype.Timestamptz `db:"end_at" json:"end_at"`
-	FreezeAt       pgtype.Timestamptz `db:"freeze_at" json:"freeze_at"`
-	InviteCodeHash pgtype.Text        `db:"invite_code_hash" json:"invite_code_hash"`
 	ID             int64              `db:"id" json:"id"`
+	Title          string             `db:"title" json:"title"`
+	Description    pgtype.Text        `db:"description" json:"description"`
+	Visibility     int16              `db:"visibility" json:"visibility"`
+	InviteCodeHash pgtype.Text        `db:"invite_code_hash" json:"invite_code_hash"`
+	Status         int16              `db:"status" json:"status"`
+	StartAt        pgtype.Timestamptz `db:"start_at" json:"start_at"`
+	FreezeAt       pgtype.Timestamptz `db:"freeze_at" json:"freeze_at"`
+	EndAt          pgtype.Timestamptz `db:"end_at" json:"end_at"`
 }
 
 func (q *Queries) UpdateContest(ctx context.Context, arg UpdateContestParams) (Contest, error) {
 	row := q.db.QueryRow(ctx, updateContest,
+		arg.ID,
 		arg.Title,
 		arg.Description,
 		arg.Visibility,
+		arg.InviteCodeHash,
 		arg.Status,
 		arg.StartAt,
-		arg.EndAt,
 		arg.FreezeAt,
-		arg.InviteCodeHash,
-		arg.ID,
+		arg.EndAt,
 	)
 	var i Contest
 	err := row.Scan(
@@ -1124,112 +1117,16 @@ func (q *Queries) UpdateContest(ctx context.Context, arg UpdateContestParams) (C
 		&i.Title,
 		&i.Description,
 		&i.Visibility,
+		&i.InviteCodeHash,
 		&i.Status,
 		&i.StartAt,
-		&i.EndAt,
 		&i.FreezeAt,
-		&i.InviteCodeHash,
-		&i.ScoreRevision,
+		&i.EndAt,
+		&i.FrozenStandingsPublishedAt,
+		&i.StandingsFinalizedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const updateContestRegistrationScore = `-- name: UpdateContestRegistrationScore :one
-UPDATE contest_registrations
-SET accepted_count = $1,
-    penalty_minutes = $2
-WHERE contest_id = $3
-  AND user_id = $4
-RETURNING id, contest_id, user_id, display_name, email, status, registered_at, accepted_count, penalty_minutes
-`
-
-type UpdateContestRegistrationScoreParams struct {
-	AcceptedCount  int32 `db:"accepted_count" json:"accepted_count"`
-	PenaltyMinutes int32 `db:"penalty_minutes" json:"penalty_minutes"`
-	ContestID      int64 `db:"contest_id" json:"contest_id"`
-	UserID         int64 `db:"user_id" json:"user_id"`
-}
-
-func (q *Queries) UpdateContestRegistrationScore(ctx context.Context, arg UpdateContestRegistrationScoreParams) (ContestRegistration, error) {
-	row := q.db.QueryRow(ctx, updateContestRegistrationScore,
-		arg.AcceptedCount,
-		arg.PenaltyMinutes,
-		arg.ContestID,
-		arg.UserID,
-	)
-	var i ContestRegistration
-	err := row.Scan(
-		&i.ID,
-		&i.ContestID,
-		&i.UserID,
-		&i.DisplayName,
-		&i.Email,
-		&i.Status,
-		&i.RegisteredAt,
-		&i.AcceptedCount,
-		&i.PenaltyMinutes,
-	)
-	return i, err
-}
-
-const upsertContestProblemResult = `-- name: UpsertContestProblemResult :one
-INSERT INTO contest_problem_results (
-    contest_id,
-    user_id,
-    problem_id,
-    status,
-    attempts,
-    accepted_at,
-    penalty_minutes,
-    last_submission_id
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8
-)
-ON CONFLICT (contest_id, user_id, problem_id) DO UPDATE
-SET status = EXCLUDED.status,
-    attempts = EXCLUDED.attempts,
-    accepted_at = EXCLUDED.accepted_at,
-    penalty_minutes = EXCLUDED.penalty_minutes,
-    last_submission_id = EXCLUDED.last_submission_id,
-    updated_at = now()
-RETURNING contest_id, user_id, problem_id, status, attempts, accepted_at, penalty_minutes, last_submission_id, updated_at
-`
-
-type UpsertContestProblemResultParams struct {
-	ContestID        int64              `db:"contest_id" json:"contest_id"`
-	UserID           int64              `db:"user_id" json:"user_id"`
-	ProblemID        int64              `db:"problem_id" json:"problem_id"`
-	Status           string             `db:"status" json:"status"`
-	Attempts         int32              `db:"attempts" json:"attempts"`
-	AcceptedAt       pgtype.Timestamptz `db:"accepted_at" json:"accepted_at"`
-	PenaltyMinutes   int32              `db:"penalty_minutes" json:"penalty_minutes"`
-	LastSubmissionID pgtype.Int8        `db:"last_submission_id" json:"last_submission_id"`
-}
-
-func (q *Queries) UpsertContestProblemResult(ctx context.Context, arg UpsertContestProblemResultParams) (ContestProblemResult, error) {
-	row := q.db.QueryRow(ctx, upsertContestProblemResult,
-		arg.ContestID,
-		arg.UserID,
-		arg.ProblemID,
-		arg.Status,
-		arg.Attempts,
-		arg.AcceptedAt,
-		arg.PenaltyMinutes,
-		arg.LastSubmissionID,
-	)
-	var i ContestProblemResult
-	err := row.Scan(
-		&i.ContestID,
-		&i.UserID,
-		&i.ProblemID,
-		&i.Status,
-		&i.Attempts,
-		&i.AcceptedAt,
-		&i.PenaltyMinutes,
-		&i.LastSubmissionID,
-		&i.UpdatedAt,
+		&i.DeletedAt,
 	)
 	return i, err
 }
