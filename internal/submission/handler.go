@@ -52,19 +52,11 @@ func (h *Handler) ListRejudgeBatches(c *gin.Context) {
 		return
 	}
 	input := ListRejudgeBatchesInput{Offset: (page - 1) * pageSize, Limit: pageSize}
-	if raw := c.Query("problem_id"); raw != "" {
-		value, ok := int64Query(c, raw, "invalid_problem_id")
-		if !ok {
-			return
-		}
-		input.ProblemID = &value
+	if input.ProblemID, ok = optionalIDQuery(c, "problem_id"); !ok {
+		return
 	}
-	if raw := c.Query("contest_id"); raw != "" {
-		value, ok := int64Query(c, raw, "invalid_contest_id")
-		if !ok {
-			return
-		}
-		input.ContestID = &value
+	if input.ContestID, ok = optionalIDQuery(c, "contest_id"); !ok {
+		return
 	}
 	if raw := c.Query("status"); raw != "" {
 		input.Status = &raw
@@ -112,10 +104,12 @@ type createSubmissionRequest struct {
 	ProblemID  int64  `json:"problem_id" binding:"required"`
 	ContestID  *int64 `json:"contest_id"`
 	LanguageID int64  `json:"language_id" binding:"required"`
-	SourceCode string `json:"source_code" binding:"required"`
+	SourceCode string `json:"source_code"`
 }
 
 func (h *Handler) CreateSubmission(c *gin.Context) {
+	// A JSON escape can expand one source byte into six bytes.
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 6*maxSubmissionSourceBytes+(64<<10))
 	var req createSubmissionRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		httpapi.Error(c, apperror.BadRequest("invalid_request", err.Error()))
@@ -129,36 +123,34 @@ func (h *Handler) CreateSubmission(c *gin.Context) {
 	httpapi.Accepted(c, submissionResponse(SubmissionView{Submission: out.Submission, Visibility: "visible"}))
 }
 
+func submissionFilters(c *gin.Context) (ListSubmissionsInput, bool) {
+	var in ListSubmissionsInput
+	var ok bool
+	if in.UserID, ok = optionalIDQuery(c, "user_id"); !ok {
+		return in, false
+	}
+	if in.ProblemID, ok = optionalIDQuery(c, "problem_id"); !ok {
+		return in, false
+	}
+	if in.ContestID, ok = optionalIDQuery(c, "contest_id"); !ok {
+		return in, false
+	}
+	if status := c.Query("status"); status != "" {
+		in.Status = &status
+	}
+	return in, true
+}
+
 func (h *Handler) ListSubmissions(c *gin.Context) {
 	page, pageSize, ok := pageQuery(c)
 	if !ok {
 		return
 	}
-	input := ListSubmissionsInput{Limit: pageSize, Offset: (page - 1) * pageSize}
-	if raw := c.Query("user_id"); raw != "" {
-		value, ok := int64Query(c, raw, "invalid_user_id")
-		if !ok {
-			return
-		}
-		input.UserID = &value
+	input, ok := submissionFilters(c)
+	if !ok {
+		return
 	}
-	if raw := c.Query("problem_id"); raw != "" {
-		value, ok := int64Query(c, raw, "invalid_problem_id")
-		if !ok {
-			return
-		}
-		input.ProblemID = &value
-	}
-	if raw := c.Query("contest_id"); raw != "" {
-		value, ok := int64Query(c, raw, "invalid_contest_id")
-		if !ok {
-			return
-		}
-		input.ContestID = &value
-	}
-	if raw := c.Query("status"); raw != "" {
-		input.Status = &raw
-	}
+	input.Limit, input.Offset = pageSize, (page-1)*pageSize
 	items, total, err := h.service.ListSubmissions(c.Request.Context(), actorFromContext(c), input)
 	if err != nil {
 		httpapi.Error(c, err)
@@ -167,76 +159,47 @@ func (h *Handler) ListSubmissions(c *gin.Context) {
 	httpapi.OK(c, gin.H{"items": submissionResponses(items), "total": total, "page": page, "page_size": pageSize})
 }
 
-func (h *Handler) ListSubmissionsByCursor(c *gin.Context) {
+func submissionCursorQuery(c *gin.Context) (*SubmissionCursor, int32, bool) {
 	pageSize, ok := pageSizeQuery(c)
+	if !ok {
+		return nil, 0, false
+	}
+	raw, hasCursor := c.GetQuery("cursor")
+	if !hasCursor {
+		return nil, pageSize, true
+	}
+	cursor, err := decodeSubmissionCursor(raw)
+	if err != nil {
+		httpapi.Error(c, apperror.BadRequest("invalid_cursor", "cursor is invalid"))
+		return nil, 0, false
+	}
+	return &cursor, pageSize, true
+}
+
+func (h *Handler) ListSubmissionsByCursor(c *gin.Context) {
+	cursor, limit, ok := submissionCursorQuery(c)
 	if !ok {
 		return
 	}
-	input := ListSubmissionsInput{Limit: pageSize}
-	if raw := c.Query("user_id"); raw != "" {
-		value, ok := int64Query(c, raw, "invalid_user_id")
-		if !ok {
-			return
-		}
-		input.UserID = &value
-	}
-	if raw := c.Query("problem_id"); raw != "" {
-		value, ok := int64Query(c, raw, "invalid_problem_id")
-		if !ok {
-			return
-		}
-		input.ProblemID = &value
-	}
-	if raw := c.Query("contest_id"); raw != "" {
-		value, ok := int64Query(c, raw, "invalid_contest_id")
-		if !ok {
-			return
-		}
-		input.ContestID = &value
-	}
-	if raw := c.Query("status"); raw != "" {
-		input.Status = &raw
-	}
-	if raw, ok := c.GetQuery("cursor"); ok {
-		cursor, err := decodeSubmissionCursor(raw)
-		if err != nil {
-			httpapi.Error(c, apperror.BadRequest("invalid_cursor", "cursor is invalid"))
-			return
-		}
-		input.Cursor = &cursor
-	}
-	page, err := h.service.ListSubmissionsByCursor(c.Request.Context(), actorFromContext(c), input)
-	if err != nil {
-		httpapi.Error(c, err)
+	input, ok := submissionFilters(c)
+	if !ok {
 		return
 	}
-	data := gin.H{"items": submissionResponses(page.Items)}
-	if page.NextCursor != nil {
-		token, err := encodeSubmissionCursor(*page.NextCursor)
-		if err != nil {
-			httpapi.Error(c, apperror.Internal())
-			return
-		}
-		data["next_cursor"] = token
-	}
-	httpapi.OK(c, data)
+	input.Cursor, input.Limit = cursor, limit
+	page, err := h.service.ListSubmissionsByCursor(c.Request.Context(), actorFromContext(c), input)
+	writeSubmissionPage(c, page, err)
 }
 
 func (h *Handler) ListOwnSubmissionsByCursor(c *gin.Context) {
-	pageSize, ok := pageSizeQuery(c)
+	cursor, limit, ok := submissionCursorQuery(c)
 	if !ok {
 		return
 	}
-	input := ListOwnSubmissionsCursorInput{Limit: pageSize}
-	if raw, ok := c.GetQuery("cursor"); ok {
-		cursor, err := decodeSubmissionCursor(raw)
-		if err != nil {
-			httpapi.Error(c, apperror.BadRequest("invalid_cursor", "cursor is invalid"))
-			return
-		}
-		input.Cursor = &cursor
-	}
-	page, err := h.service.ListOwnSubmissionsByCursor(c.Request.Context(), actorFromContext(c), input)
+	page, err := h.service.ListOwnSubmissionsByCursor(c.Request.Context(), actorFromContext(c), ListOwnSubmissionsCursorInput{Cursor: cursor, Limit: limit})
+	writeSubmissionPage(c, page, err)
+}
+
+func writeSubmissionPage(c *gin.Context, page SubmissionCursorPage, err error) {
 	if err != nil {
 		httpapi.Error(c, err)
 		return
@@ -289,6 +252,8 @@ type createRunRequest struct {
 }
 
 func (h *Handler) CreateRun(c *gin.Context) {
+	maxBytes := 6*(maxSubmissionSourceBytes+int64(h.service.runs.maxStdin)) + (64 << 10)
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
 	var req createRunRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		httpapi.Error(c, apperror.BadRequest("invalid_request", err.Error()))
@@ -300,10 +265,10 @@ func (h *Handler) CreateRun(c *gin.Context) {
 		return
 	}
 	if terminalStatus(out.Run.Status) {
-		httpapi.OK(c, runResponse(out.Run))
+		httpapi.OK(c, out.Run)
 		return
 	}
-	c.JSON(http.StatusAccepted, httpapi.Envelope{Data: runResponse(out.Run), RequestID: c.GetString(httpapi.ContextRequestID)})
+	c.JSON(http.StatusAccepted, httpapi.Envelope{Data: out.Run, RequestID: c.GetString(httpapi.ContextRequestID)})
 }
 
 func (h *Handler) GetRun(c *gin.Context) {
@@ -316,7 +281,7 @@ func (h *Handler) GetRun(c *gin.Context) {
 		httpapi.Error(c, err)
 		return
 	}
-	httpapi.OK(c, runResponse(out))
+	httpapi.OK(c, out)
 }
 
 func (h *Handler) ListLanguages(c *gin.Context) {
@@ -333,11 +298,7 @@ func (h *Handler) ListLanguages(c *gin.Context) {
 		}
 		enabled = &value
 	}
-	var engine *string
-	if raw := c.Query("engine"); raw != "" {
-		engine = &raw
-	}
-	items, total, err := h.service.ListLanguages(c.Request.Context(), actorFromContext(c), ListLanguagesInput{Enabled: enabled, Engine: engine, Limit: pageSize, Offset: (page - 1) * pageSize})
+	items, total, err := h.service.ListLanguages(c.Request.Context(), actorFromContext(c), ListLanguagesInput{Enabled: enabled, Limit: pageSize, Offset: (page - 1) * pageSize})
 	if err != nil {
 		httpapi.Error(c, err)
 		return
@@ -350,11 +311,7 @@ func (h *Handler) ListPublicLanguages(c *gin.Context) {
 	if !ok {
 		return
 	}
-	var engine *string
-	if raw := c.Query("engine"); raw != "" {
-		engine = &raw
-	}
-	items, total, err := h.service.ListPublicLanguages(c.Request.Context(), actorFromContext(c), ListLanguagesInput{Engine: engine, Limit: pageSize, Offset: (page - 1) * pageSize})
+	items, total, err := h.service.ListPublicLanguages(c.Request.Context(), actorFromContext(c), ListLanguagesInput{Limit: pageSize, Offset: (page - 1) * pageSize})
 	if err != nil {
 		httpapi.Error(c, err)
 		return
@@ -363,9 +320,9 @@ func (h *Handler) ListPublicLanguages(c *gin.Context) {
 }
 
 type updateLanguageRequest struct {
-	Enabled              *bool  `json:"enabled"`
-	DefaultTimeLimitMS   *int32 `json:"default_time_limit_ms"`
-	DefaultMemoryLimitKB *int32 `json:"default_memory_limit_kb"`
+	Enabled       *bool  `json:"enabled"`
+	TimeLimitMS   *int32 `json:"time_limit_ms"`
+	MemoryLimitKB *int32 `json:"memory_limit_kb"`
 }
 
 func (h *Handler) UpdateLanguage(c *gin.Context) {
@@ -387,22 +344,22 @@ func (h *Handler) UpdateLanguage(c *gin.Context) {
 }
 
 type submissionJSON struct {
-	ID               int64                  `json:"id"`
-	UserID           int64                  `json:"user_id"`
-	ProblemID        int64                  `json:"problem_id"`
-	ContestID        *int64                 `json:"contest_id,omitempty"`
-	LanguageID       int64                  `json:"language_id"`
-	Status           string                 `json:"status"`
-	TimeMS           *int32                 `json:"time_ms,omitempty"`
-	MemoryKB         *int32                 `json:"memory_kb,omitempty"`
-	ErrorMessage     *string                `json:"error_message,omitempty"`
-	SubmittedAt      time.Time              `json:"submitted_at"`
-	JudgedAt         *time.Time             `json:"judged_at,omitempty"`
-	UpdatedAt        time.Time              `json:"updated_at"`
-	Visibility       string                 `json:"visibility,omitempty"`
-	Result           *submissionResultJSON  `json:"result,omitempty"`
-	Cases            []submissionCaseJSON   `json:"cases,omitempty"`
-	AdminDiagnostics *submissionAttemptJSON `json:"admin_diagnostics,omitempty"`
+	ID               int64                   `json:"id"`
+	UserID           int64                   `json:"user_id"`
+	ProblemID        int64                   `json:"problem_id"`
+	ContestID        *int64                  `json:"contest_id,omitempty"`
+	LanguageID       int64                   `json:"language_id"`
+	Status           string                  `json:"status"`
+	TimeMS           *int32                  `json:"time_ms,omitempty"`
+	MemoryKB         *int32                  `json:"memory_kb,omitempty"`
+	ErrorMessage     *string                 `json:"error_message,omitempty"`
+	SubmittedAt      time.Time               `json:"submitted_at"`
+	JudgedAt         *time.Time              `json:"judged_at,omitempty"`
+	UpdatedAt        time.Time               `json:"updated_at"`
+	Visibility       string                  `json:"visibility,omitempty"`
+	Result           *SubmissionResultRecord `json:"result,omitempty"`
+	Cases            []JudgeCaseResultRecord `json:"cases,omitempty"`
+	AdminDiagnostics *JudgeAttemptRecord     `json:"admin_diagnostics,omitempty"`
 }
 
 type submissionSourceJSON struct {
@@ -410,103 +367,20 @@ type submissionSourceJSON struct {
 	LanguageID int64  `json:"language_id"`
 }
 
-type submissionResultJSON struct {
-	AttemptID            int64           `json:"attempt_id"`
-	Status               string          `json:"status"`
-	TimeMS               *int32          `json:"time_ms,omitempty"`
-	MemoryKB             *int32          `json:"memory_kb,omitempty"`
-	FirstFailedCaseIndex *int32          `json:"first_failed_case_index,omitempty"`
-	FirstFailedGroup     *string         `json:"first_failed_group,omitempty"`
-	ErrorClass           *string         `json:"error_class,omitempty"`
-	SafeSummary          json.RawMessage `json:"safe_summary,omitempty"`
-	UpdatedAt            time.Time       `json:"updated_at"`
-}
-
-type submissionCaseJSON struct {
-	CaseIndex         int32   `json:"case_index"`
-	GroupName         *string `json:"group_name,omitempty"`
-	Status            string  `json:"status"`
-	TimeMS            *int32  `json:"time_ms,omitempty"`
-	MemoryKB          *int32  `json:"memory_kb,omitempty"`
-	CheckerMessage    *string `json:"checker_message,omitempty"`
-	OutputDiffSummary *string `json:"output_diff_summary,omitempty"`
-}
-
-type submissionAttemptJSON struct {
-	AttemptID            int64   `json:"attempt_id"`
-	AttemptNo            int32   `json:"attempt_no"`
-	ProtocolVersion      string  `json:"protocol_version"`
-	JudgeCoreVersion     string  `json:"judge_core_version"`
-	JudgeEngine          string  `json:"judge_engine"`
-	JudgeAgentID         *string `json:"judge_agent_id,omitempty"`
-	LanguageRuntime      *string `json:"language_runtime,omitempty"`
-	SandboxBackend       *string `json:"sandbox_backend,omitempty"`
-	SandboxProfile       *string `json:"sandbox_profile,omitempty"`
-	TraceID              *string `json:"trace_id,omitempty"`
-	CompileOutputSummary *string `json:"compile_output_summary,omitempty"`
-	StderrSummary        *string `json:"stderr_summary,omitempty"`
-	ErrorClass           *string `json:"error_class,omitempty"`
-	ErrorMessage         *string `json:"error_message,omitempty"`
-}
-
 func submissionResponse(view SubmissionView) submissionJSON {
 	record := view.Submission
 	out := submissionJSON{
-		ID:           record.ID,
-		UserID:       record.UserID,
-		ProblemID:    record.ProblemID,
-		ContestID:    record.ContestID,
-		LanguageID:   record.LanguageID,
-		Status:       record.Status,
-		TimeMS:       record.TimeMS,
-		MemoryKB:     record.MemoryKB,
-		ErrorMessage: record.ErrorMessage,
-		SubmittedAt:  record.SubmittedAt,
-		JudgedAt:     record.JudgedAt,
-		UpdatedAt:    record.UpdatedAt,
-		Visibility:   view.Visibility,
+		ID: record.ID, UserID: record.UserID, ProblemID: record.ProblemID,
+		ContestID: record.ContestID, LanguageID: record.LanguageID,
+		Status: record.Status, SubmittedAt: record.SubmittedAt, JudgedAt: record.JudgedAt,
+		UpdatedAt: record.UpdatedAt, Visibility: view.Visibility,
+		Result: view.Result, Cases: view.Cases, AdminDiagnostics: view.AdminDiagnostics,
 	}
 	if view.Result != nil {
-		out.Result = &submissionResultJSON{
-			AttemptID:            view.Result.AttemptID,
-			Status:               view.Result.Status,
-			TimeMS:               view.Result.TimeMS,
-			MemoryKB:             view.Result.MemoryKB,
-			FirstFailedCaseIndex: view.Result.FirstFailedCaseIndex,
-			FirstFailedGroup:     view.Result.FirstFailedGroup,
-			ErrorClass:           view.Result.ErrorClass,
-			SafeSummary:          json.RawMessage(view.Result.SafeSummary),
-			UpdatedAt:            view.Result.UpdatedAt,
-		}
+		out.TimeMS, out.MemoryKB = view.Result.TimeMS, view.Result.MemoryKB
 	}
-	for _, item := range view.Cases {
-		out.Cases = append(out.Cases, submissionCaseJSON{
-			CaseIndex:         item.CaseIndex,
-			GroupName:         item.GroupName,
-			Status:            item.Status,
-			TimeMS:            item.TimeMS,
-			MemoryKB:          item.MemoryKB,
-			CheckerMessage:    item.CheckerMessage,
-			OutputDiffSummary: item.OutputDiffSummary,
-		})
-	}
-	if view.AdminDiagnostics != nil {
-		out.AdminDiagnostics = &submissionAttemptJSON{
-			AttemptID:            view.AdminDiagnostics.ID,
-			AttemptNo:            view.AdminDiagnostics.AttemptNo,
-			ProtocolVersion:      view.AdminDiagnostics.ProtocolVersion,
-			JudgeCoreVersion:     view.AdminDiagnostics.JudgeCoreVersion,
-			JudgeEngine:          view.AdminDiagnostics.JudgeEngine,
-			JudgeAgentID:         view.AdminDiagnostics.JudgeAgentID,
-			LanguageRuntime:      view.AdminDiagnostics.LanguageRuntime,
-			SandboxBackend:       view.AdminDiagnostics.SandboxBackend,
-			SandboxProfile:       view.AdminDiagnostics.SandboxProfile,
-			TraceID:              view.AdminDiagnostics.TraceID,
-			CompileOutputSummary: view.AdminDiagnostics.CompileOutputSummary,
-			StderrSummary:        view.AdminDiagnostics.StderrSummary,
-			ErrorClass:           view.AdminDiagnostics.ErrorClass,
-			ErrorMessage:         view.AdminDiagnostics.ErrorMessage,
-		}
+	if record.Status == StatusSystemErr {
+		out.ErrorMessage = new("judging failed")
 	}
 	return out
 }
@@ -519,63 +393,19 @@ func submissionResponses(views []SubmissionView) []submissionJSON {
 	return out
 }
 
-type runJSON struct {
-	ID     int64 `json:"id"`
-	UserID int64 `json:"user_id"`
-	// Null for a playground run. Serialised explicitly (no omitempty) so the
-	// contract says "no problem" rather than leaving clients to infer it.
-	ProblemID     *int64     `json:"problem_id"`
-	LanguageID    int64      `json:"language_id"`
-	Status        string     `json:"status"`
-	Stdout        string     `json:"stdout,omitempty"`
-	Stderr        string     `json:"stderr,omitempty"`
-	CompileOutput string     `json:"compile_output,omitempty"`
-	TimeMS        *int32     `json:"time_ms,omitempty"`
-	MemoryKB      *int32     `json:"memory_kb,omitempty"`
-	ErrorMessage  *string    `json:"error_message,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	FinishedAt    *time.Time `json:"finished_at,omitempty"`
-	UpdatedAt     time.Time  `json:"updated_at"`
-}
-
-func runResponse(record RunRecord) runJSON {
-	return runJSON{
-		ID:            record.ID,
-		UserID:        record.UserID,
-		ProblemID:     record.ProblemID,
-		LanguageID:    record.LanguageID,
-		Status:        record.Status,
-		Stdout:        record.Stdout,
-		Stderr:        record.Stderr,
-		CompileOutput: record.CompileOutput,
-		TimeMS:        record.TimeMS,
-		MemoryKB:      record.MemoryKB,
-		ErrorMessage:  record.ErrorMessage,
-		CreatedAt:     record.CreatedAt,
-		FinishedAt:    record.FinishedAt,
-		UpdatedAt:     record.UpdatedAt,
-	}
-}
-
 type languageJSON struct {
-	ID                   int64  `json:"id"`
-	Engine               string `json:"engine"`
-	EngineLanguageID     string `json:"engine_language_id"`
-	Name                 string `json:"name"`
-	DefaultTimeLimitMS   int64  `json:"default_time_limit_ms"`
-	DefaultMemoryLimitKB int64  `json:"default_memory_limit_kb"`
-	Enabled              bool   `json:"enabled"`
+	ID            int64  `json:"id"`
+	Slug          string `json:"slug"`
+	Name          string `json:"name"`
+	TimeLimitMS   int64  `json:"time_limit_ms"`
+	MemoryLimitKB int64  `json:"memory_limit_kb"`
+	Enabled       bool   `json:"enabled"`
 }
 
 func languageResponse(record LanguageRecord) languageJSON {
 	return languageJSON{
-		ID:                   record.ID,
-		Engine:               record.Engine,
-		EngineLanguageID:     record.EngineLanguageID,
-		Name:                 record.Name,
-		DefaultTimeLimitMS:   int64(record.DefaultTimeLimit / time.Millisecond),
-		DefaultMemoryLimitKB: record.DefaultMemoryKB,
-		Enabled:              record.Enabled,
+		ID: record.ID, Slug: record.Slug, Name: record.Name, Enabled: record.Enabled,
+		TimeLimitMS: record.TimeLimit.Milliseconds(), MemoryLimitKB: record.MemoryKB,
 	}
 }
 
@@ -596,13 +426,17 @@ func idParam(c *gin.Context, code string) (int64, bool) {
 	return id, true
 }
 
-func int64Query(c *gin.Context, raw string, code string) (int64, bool) {
+func optionalIDQuery(c *gin.Context, key string) (*int64, bool) {
+	raw := c.Query(key)
+	if raw == "" {
+		return nil, true
+	}
 	value, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || value <= 0 {
-		httpapi.Error(c, apperror.BadRequest(code, "query value must be a positive integer"))
-		return 0, false
+		httpapi.Error(c, apperror.BadRequest("invalid_"+key, "query value must be a positive integer"))
+		return nil, false
 	}
-	return value, true
+	return &value, true
 }
 
 // maxPage bounds the offset arithmetic below. page and page_size are both
@@ -675,7 +509,5 @@ func actorFromContext(c *gin.Context) auth.Actor {
 			return actor
 		}
 	}
-	userID, _ := strconv.ParseInt(c.GetHeader("X-User-ID"), 10, 64)
-	role, _ := auth.ParseRole(c.GetHeader("X-User-Role"))
-	return auth.Actor{UserID: userID, Role: role, RequestID: c.GetString(httpapi.ContextRequestID)}
+	return auth.Anonymous(c.GetString(httpapi.ContextRequestID))
 }

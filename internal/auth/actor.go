@@ -2,7 +2,7 @@ package auth
 
 import (
 	"fmt"
-	"strings"
+	"regexp"
 )
 
 type Role string
@@ -13,16 +13,11 @@ type Role string
 // auth, so the dependency only runs one way).
 type Permission string
 
+// These two system codes identify registration and emergency access policy.
+// Authorization itself uses database grants, including for the emergency role.
 const (
-	RoleUser           Role = "user"
-	RoleAuthor         Role = "author"
-	RoleReviewer       Role = "reviewer"
-	RoleOperator       Role = "operator"
-	RoleAdmin          Role = "admin"
-	RoleRoot           Role = "root"
-	RoleContestStaff   Role = "contest_staff"
-	RoleContestManager Role = "contest_manager"
-	RoleContestJudge   Role = "contest_judge"
+	RoleUser Role = "user"
+	RoleRoot Role = "root"
 )
 
 type Actor struct {
@@ -33,69 +28,23 @@ type Actor struct {
 	// membership check against it. An Actor with no Permissions is an Actor with
 	// no permissions (fail closed), never one whose roles are re-expanded.
 	Permissions []Permission
-	// Role remains an in-memory single-role view for domain packages that have
-	// not yet moved to Roles. It is never included in a JWT.
-	Role      Role
-	DeviceID  string
-	RequestID string
+	RequestID   string
 }
 
 func Anonymous(requestID string) Actor {
 	return Actor{RequestID: requestID}
 }
 
+var roleCode = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+// ParseRole checks the code format only. Existence and scope come from roles.
 func ParseRole(value string) (Role, error) {
-	switch Role(strings.ToLower(strings.TrimSpace(value))) {
-	case RoleUser:
-		return RoleUser, nil
-	case RoleAuthor:
-		return RoleAuthor, nil
-	case RoleReviewer:
-		return RoleReviewer, nil
-	case RoleOperator:
-		return RoleOperator, nil
-	case RoleAdmin:
-		return RoleAdmin, nil
-	case RoleRoot:
-		return RoleRoot, nil
-	case RoleContestStaff:
-		return RoleContestStaff, nil
-	case RoleContestManager:
-		return RoleContestManager, nil
-	case RoleContestJudge:
-		return RoleContestJudge, nil
-	default:
-		return "", fmt.Errorf("unknown role %q", value)
+	if !roleCode.MatchString(value) {
+		return "", fmt.Errorf("invalid role code %q", value)
 	}
-}
-
-func IsGlobalRole(role Role) bool {
-	switch role {
-	case RoleUser, RoleAuthor, RoleReviewer, RoleOperator, RoleAdmin, RoleRoot:
-		return true
-	default:
-		return false
-	}
-}
-
-func IsContestRole(role Role) bool {
-	switch role {
-	case RoleContestStaff, RoleContestManager, RoleContestJudge:
-		return true
-	default:
-		return false
-	}
+	return Role(value), nil
 }
 
 func (a Actor) Authenticated() bool {
 	return a.UserID > 0
-}
-
-func (a Actor) HasRole(role Role) bool {
-	for _, current := range a.Roles {
-		if current == role {
-			return true
-		}
-	}
-	return a.Role == role
 }

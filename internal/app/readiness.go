@@ -8,13 +8,11 @@ import (
 	"SOJ/internal/storage"
 )
 
-func newWorkerReadiness(dbCheck observability.CheckFunc, requestQueue, runQueue, resultQueue queue.TaskQueue, objectStore storage.ObjectStorage, metrics observability.ReadinessMetrics) observability.Readiness {
+func newWorkerReadiness(dbCheck observability.CheckFunc, requestQueue, resultQueue queue.TaskQueue, metrics observability.ReadinessMetrics) observability.Readiness {
 	return observability.NewReadinessWithMetrics(map[string]observability.CheckFunc{
 		"postgres":             dbCheck,
 		"redis.request_stream": func(ctx context.Context) error { return queue.CheckReady(ctx, requestQueue) },
-		"redis.run_stream":     func(ctx context.Context) error { return queue.CheckReady(ctx, runQueue) },
 		"redis.result_stream":  func(ctx context.Context) error { return queue.CheckReady(ctx, resultQueue) },
-		"object_storage":       func(ctx context.Context) error { return storage.CheckReady(ctx, objectStore) },
 	}, metrics)
 }
 
@@ -31,10 +29,12 @@ func newJudgeAgentReadiness(requestStreams []judgeRequestStream, resultQueue que
 	if sandboxCheck == nil {
 		sandboxCheck = func(context.Context) error { return nil }
 	}
-	checks := map[string]observability.CheckFunc{
-		"redis.result_stream": func(ctx context.Context) error { return queue.CheckReady(ctx, resultQueue) },
-		"object_storage":      func(ctx context.Context) error { return storage.CheckReady(ctx, objectStore) },
-		"sandbox":             sandboxCheck,
+	checks := map[string]observability.CheckFunc{"sandbox": sandboxCheck}
+	if resultQueue != nil {
+		checks["redis.result_stream"] = func(ctx context.Context) error { return queue.CheckReady(ctx, resultQueue) }
+	}
+	if objectStore != nil {
+		checks["object_storage"] = func(ctx context.Context) error { return storage.CheckReady(ctx, objectStore) }
 	}
 	// Every consumed stream is a readiness dependency: an agent that cannot reach
 	// the runs stream must not report itself ready to take work.

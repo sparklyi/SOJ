@@ -212,7 +212,7 @@ func TestRedisStreamQueueAckTargetsConfiguredStreamAndGroup(t *testing.T) {
 
 	hook.mu.Lock()
 	defer hook.mu.Unlock()
-	want := [][]any{{"xack", stream, group, messageID}}
+	want := [][]any{{"eval", ackAndRemove, 1, stream, group, messageID}}
 	if !reflect.DeepEqual(hook.commands, want) {
 		t.Fatalf("Ack() commands = %#v, want %#v", hook.commands, want)
 	}
@@ -414,7 +414,7 @@ func TestRedisStreamDeadLetterUsesSeparateApproximateMaxLen(t *testing.T) {
 	requireXAddRetention(t, recorder.singleCommand(t), "tasks:dead", 7)
 }
 
-func TestRedisStreamDeadLetterPreservesMessageFields(t *testing.T) {
+func TestRedisStreamDeadLetterNeverCopiesPrivatePayload(t *testing.T) {
 	client, recorder := newRecordingRedisClient(t)
 	q := NewRedisStreamQueue(client, RedisStreamConfig{
 		Stream:     "tasks",
@@ -433,7 +433,6 @@ func TestRedisStreamDeadLetterPreservesMessageFields(t *testing.T) {
 	want := map[string]string{
 		"original_id": "9-1",
 		"task_id":     "42",
-		"payload":     string(payload),
 		"attempts":    "3",
 		"reason":      reason,
 	}
@@ -764,7 +763,7 @@ func TestRedisStreamClaimStaleResumesFromScanCursor(t *testing.T) {
 	}
 }
 
-func TestRedisStreamClaimStaleKeepsCursorWhenMessageConversionFails(t *testing.T) {
+func TestRedisStreamClaimStaleAdvancesPastMalformedMessage(t *testing.T) {
 	hook := &scriptedAutoClaimHook{steps: []autoClaimStep{
 		{messages: []redis.XMessage{{ID: "1-0", Values: map[string]any{"task_id": "bad"}}}, next: "5-0"},
 		{messages: []redis.XMessage{{ID: "2-0", Values: map[string]any{"task_id": "42", "payload": `{}`}}}, next: "0-0"},
@@ -775,8 +774,8 @@ func TestRedisStreamClaimStaleKeepsCursorWhenMessageConversionFails(t *testing.T
 	q := NewRedisStreamQueue(client, RedisStreamConfig{Stream: "tasks", Group: "workers", Consumer: "c1"})
 
 	ctx := context.Background()
-	if _, err := q.ClaimStale(ctx, time.Minute, 1); err == nil {
-		t.Fatal("ClaimStale() error = nil, want invalid task_id error")
+	if batch, err := q.ClaimStale(ctx, time.Minute, 1); err != nil || len(batch) != 1 || batch[0].ID != "1-0" || batch[0].Payload != nil {
+		t.Fatalf("malformed message was not isolated: %+v, %v", batch, err)
 	}
 	msgs, err := q.ClaimStale(ctx, time.Minute, 1)
 	if err != nil || len(msgs) != 1 || msgs[0].ID != "2-0" {
@@ -785,7 +784,7 @@ func TestRedisStreamClaimStaleKeepsCursorWhenMessageConversionFails(t *testing.T
 
 	hook.mu.Lock()
 	defer hook.mu.Unlock()
-	want := []string{"0-0", "0-0"}
+	want := []string{"0-0", "5-0"}
 	if !reflect.DeepEqual(hook.starts, want) {
 		t.Fatalf("XAUTOCLAIM start IDs = %q, want %q", hook.starts, want)
 	}
@@ -873,10 +872,7 @@ func TestRedisMessagesMapping(t *testing.T) {
 			}},
 		}
 
-		messages, err := redisMessages(streams)
-		if err != nil {
-			t.Fatalf("redisMessages returned error: %v", err)
-		}
+		messages := redisMessages(streams)
 
 		want := []Message{
 			{ID: "1-0", TaskID: 1, Payload: []byte("first"), Attempts: 0},
@@ -890,20 +886,14 @@ func TestRedisMessagesMapping(t *testing.T) {
 	})
 
 	t.Run("no streams", func(t *testing.T) {
-		messages, err := redisMessages(nil)
-		if err != nil {
-			t.Fatalf("redisMessages returned error: %v", err)
-		}
+		messages := redisMessages(nil)
 		if messages != nil {
 			t.Fatalf("messages = %+v, want nil", messages)
 		}
 	})
 
 	t.Run("empty stream", func(t *testing.T) {
-		messages, err := redisMessages([]redis.XStream{{Messages: nil}})
-		if err != nil {
-			t.Fatalf("redisMessages returned error: %v", err)
-		}
+		messages := redisMessages([]redis.XStream{{Messages: nil}})
 		if messages != nil {
 			t.Fatalf("messages = %+v, want nil", messages)
 		}
@@ -920,10 +910,7 @@ func TestRedisMessagesMapping(t *testing.T) {
 			}},
 		}
 
-		messages, err := redisMessages(streams)
-		if err != nil {
-			t.Fatalf("redisMessages returned error: %v", err)
-		}
+		messages := redisMessages(streams)
 
 		want := []Message{
 			{ID: "1-0", TaskID: 1, Payload: []byte("first"), Attempts: 0},
@@ -944,12 +931,9 @@ func TestRedisMessagesMapping(t *testing.T) {
 			}},
 		}
 
-		messages, err := redisMessages(streams)
-		if err == nil {
-			t.Fatal("redisMessages error = nil, want conversion error")
-		}
-		if messages != nil {
-			t.Fatalf("messages = %+v, want nil on conversion error", messages)
+		messages := redisMessages(streams)
+		if len(messages) != 2 || string(messages[0].Payload) != "valid" || messages[1].ID != "2-0" || messages[1].Payload != nil {
+			t.Fatalf("expected a valid message and an isolated ID, got %+v", messages)
 		}
 	})
 }
@@ -985,10 +969,7 @@ func BenchmarkRedisMessages(b *testing.B) {
 			b.ResetTimer()
 
 			for i := 0; i < b.N; i++ {
-				_, err := redisMessages(streams)
-				if err != nil {
-					b.Fatal(err)
-				}
+				_ = redisMessages(streams)
 			}
 		})
 	}

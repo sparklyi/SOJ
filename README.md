@@ -24,21 +24,20 @@ This repository is the Go backend. The Next.js frontend lives in
 
 | Process | Responsibility |
 | --- | --- |
-| `soj-api` | HTTP API (Gin): auth, problems, submissions, contests. It writes tasks and never executes code. |
-| `soj-worker` | Claims pending tasks, publishes judge requests, consumes results, and handles retries, dead letters, and reconciliation. |
+| `soj-api` | Gin API for accounts, problems, submissions and contests. |
+| `soj-worker` | Dispatches judge attempts, consumes results, reconciles retries and publishes standings. |
 | `soj-judge-agent` | Consumes judge requests, limits concurrency per language, runs `judgecore`, and publishes results. |
 | `soj-migrate` | Runs PostgreSQL migrations. |
 
-A submission goes through four steps:
+## Data flow
 
-1. `POST /submissions` writes the submission and a queued judge task, then returns `202`.
-2. A worker claims the task and publishes a `judge.request.v2` event to a Redis Stream.
-3. A judge agent consumes it, compiles and runs the code, and publishes `judge.result.v1`.
-4. The worker consumes the result and writes the verdict.
+1. `POST /submissions` commits the source and a queued judge attempt together, then returns `202`.
+2. The worker claims the attempt and sends the source and test archive reference on a private Redis stream.
+3. The agent verifies the archive, compiles and runs the submission, and publishes the result.
+4. The worker stores the verdict, test case measurements and any contest score change in one transaction. A stale acknowledgement cannot overwrite a completed attempt.
 
-The API and the judge agent never talk to each other; they meet at PostgreSQL and Redis. PostgreSQL
-holds the state and Redis only carries messages, so a message delivered twice still writes one
-verdict, and a process that dies mid-task costs a little time instead of losing the submission.
+[PostgreSQL stores 19 business tables](docs/schema-review.zh-CN.md). Start with an [empty database](docs/schema-cutover.md). MinIO holds test archives. Redis holds temporary self-runs and carries judge messages. Clients receive an access JWT and sign in again on expiration. Logging out clears the client token.
+
 Only `soj-judge-agent` can hold the Docker socket, and the containers that run user code get
 neither the socket nor any credentials.
 
@@ -73,7 +72,7 @@ Resetting deletes local PostgreSQL, Redis, and MinIO data.
 To run the processes directly, install Go 1.26.0 or later, as specified in `go.mod`.
 
 ```bash
-go run ./cmd/soj-migrate
+go run ./cmd/soj-migrate up
 go run ./cmd/soj-api
 go run ./cmd/soj-worker
 go run ./cmd/soj-judge-agent
@@ -114,7 +113,7 @@ git checkout -b fix/short-description
 Run the checks before pushing:
 
 ```bash
-make test            # PostgreSQL-backed tests also need SOJ_TEST_DATABASE_DSN
+make test            # integration tests use SOJ_TEST_DATABASE_DSN and SOJ_TEST_REDIS_ADDR
 make vet
 make lint            # golangci-lint v2
 make compose-config

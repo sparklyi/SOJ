@@ -56,7 +56,7 @@ func RunMigrate(ctx context.Context, args []string, stdout, stderr io.Writer) (e
 	return migrateUp(ctx, conn, cfg.Migrations.Dir, stdout)
 }
 
-const baselineVersion = "000001_baseline"
+const baselineVersion = "000001_initial"
 const migrationLockID int64 = 6276700125626430680
 
 func migrateUp(ctx context.Context, conn *pgx.Conn, dir string, stdout io.Writer) error {

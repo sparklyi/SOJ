@@ -3,15 +3,13 @@ package problem
 import (
 	"context"
 	crand "crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
-	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"SOJ/internal/apperror"
 	"SOJ/internal/auth"
@@ -29,98 +27,57 @@ const (
 
 	StatusDraft     = "draft"
 	StatusPublished = "published"
-	StatusArchived  = "archived"
-
-	ProblemCheckStatusQueued    = "queued"
-	ProblemCheckStatusRunning   = "running"
-	ProblemCheckStatusCompleted = "completed"
-	ProblemCheckStatusFailed    = "failed"
-	ProblemCheckStatusCanceled  = "canceled"
 
 	ProblemCheckSeverityInfo    = "info"
 	ProblemCheckSeverityWarning = "warning"
 	ProblemCheckSeverityError   = "error"
 )
 
+// ProblemRecord contains the current statement only for single-row reads.
+// Catalog and queue queries deliberately omit the Markdown and sample data.
 type ProblemRecord struct {
-	ID                   int64     `json:"id"`
-	OwnerUserID          int64     `json:"owner_user_id"`
-	Title                string    `json:"title"`
-	Slug                 string    `json:"slug"`
-	Difficulty           string    `json:"difficulty"`
-	Visibility           string    `json:"visibility"`
-	Status               string    `json:"status"`
-	TimeLimitMS          int32     `json:"time_limit_ms"`
-	MemoryLimitKB        int32     `json:"memory_limit_kb"`
-	CurrentStatementID   int64     `json:"current_statement_id,omitempty"`
-	CurrentTestcaseSetID int64     `json:"current_testcase_set_id,omitempty"`
-	SubmissionCount      int64     `json:"submission_count"`
-	AcceptedCount        int64     `json:"accepted_count"`
-	CreatedAt            time.Time `json:"created_at,omitempty"`
-	UpdatedAt            time.Time `json:"updated_at,omitempty"`
-	PublishedAt          time.Time `json:"published_at,omitempty"`
+	ID                   int64
+	OwnerUserID          int64
+	Title                string
+	Difficulty           string
+	Visibility           string
+	Status               string
+	TimeLimitMS          int32
+	MemoryLimitKB        int32
+	Statement            *Statement
+	CurrentTestcaseSetID int64
+	PendingReviewID      int64
+	CreatedAt            time.Time
+	UpdatedAt            time.Time
+	DeletedAt            time.Time
 }
 
 type Statement struct {
-	ID                int64           `json:"id"`
-	ProblemID         int64           `json:"problem_id"`
-	Version           int32           `json:"version"`
-	Title             string          `json:"title"`
-	Description       string          `json:"description"`
-	InputDescription  string          `json:"input_description,omitempty"`
-	OutputDescription string          `json:"output_description,omitempty"`
-	Samples           json.RawMessage `json:"samples"`
-	Hint              string          `json:"hint,omitempty"`
-	Source            string          `json:"source,omitempty"`
-	IsCurrent         bool            `json:"is_current"`
-	CreatedAt         time.Time       `json:"created_at,omitempty"`
+	ProblemID int64  `json:"problem_id"`
+	Title     string `json:"title"`
+	CreateStatementInput
 }
 
 type Tag struct {
 	ID   int64  `json:"id"`
 	Name string `json:"name"`
-	Slug string `json:"slug"`
 }
 
 type TestcaseSetRecord struct {
-	ID             int64     `json:"id"`
-	ProblemID      int64     `json:"problem_id"`
-	Version        int32     `json:"version"`
-	StorageKey     string    `json:"storage_key"`
-	ChecksumSHA256 string    `json:"checksum_sha256"`
-	SizeBytes      int64     `json:"size_bytes"`
-	CaseCount      int32     `json:"case_count"`
-	IsCurrent      bool      `json:"is_current"`
-	CreatedBy      int64     `json:"created_by"`
-	CreatedAt      time.Time `json:"created_at,omitempty"`
+	TestcaseSetResponse
+	StorageKey string `json:"-"`
 }
 
-// TestcaseSetResponse is the authoring-facing projection of a stored testcase
-// set. Storage keys stay server-side; upload responses additionally carry the
-// transient validation warnings.
 type TestcaseSetResponse struct {
-	ID             int64     `json:"id"`
-	ProblemID      int64     `json:"problem_id"`
-	Version        int32     `json:"version"`
-	CaseCount      int32     `json:"case_count"`
-	SizeBytes      int64     `json:"size_bytes"`
-	ChecksumSHA256 string    `json:"checksum_sha256"`
-	IsCurrent      bool      `json:"is_current"`
-	Warnings       []Finding `json:"warnings,omitempty"`
-	CreatedAt      time.Time `json:"created_at,omitempty"`
-}
-
-func testcaseSetResponseFromRecord(record TestcaseSetRecord) TestcaseSetResponse {
-	return TestcaseSetResponse{
-		ID:             record.ID,
-		ProblemID:      record.ProblemID,
-		Version:        record.Version,
-		CaseCount:      record.CaseCount,
-		SizeBytes:      record.SizeBytes,
-		ChecksumSHA256: record.ChecksumSHA256,
-		IsCurrent:      record.IsCurrent,
-		CreatedAt:      record.CreatedAt,
-	}
+	ID               int64     `json:"id"`
+	ProblemID        int64     `json:"problem_id"`
+	CaseCount        int32     `json:"case_count"`
+	SizeBytes        int64     `json:"size_bytes"`
+	ChecksumSHA256   string    `json:"checksum_sha256"`
+	IsCurrent        bool      `json:"is_current"`
+	UploadedByUserID int64     `json:"uploaded_by_user_id"`
+	UploadedAt       time.Time `json:"uploaded_at"`
+	Warnings         []Finding `json:"warnings,omitempty"`
 }
 
 type ProblemStats struct {
@@ -135,6 +92,7 @@ type ProblemStats struct {
 // page of problems. The reader keys them by problem id, so a list view pays for
 // one counts query per page instead of one per problem.
 type ProblemSubmissionCounts struct {
+	PublishedAt     time.Time
 	ProblemID       int64
 	SubmissionCount int64
 	AcceptedCount   int64
@@ -148,11 +106,10 @@ type ProblemLimits struct {
 type ProblemResponse struct {
 	ID         int64         `json:"id"`
 	Title      string        `json:"title"`
-	Slug       string        `json:"slug"`
 	Difficulty string        `json:"difficulty"`
 	Visibility string        `json:"visibility"`
 	Status     string        `json:"status"`
-	Tags       []string      `json:"tags"`
+	Tags       []Tag         `json:"tags"`
 	Limits     ProblemLimits `json:"limits"`
 	// SubmissionCount and AcceptedCount come from the batched submission
 	// projection, not from the problem row itself.
@@ -161,12 +118,12 @@ type ProblemResponse struct {
 	OwnerUserID     int64     `json:"owner_user_id"`
 	CreatedAt       time.Time `json:"created_at,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at,omitempty"`
-	PublishedAt     time.Time `json:"published_at,omitempty"`
+	PublishedAt     time.Time `json:"published_at,omitzero"`
+	DeletedAt       time.Time `json:"deleted_at,omitzero"`
 }
 
 type CreateProblemInput struct {
 	Title         string   `json:"title"`
-	Slug          string   `json:"-"`
 	Difficulty    string   `json:"difficulty"`
 	Visibility    string   `json:"visibility"`
 	TimeLimitMS   int32    `json:"time_limit_ms"`
@@ -178,7 +135,7 @@ type UpdateProblemInput struct {
 	Title         *string  `json:"title"`
 	Difficulty    *string  `json:"difficulty"`
 	Visibility    *string  `json:"visibility"`
-	Status        *string  `json:"-"`
+	Status        *string  `json:"status"`
 	TimeLimitMS   *int32   `json:"time_limit_ms"`
 	MemoryLimitKB *int32   `json:"memory_limit_kb"`
 	Tags          []string `json:"tags"`
@@ -188,7 +145,7 @@ type ListProblemsFilter struct {
 	Difficulty   string
 	Status       string
 	Visibility   string
-	Tag          string
+	TagID        int64
 	Keyword      string
 	Owner        string
 	Page         int32
@@ -220,14 +177,9 @@ type ProblemCursorPage struct {
 }
 
 type CreateStatementInput struct {
-	Title             string        `json:"-"`
-	Description       string        `json:"description"`
-	InputDescription  string        `json:"input_description"`
-	OutputDescription string        `json:"output_description"`
-	Samples           []SampleInput `json:"samples"`
-	Hint              string        `json:"hint"`
-	Source            string        `json:"source"`
-	MakeCurrent       bool          `json:"make_current"`
+	Content string        `json:"content"`
+	Samples []SampleInput `json:"samples"`
+	Source  string        `json:"source,omitempty"`
 }
 
 // SampleInput is one typed statement sample. The write boundary rejects empty
@@ -238,19 +190,9 @@ type SampleInput struct {
 	Explanation string `json:"explanation,omitempty"`
 }
 
-type AssignTagsInput struct {
-	Tags []TagInput `json:"tags"`
-}
-
-type TagInput struct {
-	Name string `json:"name"`
-	Slug string `json:"slug"`
-}
-
 type UploadTestcaseInput struct {
-	Source      io.ReaderAt
-	Size        int64
-	ContentType string
+	Source io.ReaderAt
+	Size   int64
 }
 
 type ProblemCheckSummary struct {
@@ -264,37 +206,11 @@ type ProblemCheckSummary struct {
 	Valid           bool `json:"valid"`
 }
 
-type ProblemCheckRun struct {
-	ID            int64                 `json:"id"`
-	ProblemID     int64                 `json:"problem_id"`
-	StatementID   int64                 `json:"statement_id,omitempty"`
-	TestcaseSetID int64                 `json:"testcase_set_id,omitempty"`
-	RequestedBy   int64                 `json:"requested_by,omitempty"`
-	Status        string                `json:"status"`
-	Summary       ProblemCheckSummary   `json:"summary"`
-	ErrorMessage  string                `json:"error_message,omitempty"`
-	Findings      []ProblemCheckFinding `json:"findings"`
-	StartedAt     time.Time             `json:"started_at,omitempty"`
-	FinishedAt    time.Time             `json:"finished_at,omitempty"`
-	CreatedAt     time.Time             `json:"created_at,omitempty"`
-	UpdatedAt     time.Time             `json:"updated_at,omitempty"`
-}
-
-type ProblemCheckFinding struct {
-	ID          int64           `json:"id"`
-	RunID       int64           `json:"run_id"`
-	Severity    string          `json:"severity"`
-	Code        string          `json:"code"`
-	Message     string          `json:"message"`
-	CaseIndex   int32           `json:"case_index,omitempty"`
-	TestcaseKey string          `json:"testcase_key,omitempty"`
-	Details     json.RawMessage `json:"details"`
-	CreatedAt   time.Time       `json:"created_at,omitempty"`
-}
-
 type ProblemCheckResult struct {
-	Run      ProblemCheckRun       `json:"run"`
-	Findings []ProblemCheckFinding `json:"findings"`
+	ProblemID     int64               `json:"problem_id"`
+	TestcaseSetID int64               `json:"testcase_set_id,omitempty"`
+	Summary       ProblemCheckSummary `json:"summary"`
+	Findings      []Finding           `json:"findings"`
 }
 
 type ProblemAuthoringBlocker struct {
@@ -307,7 +223,6 @@ type ProblemAuthoringState struct {
 	Problem     ProblemResponse           `json:"problem"`
 	Statement   *Statement                `json:"statement"`
 	TestcaseSet *TestcaseSetResponse      `json:"testcase_set"`
-	LatestCheck *ProblemCheckRun          `json:"latest_check"`
 	Flow        ProblemAuthoringFlow      `json:"flow"`
 	Publishable bool                      `json:"publishable"`
 	Blockers    []ProblemAuthoringBlocker `json:"blockers"`
@@ -344,8 +259,8 @@ func (s *Service) CreateProblem(ctx context.Context, actor auth.Actor, input Cre
 	return s.authoring.CreateProblem(ctx, actor, input)
 }
 
-func (s *Service) GetProblem(ctx context.Context, actor auth.Actor, id int64) (ProblemRecord, error) {
-	return s.reader.GetProblem(ctx, actor, id)
+func (s *Service) GetProblem(ctx context.Context, actor auth.Actor, id, contestID int64) (ProblemRecord, error) {
+	return s.reader.GetProblem(ctx, actor, id, contestID)
 }
 
 func (s *Service) ListProblems(ctx context.Context, actor auth.Actor, filter ListProblemsFilter) (ProblemList, error) {
@@ -376,12 +291,8 @@ func (s *Service) CreateStatement(ctx context.Context, actor auth.Actor, problem
 	return s.authoring.CreateStatement(ctx, actor, problemID, input)
 }
 
-func (s *Service) CurrentStatement(ctx context.Context, actor auth.Actor, problemID int64) (Statement, error) {
-	return s.reader.CurrentStatement(ctx, actor, problemID)
-}
-
-func (s *Service) AssignTags(ctx context.Context, actor auth.Actor, problemID int64, input AssignTagsInput) ([]Tag, error) {
-	return s.authoring.AssignTags(ctx, actor, problemID, input)
+func (s *Service) CurrentStatement(ctx context.Context, actor auth.Actor, problemID, contestID int64) (Statement, error) {
+	return s.reader.CurrentStatement(ctx, actor, problemID, contestID)
 }
 
 func (s *Service) UploadTestcaseArchive(ctx context.Context, actor auth.Actor, problemID int64, input UploadTestcaseInput) (TestcaseSetRecord, []Finding, error) {
@@ -390,10 +301,6 @@ func (s *Service) UploadTestcaseArchive(ctx context.Context, actor auth.Actor, p
 
 func (s *Service) RunProblemCheck(ctx context.Context, actor auth.Actor, problemID int64) (ProblemCheckResult, error) {
 	return s.checks.RunProblemCheck(ctx, actor, problemID)
-}
-
-func (s *Service) GetProblemCheck(ctx context.Context, actor auth.Actor, problemID int64, checkID int64) (ProblemCheckResult, error) {
-	return s.checks.GetProblemCheck(ctx, actor, problemID, checkID)
 }
 
 func (s *Service) SubmitProblemReview(ctx context.Context, actor auth.Actor, problemID int64) (ProblemResponse, error) {
@@ -440,10 +347,6 @@ func (s *Service) GetCurrentTestcaseSet(ctx context.Context, problemID int64) (T
 	return s.reader.GetCurrentTestcaseSet(ctx, problemID)
 }
 
-func (s *Service) GetForJudge(ctx context.Context, problemID int64) (Problem, error) {
-	return s.reader.GetForJudge(ctx, problemID)
-}
-
 func (s *Service) AuthorizeProblemRejudge(ctx context.Context, actor auth.Actor, id int64) error {
 	return s.reader.AuthorizeProblemRejudge(ctx, actor, id)
 }
@@ -452,98 +355,59 @@ func (s *Service) Stats(ctx context.Context, actor auth.Actor, problemID int64) 
 	return s.reader.Stats(ctx, actor, problemID)
 }
 
-type problemCheckFindingDraft struct {
-	severity    string
-	code        string
-	message     string
-	caseIndex   int32
-	testcaseKey string
-	details     json.RawMessage
-}
-
-func problemCheckSummary(caseCount int, storageReadable, zipReadable bool, findings []problemCheckFindingDraft) ProblemCheckSummary {
-	summary := ProblemCheckSummary{
-		FindingCount:    len(findings),
-		CaseCount:       caseCount,
-		StorageReadable: storageReadable,
-		ZipReadable:     zipReadable,
-	}
-	for _, finding := range findings {
-		switch finding.severity {
-		case ProblemCheckSeverityError:
-			summary.ErrorCount++
-		case ProblemCheckSeverityWarning:
-			summary.WarningCount++
-		case ProblemCheckSeverityInfo:
-			summary.InfoCount++
-		}
-	}
-	summary.Valid = summary.ErrorCount == 0
-	return summary
-}
-
-func marshalProblemCheckSummary(summary ProblemCheckSummary) (json.RawMessage, error) {
-	data, err := json.Marshal(summary)
-	if err != nil {
-		return nil, err
-	}
-	return json.RawMessage(data), nil
-}
-
-func problemCheckDetails(value map[string]any) json.RawMessage {
-	if len(value) == 0 {
-		return json.RawMessage(`{}`)
-	}
-	data, err := json.Marshal(value)
-	if err != nil {
-		return json.RawMessage(`{}`)
-	}
-	return json.RawMessage(data)
-}
-
-func problemCheckNotFoundErr(err error) error {
-	if appErr, ok := apperror.From(err); ok && appErr.HTTPStatus == http.StatusNotFound {
-		return apperror.NotFound("problem_check.not_found", "problem check not found")
-	}
-	return err
-}
-
 func canWriteProblem(actor auth.Actor, p ProblemRecord) error {
+	if !p.DeletedAt.IsZero() {
+		return problemNotFound()
+	}
 	return (RBACProblemPolicy{}).CanEdit(actor, p)
 }
 
-func canReadProblem(actor auth.Actor, p ProblemRecord) error {
-	if p.Status == StatusPublished && p.Visibility == VisibilityPublic {
-		return nil
-	}
-	if hasProblemPermission(actor, authz.PermissionProblemManageAll) || (actor.Authenticated() && actor.UserID == p.OwnerUserID) {
-		return nil
-	}
+func problemNotFound() error {
 	return apperror.NotFound("problem.not_found", "problem not found")
 }
 
-func validateCreateProblem(input CreateProblemInput) error {
-	if strings.TrimSpace(input.Title) == "" {
+func canReadProblem(actor auth.Actor, p ProblemRecord) error {
+	if hasProblemPermission(actor, authz.PermissionProblemManageAll) {
+		return nil
+	}
+	if !p.DeletedAt.IsZero() {
+		return problemNotFound()
+	}
+	if p.Status == StatusPublished && p.Visibility == VisibilityPublic ||
+		actor.Authenticated() && actor.UserID == p.OwnerUserID ||
+		p.Status == StatusInReview && hasProblemPermission(actor, authz.PermissionProblemReview) {
+		return nil
+	}
+	return problemNotFound()
+}
+
+func validText(value string, maxRunes int) bool {
+	return utf8.ValidString(value) && !strings.ContainsRune(value, 0) &&
+		(maxRunes == 0 || utf8.RuneCountInString(value) <= maxRunes)
+}
+
+func validateTitle(title string) error {
+	if strings.TrimSpace(title) == "" {
 		return apperror.BadRequest("problem.title_required", "title is required")
 	}
-	if !validDifficulty(input.Difficulty) {
-		return apperror.BadRequest("problem.difficulty_invalid", "difficulty is invalid")
-	}
-	if !validVisibility(input.Visibility) {
-		return apperror.BadRequest("problem.visibility_invalid", "visibility is invalid")
-	}
-	if input.TimeLimitMS <= 0 {
-		return apperror.BadRequest("problem.time_limit_invalid", "time_limit_ms must be positive")
-	}
-	if input.MemoryLimitKB <= 0 {
-		return apperror.BadRequest("problem.memory_limit_invalid", "memory_limit_kb must be positive")
+	if !validText(title, 255) {
+		return apperror.BadRequest("problem.title_invalid", "title must be at most 255 characters")
 	}
 	return nil
 }
 
+func validateCreateProblem(input CreateProblemInput) error {
+	return validateUpdateProblem(UpdateProblemInput{
+		Title: &input.Title, Difficulty: &input.Difficulty, Visibility: &input.Visibility,
+		TimeLimitMS: &input.TimeLimitMS, MemoryLimitKB: &input.MemoryLimitKB,
+	})
+}
+
 func validateUpdateProblem(input UpdateProblemInput) error {
-	if input.Title != nil && strings.TrimSpace(*input.Title) == "" {
-		return apperror.BadRequest("problem.title_required", "title is required")
+	if input.Title != nil {
+		if err := validateTitle(*input.Title); err != nil {
+			return err
+		}
 	}
 	if input.Difficulty != nil && !validDifficulty(*input.Difficulty) {
 		return apperror.BadRequest("problem.difficulty_invalid", "difficulty is invalid")
@@ -563,14 +427,20 @@ func validateUpdateProblem(input UpdateProblemInput) error {
 const maxSampleFieldBytes = 64 << 10
 
 func validateStatement(input CreateStatementInput) error {
-	if strings.TrimSpace(input.Description) == "" {
-		return apperror.BadRequest("statement.description_required", "description is required")
+	if strings.TrimSpace(input.Content) == "" || !validText(input.Content, 0) {
+		return apperror.BadRequest("statement.content_required", "Markdown content is required")
+	}
+	if !validText(input.Source, 255) {
+		return apperror.BadRequest("statement.source_invalid", "source must be at most 255 characters")
 	}
 	for _, sample := range input.Samples {
 		if strings.TrimSpace(sample.Input) == "" || strings.TrimSpace(sample.Output) == "" {
 			return apperror.BadRequest("statement.sample_invalid", "sample input and output are required")
 		}
 		for _, field := range []string{sample.Input, sample.Output, sample.Explanation} {
+			if !validText(field, 0) {
+				return apperror.BadRequest("statement.sample_invalid", "sample field is invalid")
+			}
 			if len(field) > maxSampleFieldBytes {
 				return apperror.BadRequest("statement.sample_too_large", "sample field must not exceed 64 KiB")
 			}
@@ -579,58 +449,29 @@ func validateStatement(input CreateStatementInput) error {
 	return nil
 }
 
-func validateTags(tags []TagInput) error {
-	seen := make(map[string]struct{}, len(tags))
-	for _, tag := range tags {
-		if strings.TrimSpace(tag.Name) == "" {
-			return apperror.BadRequest("tag.name_required", "tag name is required")
-		}
-		if !validSlug(tag.Slug) {
-			return apperror.BadRequest("tag.slug_invalid", "tag slug is invalid")
-		}
-		if _, ok := seen[tag.Slug]; ok {
-			return apperror.BadRequest("tag.duplicate", "duplicate tag slug")
-		}
-		seen[tag.Slug] = struct{}{}
-	}
-	return nil
-}
-
-func tagInputsFromNames(names []string) ([]TagInput, error) {
-	tags := make([]TagInput, 0, len(names))
+func normalizeTags(names []string) ([]string, error) {
+	tags := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
 	for _, name := range names {
-		trimmed := strings.TrimSpace(name)
-		if trimmed == "" {
+		name = strings.TrimSpace(name)
+		if name == "" {
 			return nil, apperror.BadRequest("tag.name_required", "tag name is required")
 		}
-		tags = append(tags, TagInput{Name: trimmed, Slug: slugifyTag(trimmed)})
-	}
-	if err := validateTags(tags); err != nil {
-		return nil, err
+		if !validText(name, 64) {
+			return nil, apperror.BadRequest("tag.name_invalid", "tag name must be at most 64 characters")
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			return nil, apperror.BadRequest("tag.duplicate", "duplicate tag name")
+		}
+		tags = append(tags, name)
+		seen[key] = true
 	}
 	return tags, nil
 }
 
-func slugifyTag(name string) string {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	var builder strings.Builder
-	lastDash := false
-	for _, r := range lower {
-		isAlnum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
-		if isAlnum {
-			builder.WriteRune(r)
-			lastDash = false
-			continue
-		}
-		if !lastDash && builder.Len() > 0 {
-			builder.WriteByte('-')
-			lastDash = true
-		}
-	}
-	return strings.Trim(builder.String(), "-")
-}
-
 func normalizeListFilter(actor auth.Actor, filter ListProblemsFilter) ListProblemsFilter {
+	filter.ViewerUserID, filter.OwnerUserID, filter.IncludeAll = 0, 0, false
 	if filter.Page <= 0 {
 		filter.Page = 1
 	}
@@ -638,7 +479,7 @@ func normalizeListFilter(actor auth.Actor, filter ListProblemsFilter) ListProble
 		filter.PageSize = 20
 	}
 	filter.Limit = filter.PageSize
-	filter.Offset = (filter.Page - 1) * filter.PageSize
+	filter.Offset = 0
 	if filter.Mine && actor.Authenticated() {
 		filter.OwnerUserID = actor.UserID
 		filter.ViewerUserID = actor.UserID
@@ -655,55 +496,21 @@ func normalizeListFilter(actor auth.Actor, filter ListProblemsFilter) ListProble
 	return filter
 }
 
-var slugRE = regexp.MustCompile(`^[a-z0-9]+(?:[-_][a-z0-9]+)*$`)
+// The index is the corresponding smallint value in the fresh schema.
+var (
+	difficulties    = []string{"", DifficultyEasy, DifficultyMedium, DifficultyHard}
+	visibilities    = []string{VisibilityPrivate, VisibilityPublic, VisibilityContestOnly}
+	problemStatuses = []string{StatusDraft, StatusInReview, StatusChangesRequested, StatusPublished}
+	reviewActions   = []string{"", ReviewDecisionSubmit, ReviewDecisionRequestChanges, ReviewDecisionApprove}
+)
 
-func validSlug(slug string) bool {
-	return slugRE.MatchString(strings.TrimSpace(slug))
-}
-
-func validDifficulty(value string) bool {
-	switch value {
-	case DifficultyEasy, DifficultyMedium, DifficultyHard:
-		return true
-	default:
-		return false
-	}
-}
-
-func validVisibility(value string) bool {
-	switch value {
-	case VisibilityPrivate, VisibilityPublic, VisibilityContestOnly:
-		return true
-	default:
-		return false
-	}
-}
-
-func sha256Hex(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
+func validDifficulty(value string) bool { return value != "" && slices.Contains(difficulties, value) }
+func validVisibility(value string) bool { return slices.Contains(visibilities, value) }
 
 func testcaseArchiveKey(problemID int64) (string, error) {
-	var random [8]byte
+	var random [16]byte
 	if _, err := crand.Read(random[:]); err != nil {
 		return "", fmt.Errorf("generate testcase object key: %w", err)
 	}
 	return fmt.Sprintf("problems/%d/testcases/%s.zip", problemID, hex.EncodeToString(random[:])), nil
-}
-
-func readAllAndClose(body io.ReadCloser, maxBytes int64) ([]byte, error) {
-	defer func() { _ = body.Close() }()
-	reader := io.Reader(body)
-	if maxBytes > 0 {
-		reader = io.LimitReader(body, maxBytes+1)
-	}
-	data, err := io.ReadAll(reader)
-	if err != nil {
-		return nil, err
-	}
-	if maxBytes > 0 && int64(len(data)) > maxBytes {
-		return nil, apperror.New(codeArchiveTooLarge, "testcase archive is too large", http.StatusRequestEntityTooLarge)
-	}
-	return data, nil
 }

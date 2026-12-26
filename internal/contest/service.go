@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"SOJ/internal/apperror"
 	"SOJ/internal/audit"
@@ -22,10 +23,6 @@ const (
 	StatusPublished = "published"
 	StatusRunning   = "running"
 	StatusEnded     = "ended"
-	StatusArchived  = "archived"
-
-	RegistrationActive   = "active"
-	RegistrationCanceled = "canceled"
 
 	CellNone      = "none"
 	CellAttempted = "attempted"
@@ -42,92 +39,51 @@ const (
 )
 
 type ContestRecord struct {
-	ID             int64     `json:"id"`
-	OwnerUserID    int64     `json:"owner_user_id"`
-	Title          string    `json:"title"`
-	Description    *string   `json:"description,omitempty"`
-	Visibility     string    `json:"visibility"`
-	Status         string    `json:"status"`
-	StartAt        time.Time `json:"start_at"`
-	EndAt          time.Time `json:"end_at"`
-	FreezeAt       time.Time `json:"freeze_at"`
-	InviteCodeHash string    `json:"-"`
-	ScoreRevision  int64     `json:"-"`
-	Registered     bool      `json:"registered"`
-	// CurrentUserRoles exposes the viewer's contest-scoped roles so the frontend
-	// can gate contest management surfaces. Always serialized, empty for
-	// anonymous viewers.
-	CurrentUserRoles []auth.Role      `json:"current_user_roles"`
-	Problems         []ContestProblem `json:"problems,omitempty"`
-	CreatedAt        time.Time        `json:"created_at,omitempty"`
-	UpdatedAt        time.Time        `json:"updated_at,omitempty"`
+	ID                         int64      `json:"id"`
+	OwnerUserID                int64      `json:"owner_user_id"`
+	Title                      string     `json:"title"`
+	Description                *string    `json:"description,omitempty"`
+	Visibility                 string     `json:"visibility"`
+	Status                     string     `json:"status"`
+	StartAt                    time.Time  `json:"start_at"`
+	EndAt                      time.Time  `json:"end_at"`
+	FreezeAt                   time.Time  `json:"freeze_at"`
+	InviteCodeHash             string     `json:"-"`
+	FrozenStandingsPublishedAt *time.Time `json:"-"`
+	StandingsFinalizedAt       *time.Time `json:"-"`
+	DeletedAt                  *time.Time `json:"-"`
+	Registered                 bool       `json:"registered"`
+	// These arrays contain only this user's explicit grants in this contest.
+	CurrentUserRoles       []auth.Role        `json:"current_user_roles"`
+	CurrentUserPermissions []authz.Permission `json:"current_user_permissions"`
+	Problems               []ContestProblem   `json:"problems,omitempty"`
+	CreatedAt              time.Time          `json:"created_at,omitempty"`
+	UpdatedAt              time.Time          `json:"updated_at,omitempty"`
 }
 
 type ContestProblem struct {
-	ContestID int64  `json:"contest_id"`
-	ProblemID int64  `json:"problem_id"`
-	Alias     string `json:"alias"`
-	SortOrder int32  `json:"sort_order"`
-	Title     string `json:"title,omitempty"`
+	ContestID    int64  `json:"contest_id"`
+	ProblemID    int64  `json:"problem_id"`
+	Label        string `json:"label"`
+	DisplayOrder int32  `json:"display_order"`
+	Title        string `json:"title,omitempty"`
 }
 
 // ContestRoleAssignmentPage is the read model for listing the scoped role
 // assignments of one contest.
 type ContestRoleAssignmentPage struct {
-	Items []ContestRoleAssignment `json:"items"`
-	Total int64                   `json:"total"`
+	AvailableRoles []AvailableContestRole  `json:"available_roles"`
+	Items          []ContestRoleAssignment `json:"items"`
+	Total          int64                   `json:"total"`
 }
 
 type ContestRegistration struct {
-	ID             int64     `json:"id"`
 	ContestID      int64     `json:"contest_id"`
 	UserID         int64     `json:"user_id"`
 	DisplayName    string    `json:"display_name"`
-	Email          string    `json:"email"`
-	Status         string    `json:"status"`
 	RegisteredAt   time.Time `json:"registered_at"`
-	AcceptedCount  int32     `json:"-"`
+	SolvedCount    int32     `json:"-"`
 	PenaltyMinutes int32     `json:"-"`
-}
-
-type ContestProblemResult struct {
-	ContestID        int64
-	UserID           int64
-	ProblemID        int64
-	Status           string
-	Attempts         int32
-	AcceptedAt       *time.Time
-	PenaltyMinutes   int32
-	LastSubmissionID *int64
-	UpdatedAt        time.Time
-}
-
-type ContestSubmissionResult struct {
-	ID            int64
-	ContestID     int64
-	UserID        int64
-	ProblemID     int64
-	Status        string
-	SubmittedAt   time.Time
-	JudgedAt      time.Time
-	FirstJudgedAt *time.Time
-}
-
-type ScoreboardSnapshot struct {
-	ID             int64
-	ContestID      int64
-	View           ScoreboardView
-	Board          ScoreboardResponse
-	Problems       []ContestProblem
-	Rows           []ScoreboardRow
-	SourceRevision int64
-	GeneratedAt    time.Time
-	Created        bool
-}
-
-type ScoreSnapshotCandidate struct {
-	Contest ContestRecord
-	View    ScoreboardView
 }
 
 type ScoreSnapshotGenerationResult struct {
@@ -149,7 +105,7 @@ type ContestInput struct {
 
 type ContestProblemInput struct {
 	ProblemID int64  `json:"problem_id"`
-	Alias     string `json:"alias"`
+	Label     string `json:"label"`
 }
 
 type ContestUpdateInput struct {
@@ -166,11 +122,11 @@ type ContestUpdateInput struct {
 
 type RegistrationInput struct {
 	DisplayName string `json:"display_name"`
-	Email       string `json:"email"`
 	InviteCode  string `json:"invite_code"`
 }
 
 type ListContestFilter struct {
+	asOf                time.Time
 	Status              string
 	Visibility          string
 	Keyword             string
@@ -202,10 +158,14 @@ type ContestCursorPage struct {
 }
 
 type contestTransaction interface {
+	contestClock
 	CreateContest(context.Context, ContestRecord) (ContestRecord, error)
-	UpdateContest(context.Context, int64, ContestUpdateInput) (ContestRecord, error)
-	ArchiveContest(context.Context, int64) (ContestRecord, error)
-	ReplaceContestProblems(context.Context, int64, []ContestProblem) error
+	LockContest(context.Context, int64) (ContestRecord, error)
+	UpdateContest(context.Context, ContestRecord) (ContestRecord, error)
+	CreateRegistration(context.Context, ContestRegistration) (ContestRegistration, error)
+	DeleteRegistration(context.Context, int64, int64) error
+	SoftDeleteContest(context.Context, int64) (ContestRecord, error)
+	ReplaceContestProblems(context.Context, auth.Actor, int64, []ContestProblem) error
 	RecordAudit(context.Context, audit.Event) error
 }
 
@@ -284,6 +244,14 @@ func (s *Service) Register(ctx context.Context, actor auth.Actor, contestID int6
 	return s.policy.Register(ctx, actor, contestID, input)
 }
 
+func (s *Service) CancelRegistration(ctx context.Context, actor auth.Actor, contestID int64) error {
+	return s.policy.CancelRegistration(ctx, actor, contestID)
+}
+
+func (s *Service) CanReadSubmissionSource(ctx context.Context, actor auth.Actor, sub submission.ContestSubmissionVisibility) (bool, error) {
+	return s.policy.CanReadSubmissionSource(ctx, actor, sub)
+}
+
 func (s *Service) ValidateSubmission(ctx context.Context, actor auth.Actor, problemID, contestID int64) error {
 	return s.policy.ValidateSubmission(ctx, actor, problemID, contestID)
 }
@@ -320,6 +288,20 @@ func (s *Service) ListContestRoles(ctx context.Context, actor auth.Actor, contes
 	return s.roles.ListContestRoleAssignments(ctx, contestID)
 }
 
+// ListContestRolePage exposes the assignment catalog behind the same contest
+// management gate. It does not require access to the global permission matrix.
+func (s *Service) ListContestRolePage(ctx context.Context, actor auth.Actor, contestID int64) (ContestRoleAssignmentPage, error) {
+	items, err := s.ListContestRoles(ctx, actor, contestID)
+	if err != nil {
+		return ContestRoleAssignmentPage{}, err
+	}
+	available, err := s.roles.ListAvailableContestRoles(ctx)
+	if err != nil {
+		return ContestRoleAssignmentPage{}, err
+	}
+	return ContestRoleAssignmentPage{Items: items, Total: int64(len(items)), AvailableRoles: available}, nil
+}
+
 func (s *Service) GrantContestRole(ctx context.Context, actor auth.Actor, contestID int64, input ContestRoleGrantInput) (ContestRoleAssignment, error) {
 	if s.roles == nil {
 		return ContestRoleAssignment{}, apperror.ServiceUnavailable("contest role store unavailable")
@@ -339,7 +321,7 @@ func (s *Service) GrantContestRole(ctx context.Context, actor auth.Actor, contes
 		return ContestRoleAssignment{}, apperror.BadRequest("contest.role_target_invalid", "contest role target is invalid")
 	}
 	role, err := auth.ParseRole(input.Role)
-	if err != nil || !auth.IsContestRole(role) {
+	if err != nil {
 		return ContestRoleAssignment{}, apperror.BadRequest("contest.role_invalid", "invalid contest role")
 	}
 	return s.roles.GrantContestRole(ctx, contestID, input.UserID, role, actor.UserID, input.Reason)
@@ -361,7 +343,7 @@ func (s *Service) RevokeContestRole(ctx context.Context, actor auth.Actor, conte
 		return err
 	}
 	role, err := auth.ParseRole(roleValue)
-	if err != nil || !auth.IsContestRole(role) {
+	if err != nil {
 		return apperror.BadRequest("contest.role_invalid", "invalid contest role")
 	}
 	if userID <= 0 {
@@ -412,107 +394,73 @@ func requireContestJudge(actor auth.Actor, contest ContestRecord) error {
 }
 
 func canManageContest(actor auth.Actor, contest ContestRecord) bool {
-	return actor.UserID == contest.OwnerUserID || authz.Authorize(authz.NewSubject(actor), authz.PermissionContestManage) == nil
+	return actor.Authenticated() && (actor.UserID == contest.OwnerUserID || canManageAllContests(actor) || authz.Authorize(authz.NewSubject(actor), authz.PermissionContestManage) == nil)
 }
 
 func canViewContestResults(actor auth.Actor, contest ContestRecord) bool {
 	return canManageContest(actor, contest) || authz.Authorize(authz.NewSubject(actor), authz.PermissionContestJudge) == nil
 }
 
-func validateContestInput(input ContestInput) error {
-	if strings.TrimSpace(input.Title) == "" {
-		return apperror.BadRequest("request.invalid", "title is required")
+// Only draft and published are persisted. The phase is derived at the API boundary.
+func (c ContestRecord) phase(now time.Time) string {
+	if c.Status != StatusPublished || now.Before(c.StartAt) {
+		return c.Status
 	}
-	if !validVisibility(input.Visibility) {
+	if now.Before(c.EndAt) {
+		return StatusRunning
+	}
+	return StatusEnded
+}
+
+func validText(value string, maxChars int) bool {
+	return value != "" && utf8.ValidString(value) && !strings.ContainsRune(value, 0) && utf8.RuneCountInString(value) <= maxChars
+}
+
+func validateContest(c ContestRecord) error {
+	if !validText(c.Title, 255) {
+		return apperror.BadRequest("request.invalid", "title must contain 1 to 255 characters")
+	}
+	if c.Description != nil && (!utf8.ValidString(*c.Description) || strings.ContainsRune(*c.Description, 0)) {
+		return apperror.BadRequest("request.invalid", "description is invalid")
+	}
+	if !validVisibility(c.Visibility) {
 		return apperror.BadRequest("request.invalid", "visibility is invalid")
 	}
-	if input.Visibility == VisibilityPrivate && strings.TrimSpace(input.InviteCode) == "" {
+	if c.Visibility == VisibilityPrivate && c.InviteCodeHash == "" {
 		return apperror.BadRequest("contest.invite_code_required", "invite code is required for private contests")
 	}
-	if !validStatus(input.Status) {
-		return apperror.BadRequest("request.invalid", "status is invalid")
+	if c.Status != StatusDraft && c.Status != StatusPublished {
+		return apperror.BadRequest("request.invalid", "status must be draft or published")
 	}
-	if !input.StartAt.Before(input.EndAt) {
+	if c.StartAt.IsZero() || c.EndAt.IsZero() || !c.StartAt.Before(c.EndAt) {
 		return apperror.BadRequest("request.invalid", "start_at must be before end_at")
 	}
-	if input.FreezeAt.Before(input.StartAt) || input.FreezeAt.After(input.EndAt) {
+	if c.FreezeAt.IsZero() || c.FreezeAt.Before(c.StartAt) || c.FreezeAt.After(c.EndAt) {
 		return apperror.BadRequest("request.invalid", "freeze_at must be within contest window")
 	}
 	return nil
 }
 
-func validateContestUpdate(current ContestRecord, input ContestUpdateInput) error {
-	inviteCode := current.InviteCodeHash
-	next := ContestInput{
-		Title:      current.Title,
-		Visibility: current.Visibility,
-		Status:     current.Status,
-		StartAt:    current.StartAt,
-		EndAt:      current.EndAt,
-		FreezeAt:   current.FreezeAt,
-	}
-	if input.Title != nil {
-		next.Title = *input.Title
-	}
-	if input.Visibility != nil {
-		next.Visibility = *input.Visibility
-	}
-	if input.Status != nil {
-		next.Status = *input.Status
-	}
-	if input.StartAt != nil {
-		next.StartAt = *input.StartAt
-	}
-	if input.EndAt != nil {
-		next.EndAt = *input.EndAt
-	}
-	if input.FreezeAt != nil {
-		next.FreezeAt = *input.FreezeAt
-	}
-	if input.InviteCode != nil {
-		inviteCode = strings.TrimSpace(*input.InviteCode)
-	}
-	next.InviteCode = inviteCode
-	if next.Visibility == VisibilityPrivate && strings.TrimSpace(inviteCode) == "" {
-		return apperror.BadRequest("contest.invite_code_required", "invite code is required for private contests")
-	}
-	if input.Problems != nil {
-		if _, err := contestProblems(current.ID, *input.Problems); err != nil {
-			return err
-		}
-	}
-	return validateContestInput(next)
-}
-
 func contestProblems(contestID int64, inputs []ContestProblemInput) ([]ContestProblem, error) {
-	aliases := make(map[string]struct{}, len(inputs))
+	labels := make(map[string]struct{}, len(inputs))
 	problemIDs := make(map[int64]struct{}, len(inputs))
 	out := make([]ContestProblem, 0, len(inputs))
 	for i, input := range inputs {
-		alias := strings.TrimSpace(input.Alias)
-		if input.ProblemID <= 0 || alias == "" {
-			return nil, apperror.BadRequest("request.invalid", "contest problem requires problem_id and alias")
+		label := strings.TrimSpace(input.Label)
+		if input.ProblemID <= 0 || !validText(label, 16) {
+			return nil, apperror.BadRequest("request.invalid", "contest problem requires a positive problem_id and a label of 1 to 16 characters")
 		}
-		if _, ok := aliases[alias]; ok {
-			return nil, apperror.Conflict("contest.problem_alias_conflict", "contest problem alias must be unique")
+		if _, ok := labels[label]; ok {
+			return nil, apperror.Conflict("contest.problem_label_conflict", "contest problem label must be unique")
 		}
 		if _, ok := problemIDs[input.ProblemID]; ok {
 			return nil, apperror.Conflict("contest.problem_conflict", "contest problem must be unique")
 		}
-		aliases[alias] = struct{}{}
+		labels[label] = struct{}{}
 		problemIDs[input.ProblemID] = struct{}{}
-		out = append(out, ContestProblem{ContestID: contestID, ProblemID: input.ProblemID, Alias: alias, SortOrder: int32(i + 1)})
+		out = append(out, ContestProblem{ContestID: contestID, ProblemID: input.ProblemID, Label: label, DisplayOrder: int32(i + 1)})
 	}
 	return out, nil
-}
-
-func containsProblem(problems []ContestProblem, problemID int64) bool {
-	for _, problem := range problems {
-		if problem.ProblemID == problemID {
-			return true
-		}
-	}
-	return false
 }
 
 func hashInviteCode(code string) string {
@@ -530,7 +478,7 @@ func validVisibility(value string) bool {
 
 func validStatus(value string) bool {
 	switch value {
-	case StatusDraft, StatusPublished, StatusRunning, StatusEnded, StatusArchived:
+	case StatusDraft, StatusPublished, StatusRunning, StatusEnded:
 		return true
 	default:
 		return false

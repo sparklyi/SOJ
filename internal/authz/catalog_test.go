@@ -29,8 +29,7 @@ var catalogPermissions = map[string]Permission{
 	"PermissionUserManage":           PermissionUserManage,
 }
 
-// nonDelegable is the design's full-access-only set: these may only be held via
-// admin/root and the phase-2 matrix must not hand them to a scoped role.
+// nonDelegable lists permissions that cannot be assigned through the matrix.
 var nonDelegable = map[Permission]struct{}{
 	PermissionAuditRead:            {},
 	PermissionRoleGrant:            {},

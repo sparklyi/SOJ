@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,55 +29,18 @@ func (q *statsQueue) Stats(context.Context) (queue.QueueStats, error) {
 	return q.stats, nil
 }
 
-// failingDispatchStore fails the first claim of submission tasks, which makes
-// DispatchPending return errDispatchSentinel before any publish happens.
-type failingDispatchStore struct{}
+type failingDispatcher struct{}
 
-func (failingDispatchStore) ClaimPendingJudgeTasks(context.Context, int32) ([]submission.JudgeTaskRecord, error) {
-	return nil, errDispatchSentinel
-}
-func (failingDispatchStore) ClaimPendingRunTasks(context.Context, int32) ([]submission.JudgeTaskRecord, error) {
-	return nil, errDispatchSentinel
-}
-func (failingDispatchStore) RetryJudgeTask(context.Context, int64, time.Time, string) (submission.JudgeTaskRecord, error) {
-	return submission.JudgeTaskRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) MarkJudgeTaskDispatched(context.Context, int64, string) (submission.JudgeTaskRecord, error) {
-	return submission.JudgeTaskRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) GetSubmission(context.Context, int64) (submission.SubmissionRecord, error) {
-	return submission.SubmissionRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) GetRun(context.Context, int64) (submission.RunRecord, error) {
-	return submission.RunRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) GetArtifact(context.Context, int64) (submission.ArtifactRecord, error) {
-	return submission.ArtifactRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) GetLanguage(context.Context, int64) (submission.LanguageRecord, error) {
-	return submission.LanguageRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) MarkSubmissionRunning(context.Context, int64) (submission.SubmissionRecord, error) {
-	return submission.SubmissionRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) MarkRunRunning(context.Context, int64) (submission.RunRecord, error) {
-	return submission.RunRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) EnsureJudgeAttempt(context.Context, submission.EnsureJudgeAttemptInput) (submission.JudgeAttemptRecord, error) {
-	return submission.JudgeAttemptRecord{}, errDispatchSentinel
+func (failingDispatcher) DispatchPending(context.Context, int32) (int, error) {
+	return 0, errDispatchSentinel
 }
 
 func TestDispatchLoopSamplesRequestAndRunQueuesSeparately(t *testing.T) {
 	requestQueue := &statsQueue{stats: queue.QueueStats{Depth: 7, Pending: 3, OldestPendingAge: 45 * time.Second}}
 	runQueue := &statsQueue{stats: queue.QueueStats{Depth: 11, Pending: 5, OldestPendingAge: 90 * time.Second}}
-	worker := submission.NewWorker(
-		submission.NewTaskDispatcher(submission.TaskDispatcherOptions{Store: failingDispatchStore{}}),
-		nil,
-		nil,
-	)
 	metrics := observability.NewMetrics("test")
 
-	err := runDispatchLoop(context.Background(), worker, requestQueue, runQueue, 16, time.Hour, metrics)
+	err := runDispatchLoop(t.Context(), failingDispatcher{}, requestQueue, runQueue, 16, time.Hour, metrics)
 	if !errors.Is(err, errDispatchSentinel) {
 		t.Fatalf("runDispatchLoop() error = %v, want %v", err, errDispatchSentinel)
 	}
@@ -108,4 +72,61 @@ func hasMetricLine(body, want string) bool {
 		}
 	}
 	return false
+}
+
+type resultBatchQueue struct {
+	scriptedJudgeQueue
+	rejected []string
+}
+
+func (q *resultBatchQueue) Consume(context.Context, int, time.Duration) ([]queue.Message, error) {
+	if len(q.batches) == 0 {
+		return nil, context.Canceled
+	}
+	messages := q.batches[0]
+	q.batches = q.batches[1:]
+	return messages, nil
+}
+
+func (q *resultBatchQueue) DeadLetter(_ context.Context, msg queue.Message, reason string) error {
+	q.rejected = append(q.rejected, msg.ID)
+	return q.deadLetterErr
+}
+
+type resultBatchStore struct{ calls []string }
+
+func (s *resultBatchStore) CompleteJudgeAttemptResult(_ context.Context, in submission.CompleteJudgeAttemptResultInput) (bool, error) {
+	s.calls = append(s.calls, in.AttemptKey)
+	if in.AttemptKey == "3" {
+		return false, submission.ErrInvalidJudgeResult
+	}
+	return true, nil
+}
+
+func TestResultLoopIsolatesBrokenMessages(t *testing.T) {
+	valid := `{"event_id":"e","request_event_id":"r","attempt_id":"4","trace_id":"t","status":"accepted","result":{"verdict":"accepted"}}`
+	q := &resultBatchQueue{}
+	q.batches = [][]queue.Message{{
+		{ID: "1-0", Payload: []byte("{")},
+		{ID: "2-0", Payload: []byte(`{"status":"bogus"}`)},
+		{ID: "3-0", Payload: []byte(strings.Replace(valid, `"4"`, `"3"`, 1))},
+		{ID: "4-0", Payload: []byte(valid)},
+	}}
+	store := &resultBatchStore{}
+	err := runResultConsumerLoop(t.Context(), submission.NewResultConsumer(store), q, 4, time.Second, nil)
+	if !errors.Is(err, context.Canceled) || !slices.Equal(store.calls, []string{"3", "4"}) ||
+		!slices.Equal(q.rejected, []string{"1-0", "2-0", "3-0"}) ||
+		!slices.Equal(q.acked, []string{"1-0", "2-0", "3-0", "4-0"}) {
+		t.Fatalf("calls=%v rejected=%v acked=%v err=%v", store.calls, q.rejected, q.acked, err)
+	}
+}
+
+func TestResultLoopDoesNotAckIfDeadLetterFails(t *testing.T) {
+	q := &resultBatchQueue{}
+	q.batches = [][]queue.Message{{{ID: "1-0", Payload: []byte("{")}}}
+	q.deadLetterErr = errors.New("unavailable")
+	err := runResultConsumerLoop(t.Context(), submission.NewResultConsumer(&resultBatchStore{}), q, 1, time.Second, nil)
+	if !errors.Is(err, q.deadLetterErr) || len(q.acked) != 0 {
+		t.Fatalf("acked=%v err=%v", q.acked, err)
+	}
 }

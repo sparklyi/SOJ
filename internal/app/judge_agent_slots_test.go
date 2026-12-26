@@ -350,7 +350,7 @@ func TestRunJudgeAgentLoopReturnsWorkerDeadLetterError(t *testing.T) {
 	processor := &failingJudgeProcessor{
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
-		err:     errors.New("processing failed"),
+		err:     submission.ErrInvalidJudgeRequest,
 	}
 
 	limiter := newJudgeAgentSlotLimiter(1, nil)

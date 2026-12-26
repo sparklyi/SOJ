@@ -2,100 +2,84 @@ package problem
 
 import (
 	"context"
-	"net/http"
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
 
 	"SOJ/internal/apperror"
 )
 
-type problemPublishReadStore interface {
-	GetCurrentProblemStatement(ctx context.Context, problemID int64) (Statement, error)
-	GetCurrentTestcaseSet(ctx context.Context, problemID int64) (TestcaseSetRecord, error)
-	GetLatestCompletedProblemCheckRun(ctx context.Context, problemID, statementID, testcaseSetID int64) (ProblemCheckRunRecord, error)
-	ListProblemCheckFindings(ctx context.Context, runID int64) ([]ProblemCheckFindingRecord, error)
+type testcaseSetStore interface {
+	GetCurrentTestcaseSet(context.Context, int64) (TestcaseSetRecord, error)
 }
 
-type problemStatusUpdater interface {
-	SetProblemStatus(ctx context.Context, id int64, status string) (ProblemRecord, error)
+type problemReadiness struct {
+	set      *TestcaseSetRecord
+	blockers []ProblemAuthoringBlocker
 }
 
-type problemAuthoringReadiness struct {
-	statement   *Statement
-	testcaseSet *TestcaseSetRecord
-	latestCheck *ProblemCheckRun
-	blockers    []ProblemAuthoringBlocker
-}
-
-func ensurePublishable(ctx context.Context, store problemPublishReadStore, problemID int64) error {
-	readiness, err := loadProblemAuthoringReadiness(ctx, store, problemID)
-	if err != nil {
-		return err
-	}
-	if len(readiness.blockers) > 0 {
-		blocker := readiness.blockers[0]
-		return apperror.Unprocessable(blocker.Code, blocker.Message)
-	}
-	return nil
-}
-
-// demotePublishedProblem reports whether the revision removed a public problem from the published set.
-func demotePublishedProblem(ctx context.Context, store problemStatusUpdater, problem ProblemRecord) (bool, error) {
-	if problem.Status != StatusPublished {
-		return false, nil
-	}
-	_, err := store.SetProblemStatus(ctx, problem.ID, StatusDraft)
-	return err == nil && problem.Visibility == VisibilityPublic, err
-}
-
-func loadProblemAuthoringReadiness(ctx context.Context, store problemPublishReadStore, problemID int64) (problemAuthoringReadiness, error) {
-	state := problemAuthoringReadiness{blockers: []ProblemAuthoringBlocker{}}
-	statement, err := store.GetCurrentProblemStatement(ctx, problemID)
-	if err != nil {
-		if !isNotFoundError(err) {
-			return problemAuthoringReadiness{}, err
+// Readiness describes the current database state. Object verification is
+// deliberately separate so the review transaction never waits on storage.
+func loadReadiness(ctx context.Context, store testcaseSetStore, p ProblemRecord) (problemReadiness, error) {
+	state := problemReadiness{blockers: []ProblemAuthoringBlocker{}}
+	if p.Statement == nil || strings.TrimSpace(p.Statement.Content) == "" {
+		state.blockers = append(state.blockers, ProblemAuthoringBlocker{
+			Code: "problem.statement_required", Message: "a statement is required before review", Step: AuthoringStepStatement,
+		})
+	} else if err := validateStatement(p.Statement.CreateStatementInput); err != nil {
+		issue, ok := apperror.From(err)
+		if !ok {
+			return problemReadiness{}, err
 		}
-		state.blockers = append(state.blockers, ProblemAuthoringBlocker{Code: "problem.statement_required", Message: "current statement is required before publishing", Step: AuthoringStepStatement})
-	} else {
-		state.statement = &statement
+		state.blockers = append(state.blockers, ProblemAuthoringBlocker{Code: issue.Code, Message: issue.Message, Step: AuthoringStepStatement})
 	}
-
-	testcaseSet, err := store.GetCurrentTestcaseSet(ctx, problemID)
-	if err != nil {
-		if !isNotFoundError(err) {
-			return problemAuthoringReadiness{}, err
-		}
-		state.blockers = append(state.blockers, ProblemAuthoringBlocker{Code: "problem.testcase_required", Message: "current testcase set is required before publishing", Step: AuthoringStepTestcase})
+	if p.TimeLimitMS <= 0 || p.MemoryLimitKB <= 0 {
+		state.blockers = append(state.blockers, ProblemAuthoringBlocker{
+			Code: "problem.limits_invalid", Message: "time and memory limits must be positive", Step: AuthoringStepCreate,
+		})
+	}
+	if p.CurrentTestcaseSetID == 0 {
+		state.blockers = append(state.blockers, ProblemAuthoringBlocker{
+			Code: "problem.testcase_required", Message: "a current testcase set is required before review", Step: AuthoringStepTestcase,
+		})
 		return state, nil
 	}
-	state.testcaseSet = &testcaseSet
-
-	if state.statement == nil {
+	set, err := store.GetCurrentTestcaseSet(ctx, p.ID)
+	if err != nil {
+		return problemReadiness{}, err
+	}
+	if set.ID != p.CurrentTestcaseSetID || set.ProblemID != p.ID || !set.IsCurrent {
+		return problemReadiness{}, apperror.Conflict("problem.testcase_changed", "current testcase set changed")
+	}
+	if !validSetMetadata(set) {
+		state.blockers = append(state.blockers, ProblemAuthoringBlocker{
+			Code: "problem.testcase_invalid", Message: "current testcase set metadata is invalid", Step: AuthoringStepTestcase,
+		})
 		return state, nil
 	}
-	runRecord, err := store.GetLatestCompletedProblemCheckRun(ctx, problemID, state.statement.ID, testcaseSet.ID)
-	if err != nil {
-		if !isNotFoundError(err) {
-			return problemAuthoringReadiness{}, err
-		}
-		state.blockers = append(state.blockers, ProblemAuthoringBlocker{Code: "problem.check_required", Message: "run a problem check for the current testcase set before publishing", Step: AuthoringStepCheck})
-		return state, nil
-	}
-	run := problemCheckRunFromRecord(runRecord)
-	findings, err := store.ListProblemCheckFindings(ctx, run.ID)
-	if err != nil {
-		return problemAuthoringReadiness{}, err
-	}
-	run.Findings = make([]ProblemCheckFinding, 0, len(findings))
-	for _, finding := range findings {
-		run.Findings = append(run.Findings, problemCheckFindingFromRecord(finding))
-	}
-	state.latestCheck = &run
-	if !run.Summary.Valid {
-		state.blockers = append(state.blockers, ProblemAuthoringBlocker{Code: "problem.check_failed", Message: "the current testcase set has validation errors", Step: AuthoringStepCheck})
-	}
+	state.set = &set
 	return state, nil
 }
 
-func isNotFoundError(err error) bool {
-	appErr, ok := apperror.From(err)
-	return ok && appErr.HTTPStatus == http.StatusNotFound
+func validSetMetadata(set TestcaseSetRecord) bool {
+	if set.ID <= 0 || set.ProblemID <= 0 || set.UploadedByUserID <= 0 || set.CaseCount <= 0 ||
+		set.CaseCount > MaxTestcaseCount || set.SizeBytes <= 0 || set.SizeBytes > MaxTestcaseArchiveBytes ||
+		strings.TrimSpace(set.StorageKey) == "" || !validText(set.StorageKey, 255) ||
+		len(set.ChecksumSHA256) != sha256.Size*2 || set.ChecksumSHA256 != strings.ToLower(set.ChecksumSHA256) {
+		return false
+	}
+	_, err := hex.DecodeString(set.ChecksumSHA256)
+	return err == nil
+}
+
+func requireReady(ctx context.Context, store testcaseSetStore, p ProblemRecord) (TestcaseSetRecord, error) {
+	state, err := loadReadiness(ctx, store, p)
+	if err != nil {
+		return TestcaseSetRecord{}, err
+	}
+	if len(state.blockers) > 0 {
+		issue := state.blockers[0]
+		return TestcaseSetRecord{}, apperror.Unprocessable(issue.Code, issue.Message)
+	}
+	return *state.set, nil
 }

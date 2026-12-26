@@ -2,12 +2,21 @@ package contest
 
 import (
 	"context"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"SOJ/internal/apperror"
 	"SOJ/internal/audit"
+	"SOJ/internal/auth"
 )
+
+type testSubmission struct {
+	ID, UserID, ProblemID int64
+	Status                string
+	SubmittedAt, JudgedAt time.Time
+}
 
 type memoryRepository struct {
 	nextID            int64
@@ -16,9 +25,9 @@ type memoryRepository struct {
 	contests          map[int64]ContestRecord
 	problems          map[int64][]ContestProblem
 	registrations     map[int64][]ContestRegistration
-	results           map[int64][]ContestProblemResult
-	submissions       map[int64][]ContestSubmissionResult
-	snapshots         map[int64][]ScoreboardSnapshot
+	submissions       map[int64][]testSubmission
+	frozen            map[int64][]ScoreboardRow
+	now               func() time.Time
 }
 
 func newMemoryRepository() *memoryRepository {
@@ -27,198 +36,161 @@ func newMemoryRepository() *memoryRepository {
 		contests:      make(map[int64]ContestRecord),
 		problems:      make(map[int64][]ContestProblem),
 		registrations: make(map[int64][]ContestRegistration),
-		results:       make(map[int64][]ContestProblemResult),
-		submissions:   make(map[int64][]ContestSubmissionResult),
-		snapshots:     make(map[int64][]ScoreboardSnapshot),
+		submissions:   make(map[int64][]testSubmission),
+		frozen:        make(map[int64][]ScoreboardRow),
+		now:           time.Now,
 	}
 }
 
-func (r *memoryRepository) id() int64 {
-	r.nextID++
-	return r.nextID
+func (r *memoryRepository) ContestTime(context.Context) (time.Time, error) {
+	return r.now(), nil
 }
 
 func (r *memoryRepository) WithTx(ctx context.Context, fn func(context.Context, contestTransaction) error) error {
 	return fn(ctx, r)
 }
 
-func (r *memoryRepository) RecordAudit(context.Context, audit.Event) error {
-	return nil
-}
+func (r *memoryRepository) RecordAudit(context.Context, audit.Event) error { return nil }
 
-func (r *memoryRepository) CreateContest(ctx context.Context, input ContestRecord) (ContestRecord, error) {
-	input.ID = r.id()
-	input.CreatedAt = time.Now().UTC()
+func (r *memoryRepository) CreateContest(_ context.Context, input ContestRecord) (ContestRecord, error) {
+	r.nextID++
+	input.ID = r.nextID
+	input.CreatedAt = r.now()
 	input.UpdatedAt = input.CreatedAt
 	r.contests[input.ID] = input
 	return input, nil
 }
 
-func (r *memoryRepository) GetContest(ctx context.Context, id int64) (ContestRecord, error) {
+func (r *memoryRepository) GetContest(_ context.Context, id int64) (ContestRecord, error) {
 	r.contestReads++
 	row, ok := r.contests[id]
-	if !ok {
+	if !ok || row.DeletedAt != nil {
 		return ContestRecord{}, apperror.NotFound("contest.not_found", "contest not found")
 	}
 	return row, nil
 }
 
-func (r *memoryRepository) ListContests(ctx context.Context, filter ListContestFilter) ([]ContestRecord, int64, error) {
+func (r *memoryRepository) GetContestForResultVisibility(_ context.Context, id int64) (ContestRecord, error) {
+	r.contestReads++
+	if c, ok := r.contests[id]; ok {
+		return c, nil
+	}
+	return ContestRecord{}, apperror.NotFound("contest.not_found", "contest not found")
+}
+
+func (r *memoryRepository) LockContest(ctx context.Context, id int64) (ContestRecord, error) {
+	return r.GetContest(ctx, id)
+}
+
+func (r *memoryRepository) ListContests(_ context.Context, filter ListContestFilter) ([]ContestRecord, int64, error) {
 	var rows []ContestRecord
 	for _, row := range r.contests {
-		if filter.Status != "" && row.Status != filter.Status {
+		if row.DeletedAt != nil || filter.Status != "" && row.phase(filter.asOf) != filter.Status {
 			continue
 		}
-		if filter.Visibility != "" && row.Visibility != filter.Visibility {
+		if filter.Visibility != "" && row.Visibility != filter.Visibility || !strings.Contains(strings.ToLower(row.Title), strings.ToLower(filter.Keyword)) {
 			continue
 		}
-		if !filter.IncludePrivate && row.Visibility != VisibilityPublic {
-			if filter.VisibleToUserID <= 0 {
+		if !filter.IncludePrivate && row.OwnerUserID != filter.VisibleToUserID && !slices.Contains(filter.VisibleToContestIDs, row.ID) {
+			if row.Status != StatusPublished || (row.Visibility != VisibilityPublic && !r.activeRegistration(row.ID, filter.VisibleToUserID)) {
 				continue
 			}
-			if row.OwnerUserID != filter.VisibleToUserID && !r.activeRegistration(row.ID, filter.VisibleToUserID) && !containsContestID(filter.VisibleToContestIDs, row.ID) {
-				continue
-			}
+		}
+		if cursor := filter.Cursor; cursor != nil && (row.StartAt.After(cursor.StartAt) || row.StartAt.Equal(cursor.StartAt) && row.ID >= cursor.ID) {
+			continue
 		}
 		rows = append(rows, row)
 	}
-	sort.Slice(rows, func(i, j int) bool { return rows[i].ID > rows[j].ID })
-	return rows, int64(len(rows)), nil
-}
-
-func containsContestID(ids []int64, target int64) bool {
-	for _, id := range ids {
-		if id == target {
-			return true
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].StartAt.Equal(rows[j].StartAt) {
+			return rows[i].ID > rows[j].ID
 		}
-	}
-	return false
+		return rows[i].StartAt.After(rows[j].StartAt)
+	})
+	total := len(rows)
+	rows = rows[min(int(filter.Offset), total):]
+	return rows[:min(len(rows), int(filter.Limit))], int64(total), nil
 }
 
 func (r *memoryRepository) ListContestsByCursor(ctx context.Context, filter ListContestFilter) ([]ContestRecord, error) {
 	rows, _, err := r.ListContests(ctx, filter)
-	if err != nil {
-		return nil, err
-	}
-	cursor := filter.Cursor
-	if cursor == nil {
-		cursor = &ContestCursor{StartAt: time.Date(9999, time.December, 31, 23, 59, 59, 999999999, time.UTC), ID: 1<<63 - 1}
-	}
-	filtered := rows[:0]
-	for _, row := range rows {
-		if row.StartAt.After(cursor.StartAt) || (row.StartAt.Equal(cursor.StartAt) && row.ID >= cursor.ID) {
-			continue
-		}
-		filtered = append(filtered, row)
-	}
-	sort.Slice(filtered, func(i, j int) bool {
-		if filtered[i].StartAt.Equal(filtered[j].StartAt) {
-			return filtered[i].ID > filtered[j].ID
-		}
-		return filtered[i].StartAt.After(filtered[j].StartAt)
-	})
-	if filter.Limit > 0 && len(filtered) > int(filter.Limit) {
-		filtered = filtered[:filter.Limit]
-	}
-	return filtered, nil
+	return rows, err
 }
 
 func (r *memoryRepository) activeRegistration(contestID, userID int64) bool {
-	for _, row := range r.registrations[contestID] {
-		if row.UserID == userID && row.Status == RegistrationActive {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(r.registrations[contestID], func(row ContestRegistration) bool { return row.UserID == userID })
 }
 
-func (r *memoryRepository) UpdateContest(ctx context.Context, id int64, input ContestUpdateInput) (ContestRecord, error) {
+func (r *memoryRepository) UpdateContest(_ context.Context, row ContestRecord) (ContestRecord, error) {
+	row.UpdatedAt = r.now()
+	r.contests[row.ID] = row
+	return row, nil
+}
+
+func (r *memoryRepository) SoftDeleteContest(ctx context.Context, id int64) (ContestRecord, error) {
 	row, err := r.GetContest(ctx, id)
 	if err != nil {
 		return ContestRecord{}, err
 	}
-	if input.Title != nil {
-		row.Title = *input.Title
-	}
-	if input.Description != nil {
-		row.Description = input.Description
-	}
-	if input.Visibility != nil {
-		row.Visibility = *input.Visibility
-	}
-	if input.Status != nil {
-		row.Status = *input.Status
-	}
-	if input.StartAt != nil {
-		row.StartAt = *input.StartAt
-	}
-	if input.EndAt != nil {
-		row.EndAt = *input.EndAt
-	}
-	if input.FreezeAt != nil {
-		row.FreezeAt = *input.FreezeAt
-	}
-	if input.InviteCode != nil {
-		row.InviteCodeHash = hashInviteCode(*input.InviteCode)
-	}
+	now := r.now()
+	row.DeletedAt = &now
 	r.contests[id] = row
 	return row, nil
 }
 
-func (r *memoryRepository) ArchiveContest(ctx context.Context, id int64) (ContestRecord, error) {
-	row, err := r.GetContest(ctx, id)
-	if err != nil {
-		return ContestRecord{}, err
-	}
-	row.Status = StatusArchived
-	r.contests[id] = row
-	return row, nil
-}
-
-func (r *memoryRepository) ReplaceContestProblems(ctx context.Context, contestID int64, problems []ContestProblem) error {
-	r.problems[contestID] = append([]ContestProblem(nil), problems...)
+func (r *memoryRepository) ReplaceContestProblems(_ context.Context, _ auth.Actor, contestID int64, problems []ContestProblem) error {
+	r.problems[contestID] = slices.Clone(problems)
 	return nil
 }
 
-func (r *memoryRepository) ListContestProblems(ctx context.Context, contestID int64) ([]ContestProblem, error) {
-	rows := append([]ContestProblem(nil), r.problems[contestID]...)
-	sort.Slice(rows, func(i, j int) bool { return rows[i].SortOrder < rows[j].SortOrder })
+func (r *memoryRepository) HasContestProblem(_ context.Context, contestID, problemID int64) (bool, error) {
+	return slices.ContainsFunc(r.problems[contestID], func(p ContestProblem) bool { return p.ProblemID == problemID }), nil
+}
+
+func (r *memoryRepository) ListContestProblems(_ context.Context, contestID int64) ([]ContestProblem, error) {
+	rows := slices.Clone(r.problems[contestID])
+	sort.Slice(rows, func(i, j int) bool { return rows[i].DisplayOrder < rows[j].DisplayOrder })
 	return rows, nil
 }
 
-func (r *memoryRepository) CreateRegistration(ctx context.Context, input ContestRegistration) (ContestRegistration, error) {
-	for _, row := range r.registrations[input.ContestID] {
-		if row.UserID == input.UserID {
-			return ContestRegistration{}, apperror.Conflict("contest.registration_exists", "contest registration already exists")
-		}
+func (r *memoryRepository) CreateRegistration(_ context.Context, input ContestRegistration) (ContestRegistration, error) {
+	if r.activeRegistration(input.ContestID, input.UserID) {
+		return ContestRegistration{}, apperror.Conflict("contest.registration_exists", "contest registration already exists")
 	}
-	input.ID = r.id()
-	input.Status = RegistrationActive
-	input.RegisteredAt = time.Now().UTC()
 	r.registrations[input.ContestID] = append(r.registrations[input.ContestID], input)
 	return input, nil
 }
 
-func (r *memoryRepository) GetRegistration(ctx context.Context, contestID, userID int64) (ContestRegistration, error) {
+func (r *memoryRepository) DeleteRegistration(_ context.Context, contestID, userID int64) error {
+	rows := r.registrations[contestID]
+	for i, row := range rows {
+		if row.UserID == userID {
+			r.registrations[contestID] = slices.Delete(rows, i, i+1)
+			return nil
+		}
+	}
+	return registrationNotFound()
+}
+
+func (r *memoryRepository) GetRegistration(_ context.Context, contestID, userID int64) (ContestRegistration, error) {
 	r.registrationReads++
 	for _, row := range r.registrations[contestID] {
 		if row.UserID == userID {
 			return row, nil
 		}
 	}
-	return ContestRegistration{}, apperror.NotFound("contest.registration_not_found", "contest registration not found")
+	return ContestRegistration{}, registrationNotFound()
 }
 
-func (r *memoryRepository) ListRegistrations(ctx context.Context, contestID int64) ([]ContestRegistration, error) {
-	return append([]ContestRegistration(nil), r.registrations[contestID]...), nil
+func (r *memoryRepository) ListContestParticipants(_ context.Context, contestID int64) ([]ContestRegistration, error) {
+	return slices.Clone(r.registrations[contestID]), nil
 }
 
-func (r *memoryRepository) ListScoreboardRegistrations(ctx context.Context, contestID int64, query scoreboardRowsQuery) ([]ContestRegistration, error) {
-	rows := append([]ContestRegistration(nil), r.registrations[contestID]...)
-	rows = filterActiveScoreboardRegistrations(rows)
+func (r *memoryRepository) ListScoreboardParticipants(_ context.Context, contestID int64, cursor scoreboardCursor, limit int32) ([]ContestRegistration, error) {
+	rows := slices.Clone(r.registrations[contestID])
 	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].AcceptedCount != rows[j].AcceptedCount {
-			return rows[i].AcceptedCount > rows[j].AcceptedCount
+		if rows[i].SolvedCount != rows[j].SolvedCount {
+			return rows[i].SolvedCount > rows[j].SolvedCount
 		}
 		if rows[i].PenaltyMinutes != rows[j].PenaltyMinutes {
 			return rows[i].PenaltyMinutes < rows[j].PenaltyMinutes
@@ -228,184 +200,146 @@ func (r *memoryRepository) ListScoreboardRegistrations(ctx context.Context, cont
 		}
 		return rows[i].UserID < rows[j].UserID
 	})
-	if query.HasCursor {
-		filtered := rows[:0]
-		for _, row := range rows {
-			if afterScoreboardRow(row, query) {
-				filtered = append(filtered, row)
+	if cursor.View == ScoreboardViewLive {
+		pos := int(cursor.RowsSeen) - 1
+		if pos < 0 || pos >= len(rows) {
+			return nil, invalidScoreboardCursor()
+		}
+		anchor := rows[pos]
+		first := pos
+		for first > 0 && rows[first-1].SolvedCount == anchor.SolvedCount && rows[first-1].PenaltyMinutes == anchor.PenaltyMinutes {
+			first--
+		}
+		if anchor.UserID != cursor.AfterUserID || anchor.DisplayName != cursor.AfterDisplayName || anchor.SolvedCount != cursor.AfterSolvedCount ||
+			anchor.PenaltyMinutes != cursor.AfterPenalty || first+1 != int(cursor.LastRank) {
+			return nil, invalidScoreboardCursor()
+		}
+	}
+	if cursor.ContestID != 0 {
+		rows = slices.DeleteFunc(rows, func(row ContestRegistration) bool {
+			if row.SolvedCount != cursor.AfterSolvedCount {
+				return row.SolvedCount > cursor.AfterSolvedCount
 			}
-		}
-		rows = filtered
+			if row.PenaltyMinutes != cursor.AfterPenalty {
+				return row.PenaltyMinutes < cursor.AfterPenalty
+			}
+			if row.DisplayName != cursor.AfterDisplayName {
+				return row.DisplayName < cursor.AfterDisplayName
+			}
+			return row.UserID <= cursor.AfterUserID
+		})
 	}
-	if query.PageSize > 0 && len(rows) > int(query.PageSize) {
-		rows = rows[:query.PageSize]
-	}
-	return rows, nil
+	return rows[:min(len(rows), int(limit))], nil
 }
 
-func filterActiveScoreboardRegistrations(rows []ContestRegistration) []ContestRegistration {
-	filtered := rows[:0]
-	for _, row := range rows {
-		if row.Status == RegistrationActive {
-			filtered = append(filtered, row)
-		}
-	}
-	return filtered
-}
-
-func afterScoreboardRow(row ContestRegistration, query scoreboardRowsQuery) bool {
-	if row.AcceptedCount != query.AfterAcceptedCount {
-		return row.AcceptedCount < query.AfterAcceptedCount
-	}
-	if row.PenaltyMinutes != query.AfterPenalty {
-		return row.PenaltyMinutes > query.AfterPenalty
-	}
-	if row.DisplayName != query.AfterDisplayName {
-		return row.DisplayName > query.AfterDisplayName
-	}
-	return row.UserID > query.AfterUserID
-}
-
-func (r *memoryRepository) ListProblemResults(ctx context.Context, contestID int64) ([]ContestProblemResult, error) {
-	return append([]ContestProblemResult(nil), r.results[contestID]...), nil
-}
-
-func (r *memoryRepository) ListProblemResultsForUsers(ctx context.Context, contestID int64, userIDs []int64) ([]ContestProblemResult, error) {
-	allowed := make(map[int64]struct{}, len(userIDs))
-	for _, userID := range userIDs {
-		allowed[userID] = struct{}{}
-	}
-	var rows []ContestProblemResult
-	for _, result := range r.results[contestID] {
-		if _, ok := allowed[result.UserID]; ok {
-			rows = append(rows, result)
-		}
-	}
-	return rows, nil
-}
-
-func (r *memoryRepository) ListTerminalSubmissions(ctx context.Context, contestID int64) ([]ContestSubmissionResult, error) {
-	return append([]ContestSubmissionResult(nil), r.submissions[contestID]...), nil
-}
-
-func (r *memoryRepository) UpsertProblemResult(ctx context.Context, result ContestProblemResult) (ContestProblemResult, error) {
-	rows := r.results[result.ContestID]
-	for i, row := range rows {
-		if row.UserID == result.UserID && row.ProblemID == result.ProblemID {
-			rows[i] = result
-			r.results[result.ContestID] = rows
-			r.refreshRegistrationScore(result.ContestID, result.UserID)
-			return result, nil
-		}
-	}
-	r.results[result.ContestID] = append(rows, result)
-	r.refreshRegistrationScore(result.ContestID, result.UserID)
-	return result, nil
-}
-
-func (r *memoryRepository) refreshRegistrationScore(contestID, userID int64) {
-	acceptedCount := int32(0)
-	penaltyMinutes := int32(0)
-	for _, result := range r.results[contestID] {
-		if result.UserID != userID || result.Status != CellAccepted {
+func (r *memoryRepository) ListEffectiveSubmissions(_ context.Context, contestID int64, userIDs []int64, before time.Time, cutoff *time.Time) ([]effectiveSubmission, error) {
+	latest := make(map[int64]testSubmission)
+	for _, sub := range r.submissions[contestID] {
+		if !slices.Contains(userIDs, sub.UserID) || !sub.SubmittedAt.Before(before) || cutoff != nil && sub.JudgedAt.After(*cutoff) ||
+			sub.Status != CellAccepted && sub.Status != CellAttempted {
 			continue
 		}
-		acceptedCount++
-		penaltyMinutes += result.PenaltyMinutes
-	}
-	for i := range r.registrations[contestID] {
-		if r.registrations[contestID][i].UserID != userID {
-			continue
+		if old, ok := latest[sub.ID]; !ok || !sub.JudgedAt.Before(old.JudgedAt) {
+			latest[sub.ID] = sub
 		}
-		r.registrations[contestID][i].AcceptedCount = acceptedCount
-		r.registrations[contestID][i].PenaltyMinutes = penaltyMinutes
-		contest := r.contests[contestID]
-		contest.ScoreRevision++
-		r.contests[contestID] = contest
-		return
 	}
+	out := make([]effectiveSubmission, 0, len(latest))
+	for _, sub := range latest {
+		out = append(out, effectiveSubmission{
+			ID: sub.ID, UserID: sub.UserID, ProblemID: sub.ProblemID,
+			SubmittedAt: sub.SubmittedAt, Accepted: sub.Status == CellAccepted,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].SubmittedAt.Equal(out[j].SubmittedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].SubmittedAt.Before(out[j].SubmittedAt)
+	})
+	return out, nil
 }
 
-func (r *memoryRepository) ListScoreSnapshotCandidates(ctx context.Context, now time.Time, limit int32) ([]ScoreSnapshotCandidate, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	var rows []ScoreSnapshotCandidate
-	for _, contest := range r.contests {
-		if contest.Status != StatusPublished && contest.Status != StatusRunning && contest.Status != StatusEnded {
-			continue
-		}
-		if !now.Before(contest.FreezeAt) && !r.hasSnapshot(contest.ID, ScoreboardViewFrozen) {
-			rows = append(rows, ScoreSnapshotCandidate{Contest: contest, View: ScoreboardViewFrozen})
-		}
-		if int32(len(rows)) >= limit {
-			break
-		}
-		if !now.Before(contest.EndAt) && r.finalSnapshotDue(contest.ID) {
-			rows = append(rows, ScoreSnapshotCandidate{Contest: contest, View: ScoreboardViewFinal})
-		}
-		if int32(len(rows)) >= limit {
-			break
-		}
-	}
-	return rows, nil
-}
-
-func (r *memoryRepository) CreateScoreSnapshot(ctx context.Context, snapshot ScoreboardSnapshot) (ScoreboardSnapshot, error) {
-	for _, existing := range r.snapshots[snapshot.ContestID] {
-		if existing.View == snapshot.View && existing.SourceRevision == snapshot.SourceRevision {
-			existing.Created = false
-			return existing, nil
-		}
-	}
-	snapshot.ID = r.id()
-	snapshot.Created = true
-	r.snapshots[snapshot.ContestID] = append(r.snapshots[snapshot.ContestID], snapshot)
-	return snapshot, nil
-}
-
-func (r *memoryRepository) LatestScoreSnapshot(ctx context.Context, contestID int64, view ScoreboardView) (ScoreboardSnapshot, error) {
-	rows := r.snapshots[contestID]
-	for i := len(rows) - 1; i >= 0; i-- {
-		if rows[i].View == view {
-			return rows[i], nil
-		}
-	}
-	return ScoreboardSnapshot{}, apperror.NotFound("contest.score_snapshot_not_found", "contest score snapshot not found")
-}
-
-func (r *memoryRepository) ScoreSnapshotPage(ctx context.Context, contestID int64, view ScoreboardView, afterOrdinal, limit int32) (scoreSnapshotPageResult, error) {
-	snapshot, err := r.LatestScoreSnapshot(ctx, contestID, view)
+func (r *memoryRepository) ListHiddenAttempts(ctx context.Context, contestID int64, userIDs []int64, freeze time.Time) ([]hiddenAttempts, error) {
+	visible, err := r.ListEffectiveSubmissions(ctx, contestID, userIDs, freeze, &freeze)
 	if err != nil {
-		return scoreSnapshotPageResult{}, err
+		return nil, err
 	}
-	rows := snapshot.Rows
-	start := int(afterOrdinal)
-	if start > len(rows) {
-		return scoreSnapshotPageResult{}, apperror.BadRequest("invalid_cursor", "scoreboard snapshot cursor is invalid")
+	counted := map[int64]bool{}
+	for _, sub := range visible {
+		counted[sub.ID] = true
 	}
-	end := start + int(limit)
-	if end > len(rows) {
-		end = len(rows)
-	}
-	pageRows := append([]ScoreboardRow(nil), rows[start:end]...)
-	return scoreSnapshotPageResult{Snapshot: snapshot, Rows: pageRows, HasMore: end < len(rows)}, nil
-}
-
-func (r *memoryRepository) hasSnapshot(contestID int64, view ScoreboardView) bool {
-	_, err := r.LatestScoreSnapshot(context.Background(), contestID, view)
-	return err == nil
-}
-
-func (r *memoryRepository) finalSnapshotDue(contestID int64) bool {
-	for _, submission := range r.submissions[contestID] {
-		if submission.Status == "queued" || submission.Status == "running" {
-			return false
+	counts := map[[2]int64]int32{}
+	for _, sub := range r.submissions[contestID] {
+		if !counted[sub.ID] && slices.Contains(userIDs, sub.UserID) {
+			counted[sub.ID] = true
+			counts[[2]int64{sub.UserID, sub.ProblemID}]++
 		}
 	}
-	snapshot, err := r.LatestScoreSnapshot(context.Background(), contestID, ScoreboardViewFinal)
-	if err != nil {
-		return true
+	out := make([]hiddenAttempts, 0, len(counts))
+	for key, count := range counts {
+		out = append(out, hiddenAttempts{UserID: key[0], ProblemID: key[1], Count: count})
 	}
-	return r.contests[contestID].ScoreRevision > snapshot.SourceRevision
+	return out, nil
+}
+
+func (r *memoryRepository) ReadScoreboard(_ context.Context, fn func(scoreboardReader) error) error {
+	return fn(r)
+}
+
+func (r *memoryRepository) WriteStandings(_ context.Context, fn func(standingsWriter) error) error {
+	return fn(r)
+}
+
+func (r *memoryRepository) ListContestsDueForStandings(_ context.Context, now time.Time, limit int32) ([]int64, error) {
+	var ids []int64
+	for id, c := range r.contests {
+		if c.Status != StatusPublished || c.DeletedAt != nil {
+			continue
+		}
+		if (!now.Before(c.FreezeAt) && c.FrozenStandingsPublishedAt == nil) || (!now.Before(c.EndAt) && c.StandingsFinalizedAt == nil && !r.pending(id)) {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids[:min(int(limit), len(ids))], nil
+}
+
+func (r *memoryRepository) PublishFrozenStandings(_ context.Context, contestID int64, rows []ScoreboardRow) error {
+	c := r.contests[contestID]
+	if c.FrozenStandingsPublishedAt != nil {
+		return apperror.Conflict("contest.frozen", "already frozen")
+	}
+	r.frozen[contestID] = rows
+	now := r.now()
+	c.FrozenStandingsPublishedAt = &now
+	r.contests[contestID] = c
+	return nil
+}
+
+func (r *memoryRepository) ListFrozenStandings(_ context.Context, contestID int64, after, limit int32) ([]ScoreboardRow, error) {
+	rows := make([]ScoreboardRow, 0, limit)
+	for _, row := range r.frozen[contestID] {
+		if row.displayOrder > after && len(rows) < int(limit) {
+			row.Cells = slices.Clone(row.Cells)
+			rows = append(rows, row)
+		}
+	}
+	return rows, nil
+}
+
+func (r *memoryRepository) pending(id int64) bool {
+	return slices.ContainsFunc(r.submissions[id], func(sub testSubmission) bool {
+		return sub.Status == "queued" || sub.Status == "running"
+	})
+}
+
+func (r *memoryRepository) FinalizeStandings(_ context.Context, id int64) (bool, error) {
+	c := r.contests[id]
+	if c.StandingsFinalizedAt != nil || r.pending(id) {
+		return false, nil
+	}
+	now := r.now()
+	c.StandingsFinalizedAt = &now
+	r.contests[id] = c
+	return true, nil
 }

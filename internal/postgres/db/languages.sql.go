@@ -12,53 +12,29 @@ import (
 )
 
 const countLanguages = `-- name: CountLanguages :one
-SELECT count(*)::bigint
-FROM languages
-WHERE ($1::boolean IS NULL OR enabled = $1::boolean)
-  AND (
-      $2::text IS NULL
-      OR engine = $2::text
-  )
+SELECT count(*) FROM languages
+WHERE $1::boolean IS NULL OR is_enabled = $1
 `
 
-type CountLanguagesParams struct {
-	Enabled pgtype.Bool `db:"enabled" json:"enabled"`
-	Engine  pgtype.Text `db:"engine" json:"engine"`
+func (q *Queries) CountLanguages(ctx context.Context, enabled pgtype.Bool) (int64, error) {
+	row := q.db.QueryRow(ctx, countLanguages, enabled)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
 }
 
-func (q *Queries) CountLanguages(ctx context.Context, arg CountLanguagesParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countLanguages, arg.Enabled, arg.Engine)
-	var column_1 int64
-	err := row.Scan(&column_1)
-	return column_1, err
-}
-
-const disableLanguagesNotListed = `-- name: DisableLanguagesNotListed :execrows
-UPDATE languages
-SET enabled = false,
-    updated_at = now()
-WHERE engine = $1
-  AND enabled
-  AND engine_language_id <> ALL($2::text[])
+const disableLanguagesNotListed = `-- name: DisableLanguagesNotListed :exec
+UPDATE languages SET is_enabled = false
+WHERE is_enabled AND slug <> ALL($1::text[])
 `
 
-type DisableLanguagesNotListedParams struct {
-	Engine string   `db:"engine" json:"engine"`
-	Slugs  []string `db:"slugs" json:"slugs"`
-}
-
-func (q *Queries) DisableLanguagesNotListed(ctx context.Context, arg DisableLanguagesNotListedParams) (int64, error) {
-	result, err := q.db.Exec(ctx, disableLanguagesNotListed, arg.Engine, arg.Slugs)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+func (q *Queries) DisableLanguagesNotListed(ctx context.Context, slugs []string) error {
+	_, err := q.db.Exec(ctx, disableLanguagesNotListed, slugs)
+	return err
 }
 
 const getLanguageByID = `-- name: GetLanguageByID :one
-SELECT id, engine, engine_language_id, name, default_time_limit_ms, default_memory_limit_kb, enabled, created_at, updated_at
-FROM languages
-WHERE id = $1
+SELECT id, slug, name, is_enabled, time_limit_ms, memory_limit_kb FROM languages WHERE id = $1
 `
 
 func (q *Queries) GetLanguageByID(ctx context.Context, id int64) (Language, error) {
@@ -66,44 +42,30 @@ func (q *Queries) GetLanguageByID(ctx context.Context, id int64) (Language, erro
 	var i Language
 	err := row.Scan(
 		&i.ID,
-		&i.Engine,
-		&i.EngineLanguageID,
+		&i.Slug,
 		&i.Name,
-		&i.DefaultTimeLimitMs,
-		&i.DefaultMemoryLimitKb,
-		&i.Enabled,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.IsEnabled,
+		&i.TimeLimitMs,
+		&i.MemoryLimitKb,
 	)
 	return i, err
 }
 
 const listLanguages = `-- name: ListLanguages :many
-SELECT id, engine, engine_language_id, name, default_time_limit_ms, default_memory_limit_kb, enabled, created_at, updated_at
-FROM languages
-WHERE ($1::boolean IS NULL OR enabled = $1::boolean)
-  AND (
-      $2::text IS NULL
-      OR engine = $2::text
-  )
-ORDER BY enabled DESC, name ASC, id ASC
-LIMIT $4 OFFSET $3
+SELECT id, slug, name, is_enabled, time_limit_ms, memory_limit_kb FROM languages
+WHERE $1::boolean IS NULL OR is_enabled = $1
+ORDER BY is_enabled DESC, name, id
+LIMIT $3 OFFSET $2
 `
 
 type ListLanguagesParams struct {
 	Enabled pgtype.Bool `db:"enabled" json:"enabled"`
-	Engine  pgtype.Text `db:"engine" json:"engine"`
 	Offset  int32       `db:"offset" json:"offset"`
 	Limit   int32       `db:"limit" json:"limit"`
 }
 
 func (q *Queries) ListLanguages(ctx context.Context, arg ListLanguagesParams) ([]Language, error) {
-	rows, err := q.db.Query(ctx, listLanguages,
-		arg.Enabled,
-		arg.Engine,
-		arg.Offset,
-		arg.Limit,
-	)
+	rows, err := q.db.Query(ctx, listLanguages, arg.Enabled, arg.Offset, arg.Limit)
 	if err != nil {
 		return nil, err
 	}
@@ -113,14 +75,11 @@ func (q *Queries) ListLanguages(ctx context.Context, arg ListLanguagesParams) ([
 		var i Language
 		if err := rows.Scan(
 			&i.ID,
-			&i.Engine,
-			&i.EngineLanguageID,
+			&i.Slug,
 			&i.Name,
-			&i.DefaultTimeLimitMs,
-			&i.DefaultMemoryLimitKb,
-			&i.Enabled,
-			&i.CreatedAt,
-			&i.UpdatedAt,
+			&i.IsEnabled,
+			&i.TimeLimitMs,
+			&i.MemoryLimitKb,
 		); err != nil {
 			return nil, err
 		}
@@ -132,94 +91,81 @@ func (q *Queries) ListLanguages(ctx context.Context, arg ListLanguagesParams) ([
 	return items, nil
 }
 
+const lockSubmissionLanguage = `-- name: LockSubmissionLanguage :one
+SELECT id, slug, name, is_enabled, time_limit_ms, memory_limit_kb FROM languages WHERE id = $1 FOR SHARE
+`
+
+func (q *Queries) LockSubmissionLanguage(ctx context.Context, id int64) (Language, error) {
+	row := q.db.QueryRow(ctx, lockSubmissionLanguage, id)
+	var i Language
+	err := row.Scan(
+		&i.ID,
+		&i.Slug,
+		&i.Name,
+		&i.IsEnabled,
+		&i.TimeLimitMs,
+		&i.MemoryLimitKb,
+	)
+	return i, err
+}
+
 const updateLanguageAdminFields = `-- name: UpdateLanguageAdminFields :one
 UPDATE languages
-SET enabled = coalesce($1, enabled),
-    default_time_limit_ms = coalesce($2, default_time_limit_ms),
-    default_memory_limit_kb = coalesce($3, default_memory_limit_kb),
-    updated_at = now()
+SET is_enabled = coalesce($1, is_enabled),
+    time_limit_ms = coalesce($2, time_limit_ms),
+    memory_limit_kb = coalesce($3, memory_limit_kb)
 WHERE id = $4
-RETURNING id, engine, engine_language_id, name, default_time_limit_ms, default_memory_limit_kb, enabled, created_at, updated_at
+RETURNING id, slug, name, is_enabled, time_limit_ms, memory_limit_kb
 `
 
 type UpdateLanguageAdminFieldsParams struct {
-	Enabled              pgtype.Bool `db:"enabled" json:"enabled"`
-	DefaultTimeLimitMs   pgtype.Int4 `db:"default_time_limit_ms" json:"default_time_limit_ms"`
-	DefaultMemoryLimitKb pgtype.Int4 `db:"default_memory_limit_kb" json:"default_memory_limit_kb"`
-	ID                   int64       `db:"id" json:"id"`
+	Enabled       pgtype.Bool `db:"enabled" json:"enabled"`
+	TimeLimitMs   pgtype.Int4 `db:"time_limit_ms" json:"time_limit_ms"`
+	MemoryLimitKb pgtype.Int4 `db:"memory_limit_kb" json:"memory_limit_kb"`
+	ID            int64       `db:"id" json:"id"`
 }
 
 func (q *Queries) UpdateLanguageAdminFields(ctx context.Context, arg UpdateLanguageAdminFieldsParams) (Language, error) {
 	row := q.db.QueryRow(ctx, updateLanguageAdminFields,
 		arg.Enabled,
-		arg.DefaultTimeLimitMs,
-		arg.DefaultMemoryLimitKb,
+		arg.TimeLimitMs,
+		arg.MemoryLimitKb,
 		arg.ID,
 	)
 	var i Language
 	err := row.Scan(
 		&i.ID,
-		&i.Engine,
-		&i.EngineLanguageID,
+		&i.Slug,
 		&i.Name,
-		&i.DefaultTimeLimitMs,
-		&i.DefaultMemoryLimitKb,
-		&i.Enabled,
-		&i.CreatedAt,
-		&i.UpdatedAt,
+		&i.IsEnabled,
+		&i.TimeLimitMs,
+		&i.MemoryLimitKb,
 	)
 	return i, err
 }
 
-const upsertCatalogLanguage = `-- name: UpsertCatalogLanguage :one
-
-INSERT INTO languages (
-    engine,
-    engine_language_id,
-    name,
-    default_time_limit_ms,
-    default_memory_limit_kb,
-    enabled
-) VALUES (
-    $1, $2, $3, $4, $5, true
-)
-ON CONFLICT (engine, engine_language_id) DO UPDATE
-SET name = EXCLUDED.name,
-    updated_at = now()
-RETURNING id, engine, engine_language_id, name, default_time_limit_ms, default_memory_limit_kb, enabled, created_at, updated_at
+const upsertCatalogLanguage = `-- name: UpsertCatalogLanguage :exec
+INSERT INTO languages (slug, name, time_limit_ms, memory_limit_kb)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (slug) DO UPDATE SET name = EXCLUDED.name
+WHERE languages.name IS DISTINCT FROM EXCLUDED.name
 `
 
 type UpsertCatalogLanguageParams struct {
-	Engine               string `db:"engine" json:"engine"`
-	EngineLanguageID     string `db:"engine_language_id" json:"engine_language_id"`
-	Name                 string `db:"name" json:"name"`
-	DefaultTimeLimitMs   int32  `db:"default_time_limit_ms" json:"default_time_limit_ms"`
-	DefaultMemoryLimitKb int32  `db:"default_memory_limit_kb" json:"default_memory_limit_kb"`
+	Slug          string `db:"slug" json:"slug"`
+	Name          string `db:"name" json:"name"`
+	TimeLimitMs   int32  `db:"time_limit_ms" json:"time_limit_ms"`
+	MemoryLimitKb int32  `db:"memory_limit_kb" json:"memory_limit_kb"`
 }
 
-// Owner: WP4 Submission/Language
-// Reconcile intentionally preserves enabled and the limits on existing rows:
-// the language directory owns identity and metadata, administrators own
-// enablement and limits.
-func (q *Queries) UpsertCatalogLanguage(ctx context.Context, arg UpsertCatalogLanguageParams) (Language, error) {
-	row := q.db.QueryRow(ctx, upsertCatalogLanguage,
-		arg.Engine,
-		arg.EngineLanguageID,
+// The directory owns the slug and name. Admin changes to limits and enablement
+// survive a resync, including when a removed slug reappears.
+func (q *Queries) UpsertCatalogLanguage(ctx context.Context, arg UpsertCatalogLanguageParams) error {
+	_, err := q.db.Exec(ctx, upsertCatalogLanguage,
+		arg.Slug,
 		arg.Name,
-		arg.DefaultTimeLimitMs,
-		arg.DefaultMemoryLimitKb,
+		arg.TimeLimitMs,
+		arg.MemoryLimitKb,
 	)
-	var i Language
-	err := row.Scan(
-		&i.ID,
-		&i.Engine,
-		&i.EngineLanguageID,
-		&i.Name,
-		&i.DefaultTimeLimitMs,
-		&i.DefaultMemoryLimitKb,
-		&i.Enabled,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+	return err
 }

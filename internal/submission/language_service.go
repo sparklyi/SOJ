@@ -52,6 +52,12 @@ func (s *LanguageService) UpdateLanguage(ctx context.Context, actor auth.Actor, 
 	if err := authorizeLanguageAdmin(actor); err != nil {
 		return LanguageRecord{}, err
 	}
+	if input.Enabled == nil && input.TimeLimitMS == nil && input.MemoryLimitKB == nil {
+		return LanguageRecord{}, apperror.BadRequest("language.empty_update", "at least one language field is required")
+	}
+	if (input.TimeLimitMS != nil && *input.TimeLimitMS <= 0) || (input.MemoryLimitKB != nil && *input.MemoryLimitKB <= 0) {
+		return LanguageRecord{}, apperror.BadRequest("language.invalid_limits", "language limits must be positive")
+	}
 	record, err := s.store.UpdateLanguage(ctx, id, input, actor.UserID)
 	if err == nil {
 		// 启用/停用会改变公开语言数，首页聚合跟着走。

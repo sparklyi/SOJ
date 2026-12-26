@@ -1,15 +1,11 @@
 package contest
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"testing"
-	"time"
 
 	"SOJ/internal/audit"
 	"SOJ/internal/auth"
@@ -17,49 +13,17 @@ import (
 	"SOJ/internal/postgres/db"
 
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestPostgresContestRoleWritesScopedAudit(t *testing.T) {
-	dsn := os.Getenv("SOJ_TEST_DATABASE_DSN")
-	if dsn == "" {
-		t.Skip("SOJ_TEST_DATABASE_DSN is not set")
-	}
 	ctx := t.Context()
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatalf("connect postgres: %v", err)
-	}
-	t.Cleanup(pool.Close)
-
-	base := (time.Now().UnixNano() & ((1 << 49) - 1)) * 8
-	actorID, targetID, contestID, unknownActorID := base+1, base+2, base+3, base+4
-	t.Cleanup(func() {
-		ctx := context.Background()
-		if _, err := pool.Exec(ctx, `DELETE FROM audit_events WHERE object_type = 'contest' AND object_id = $1`, contestID); err != nil {
-			t.Errorf("cleanup audit events: %v", err)
-		}
-		if _, err := pool.Exec(ctx, `DELETE FROM contests WHERE id = $1`, contestID); err != nil {
-			t.Errorf("cleanup contest: %v", err)
-		}
-		if _, err := pool.Exec(ctx, `DELETE FROM users WHERE id IN ($1, $2)`, actorID, targetID); err != nil {
-			t.Errorf("cleanup users: %v", err)
-		}
-	})
-	for _, id := range []int64{actorID, targetID} {
-		username := fmt.Sprintf("it-contest-audit-%d", id)
-		if _, err := pool.Exec(ctx, `INSERT INTO users (id, email, password_hash, username, status)
-			VALUES ($1, $2, 'hash', $3, 'active')`, id, username+"@example.test", username); err != nil {
-			t.Fatalf("seed contest role user: %v", err)
-		}
-	}
-	if _, err := pool.Exec(ctx, `INSERT INTO contests (id, owner_user_id, title, visibility, start_at, end_at, freeze_at)
-		VALUES ($1, $2, 'Contest role audit', 'private', now(), now() + interval '2 hours', now() + interval '1 hour')`, contestID, actorID); err != nil {
-		t.Fatalf("seed contest: %v", err)
-	}
+	pool := contestTestPool(t)
+	const actorID, targetID, contestID, unknownActorID int64 = 1, 2, 1, 99
+	contestExec(t, pool, `INSERT INTO contests(owner_user_id,title,visibility,start_at,end_at,freeze_at)
+		VALUES (1,'Contest role audit',1,now(),now()+interval '2 hours',now()+interval '1 hour')`)
 
 	roles := NewPostgresContestRoleStore(pool)
-	role := auth.RoleContestManager
+	role := auth.Role("contest_manager")
 	assignment, err := roles.GrantContestRole(ctx, contestID, targetID, role, actorID, "  assign manager  ")
 	if err != nil {
 		t.Fatalf("grant role: %v", err)
@@ -102,7 +66,7 @@ func TestPostgresContestRoleWritesScopedAudit(t *testing.T) {
 		t.Fatal("duplicate revoke unexpectedly succeeded")
 	}
 
-	admin := auth.Actor{UserID: actorID, Roles: []auth.Role{auth.RoleAdmin}, Permissions: authz.AllPermissions()}
+	admin := auth.Actor{UserID: actorID, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}
 	page, err := service.ListEvents(ctx, admin, filter)
 	if err != nil || page.Total != 2 || len(page.Items) != 2 {
 		t.Fatalf("contest audit = %+v, %v, want one grant and one revoke", page, err)
@@ -116,7 +80,7 @@ func TestPostgresContestRoleWritesScopedAudit(t *testing.T) {
 	} {
 		event := page.Items[i]
 		if event.Action != want.action || event.ObjectType != audit.ObjectContest ||
-			event.ObjectID == nil || *event.ObjectID != contestID ||
+			event.ObjectID != contestID ||
 			event.ActorUserID == nil || *event.ActorUserID != actorID || event.Reason != want.reason {
 			t.Fatalf("audit event %d = %+v, want %s on contest %d by actor %d (%q)", i, event, want.action, contestID, actorID, want.reason)
 		}
@@ -133,5 +97,79 @@ func TestPostgresContestRoleWritesScopedAudit(t *testing.T) {
 	page, err = service.ListEvents(ctx, admin, filter)
 	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Action != filter.Action {
 		t.Fatalf("grant-only audit = %+v, %v, want one grant", page, err)
+	}
+}
+
+func TestPostgresContestRolesRespectScopeAndMatrixChanges(t *testing.T) {
+	ctx := t.Context()
+	pool := contestTestPool(t)
+	contestExec(t, pool, `
+		INSERT INTO contests(owner_user_id,title,visibility,start_at,freeze_at,end_at)
+		SELECT 1, 'Draft ' || n, 1, now(),now()+interval '1 hour',now()+interval '2 hours' FROM generate_series(1,2) n;
+		INSERT INTO roles(code,display_name,scope) VALUES ('local_helper','Local helper',2);
+		INSERT INTO role_permissions(role_id,permission_code)
+		SELECT id,'contest.read' FROM roles WHERE code='local_helper';`)
+	service := postgresContestService(pool, nil)
+	owner := auth.Actor{UserID: 1}
+	viewer := auth.Actor{UserID: 2}
+	grant := ContestRoleGrantInput{UserID: 2, Role: "admin", Reason: "scope validation"}
+	if _, err := service.GrantContestRole(ctx, owner, 1, grant); codeOf(err) != "contest.role_invalid" {
+		t.Fatalf("assigned global role to contest: %v", err)
+	}
+	grant.Role = "local_helper"
+	assignment, err := service.GrantContestRole(ctx, owner, 1, grant)
+	if err != nil || assignment.GrantedByUserID == nil || *assignment.GrantedByUserID != owner.UserID {
+		t.Fatalf("custom assignment=%+v err=%v", assignment, err)
+	}
+	list, err := service.ListContestsByCursor(ctx, viewer, ListContestFilter{})
+	if err != nil || len(list.Items) != 1 || list.Items[0].ID != 1 || !slices.Equal(list.Items[0].CurrentUserRoles, []auth.Role{"local_helper"}) {
+		t.Fatalf("custom read role: count=%d err=%v", len(list.Items), err)
+	}
+	if !slices.Equal(list.Items[0].CurrentUserPermissions, []authz.Permission{authz.PermissionContestRead}) {
+		t.Fatalf("unexpected viewer permissions: %v", list.Items[0].CurrentUserPermissions)
+	}
+	for _, actor := range []auth.Actor{owner, {UserID: 3, Permissions: seededPermissions("admin")}} {
+		record, err := service.GetContest(ctx, actor, 1)
+		if err != nil || record.CurrentUserPermissions == nil || len(record.CurrentUserPermissions) != 0 || record.CurrentUserRoles == nil || len(record.CurrentUserRoles) != 0 {
+			t.Fatalf("synthesized owner/global permissions: %v %v err=%v", record.CurrentUserRoles, record.CurrentUserPermissions, err)
+		}
+	}
+	if _, err := service.ListContestRolePage(ctx, viewer, 1); codeOf(err) != "contest.not_allowed" {
+		t.Fatalf("reader could see assignment catalog: %v", err)
+	}
+	if err := service.AuthorizeContestRejudge(ctx, viewer, 1); codeOf(err) != "contest.not_allowed" {
+		t.Fatalf("unexpected judge: %v", err)
+	}
+	contestExec(t, pool, `INSERT INTO role_permissions(role_id,permission_code) SELECT id,'contest.judge' FROM roles WHERE code='local_helper'`)
+	if err := service.AuthorizeContestRejudge(ctx, viewer, 1); err != nil {
+		t.Fatalf("updated judge access: %v", err)
+	}
+	detail, err := service.GetContest(ctx, viewer, 1)
+	if err != nil || !slices.Equal(detail.CurrentUserPermissions, []authz.Permission{authz.PermissionContestJudge, authz.PermissionContestRead}) {
+		t.Fatalf("matrix change missing from detail: %v err=%v", detail.CurrentUserPermissions, err)
+	}
+	contestExec(t, pool, `INSERT INTO role_permissions(role_id,permission_code) SELECT id,'contest.manage' FROM roles WHERE code='local_helper'`)
+	catalog, err := service.ListContestRolePage(ctx, viewer, 1)
+	if err != nil || catalog.Total != 1 || len(catalog.Items) != 1 || len(catalog.AvailableRoles) != 4 || !slices.Contains(catalog.AvailableRoles, AvailableContestRole{Code: "local_helper", DisplayName: "Local helper"}) {
+		t.Fatalf("manager catalog without global permissions: %+v err=%v", catalog, err)
+	}
+	if err := service.AuthorizeContestRejudge(ctx, viewer, 2); codeOf(err) != "contest.not_allowed" {
+		t.Fatalf("cross-contest grant: %v", err)
+	}
+	contestExec(t, pool, `DELETE FROM role_permissions WHERE role_id=(SELECT id FROM roles WHERE code='local_helper') AND permission_code='contest.read'`)
+	page, err := service.ListContests(ctx, viewer, ListContestFilter{})
+	if err != nil || page.Total != 0 {
+		t.Fatalf("revoked read still visible: total=%d err=%v", page.Total, err)
+	}
+	contestExec(t, pool, `INSERT INTO role_permissions(role_id,permission_code) SELECT id,'contest.manage_all' FROM roles WHERE code='local_helper'`)
+	if _, err := service.roles.ListContestAccess(ctx, 1, viewer.UserID); err == nil {
+		t.Fatal("invalid global grant on scoped role did not fail closed")
+	}
+	if err := service.RevokeContestRole(ctx, owner, 1, 2, grant.Role, ContestRoleRevokeInput{Reason: "finished"}); err != nil {
+		t.Fatal(err)
+	}
+	access, err := service.roles.ListContestAccess(ctx, 1, viewer.UserID)
+	if err != nil || len(access.Roles) != 0 || len(access.Permissions) != 0 {
+		t.Fatalf("revoked access=%+v err=%v", access, err)
 	}
 }

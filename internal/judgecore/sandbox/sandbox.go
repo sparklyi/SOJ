@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -114,39 +115,54 @@ func (s *ProcessSandbox) Compile(ctx context.Context, workspace Workspace, profi
 	}
 	compileLimits := Limits{TimeLimit: 30 * time.Second, OutputLimitBytes: workspace.Limits.OutputLimitBytes}
 	output, err := runCommand(ctx, workspace.Dir, render(profile.Compile, workspace), "", compileLimits)
-	if err == nil {
-		return CompileResult{Verdict: judge.VerdictAccepted, Output: output.stdout + output.stderr}, nil
+	return compileResult(ctx, output, err)
+}
+
+func compileResult(ctx context.Context, output commandOutput, err error) (CompileResult, error) {
+	if ctx.Err() != nil {
+		return CompileResult{}, ctx.Err()
 	}
-	if errors.Is(err, errOutputLimit) {
-		return CompileResult{Verdict: judge.VerdictCompileError, Output: output.stdout + output.stderr, ErrorMessage: "compile output limit exceeded"}, nil
+	combined := output.stdout + output.stderr
+	switch {
+	case err == nil:
+		return CompileResult{Verdict: judge.VerdictAccepted, Output: combined}, nil
+	case errors.Is(err, errOutputLimit):
+		return CompileResult{Verdict: judge.VerdictCompileError, Output: combined, ErrorMessage: "compile output limit exceeded"}, nil
+	case errors.Is(err, context.DeadlineExceeded):
+		return CompileResult{Verdict: judge.VerdictSystemError, Output: combined, ErrorMessage: "compile timeout"}, nil
+	case output.exitCode == nil:
+		return CompileResult{}, err
+	default:
+		return CompileResult{Verdict: judge.VerdictCompileError, Output: combined, ErrorMessage: strings.TrimSpace(output.stderr)}, nil
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return CompileResult{Verdict: judge.VerdictSystemError, Output: output.stdout + output.stderr, ErrorMessage: "compile timeout"}, nil
-	}
-	return CompileResult{Verdict: judge.VerdictCompileError, Output: output.stdout + output.stderr, ErrorMessage: strings.TrimSpace(output.stderr)}, nil
 }
 
 func (s *ProcessSandbox) Run(ctx context.Context, workspace Workspace, profile language.Profile, request RunRequest) (RunResult, error) {
 	started := time.Now()
 	output, err := runCommand(ctx, workspace.Dir, render(profile.Run, workspace), request.Stdin, request.Limits)
-	elapsed := int(time.Since(started).Milliseconds())
-	result := RunResult{Verdict: judge.VerdictAccepted, Stdout: output.stdout, Stderr: output.stderr, TimeMS: elapsed, Signal: output.signal}
-	if err == nil {
-		return result, nil
+	return runResult(ctx, output, err, time.Since(started))
+}
+
+func runResult(ctx context.Context, output commandOutput, err error, elapsed time.Duration) (RunResult, error) {
+	if ctx.Err() != nil {
+		return RunResult{}, ctx.Err()
 	}
-	if errors.Is(err, errOutputLimit) {
+	result := RunResult{Verdict: judge.VerdictAccepted, Stdout: output.stdout, Stderr: output.stderr, TimeMS: int(elapsed.Milliseconds()), ExitCode: output.exitCode, Signal: output.signal}
+	switch {
+	case err == nil:
+		return result, nil
+	case errors.Is(err, errOutputLimit):
 		result.Verdict = judge.VerdictOutputLimit
 		result.ErrorMessage = "output limit exceeded"
-		return result, nil
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	case errors.Is(err, context.DeadlineExceeded):
 		result.Verdict = judge.VerdictTimeLimit
 		result.ErrorMessage = "time limit exceeded"
-		return result, nil
+	case output.exitCode == nil:
+		return RunResult{}, err
+	default:
+		result.Verdict = judge.VerdictRuntimeError
+		result.ErrorMessage = strings.TrimSpace(output.stderr)
 	}
-	result.Verdict = judge.VerdictRuntimeError
-	result.ErrorMessage = strings.TrimSpace(output.stderr)
-	result.ExitCode = output.exitCode
 	return result, nil
 }
 
@@ -197,19 +213,18 @@ func runCommand(parent context.Context, dir string, args []string, stdin string,
 		ctx, cancel = context.WithTimeout(parent, limits.TimeLimit)
 	}
 	defer cancel()
-	cmdArgs := resourceWrappedArgs(args)
-	cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
+	// Execute the profile argv directly. An intermediate shell would turn
+	// failures to start the executable into ordinary exits (126 or 127).
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(stdin)
-	limiter := &outputLimiter{limit: outputLimit(limits.OutputLimitBytes)}
-	var stdout, stderr limitedBuffer
-	stdout.limiter = limiter
-	stderr.limiter = limiter
+	limiter := &outputLimiter{remaining: outputLimit(limits.OutputLimitBytes)}
+	stdout, stderr := limitedBuffer{limiter: limiter}, limitedBuffer{limiter: limiter}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	output := commandOutput{stdout: stdout.String(), stderr: stderr.String()}
-	if exitErr := new(exec.ExitError); errors.As(err, &exitErr) {
+	output := commandOutput{stdout: stdout.buf.String(), stderr: stderr.buf.String()}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 		code := int32(exitErr.ExitCode())
 		output.exitCode = &code
 		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
@@ -228,35 +243,31 @@ func runCommand(parent context.Context, dir string, args []string, stdin string,
 	return output, err
 }
 
+// os/exec copies stdout and stderr concurrently against one shared budget.
 type outputLimiter struct {
-	limit    int64
-	written  int64
-	exceeded bool
+	mu        sync.Mutex
+	remaining int64
+	exceeded  bool
 }
 
 type limitedBuffer struct {
-	bytes.Buffer
+	// Embedding bytes.Buffer would let io.Copy bypass Write via ReadFrom.
+	buf     bytes.Buffer
 	limiter *outputLimiter
 }
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.limiter == nil || b.limiter.limit <= 0 {
-		return b.Buffer.Write(p)
-	}
-	remaining := b.limiter.limit - b.limiter.written
-	if remaining <= 0 {
-		b.limiter.exceeded = true
-		return 0, errOutputLimit
-	}
-	if int64(len(p)) > remaining {
-		n, _ := b.Buffer.Write(p[:remaining])
-		b.limiter.written += int64(n)
-		b.limiter.exceeded = true
+	l := b.limiter
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if int64(len(p)) > l.remaining {
+		n, _ := b.buf.Write(p[:l.remaining])
+		l.remaining = 0
+		l.exceeded = true
 		return n, errOutputLimit
 	}
-	n, err := b.Buffer.Write(p)
-	b.limiter.written += int64(n)
-	return n, err
+	l.remaining -= int64(len(p))
+	return b.buf.Write(p)
 }
 
 func outputLimit(limit int64) int64 {
@@ -271,20 +282,6 @@ func outputSizeExceeded(output commandOutput, limit int64) bool {
 		return false
 	}
 	return int64(len(output.stdout)+len(output.stderr)) >= limit
-}
-
-// resourceWrappedArgs runs the command through `sh -c 'exec "$@"'` so a profile
-// can keep shell syntax while the sandbox still ends up exec'ing the real
-// binary, which is what makes the run timeout and its signal report accurate.
-//
-// Memory is deliberately not bounded here, and `ulimit -v` is not the missing
-// piece: the process backend only runs in dev/test environments (see
-// SelectBackend), macOS sh rejects `ulimit -v`, and the docker backend enforces
-// memory at the container level.
-func resourceWrappedArgs(args []string) []string {
-	wrapped := make([]string, 0, 4+len(args))
-	wrapped = append(wrapped, "sh", "-c", `exec "$@"`, "soj-command")
-	return append(wrapped, args...)
 }
 
 func render(args []string, workspace Workspace) []string {

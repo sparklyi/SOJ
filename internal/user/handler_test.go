@@ -7,22 +7,22 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"SOJ/internal/apperror"
 	"SOJ/internal/auth"
+	"SOJ/internal/authz"
 	"SOJ/internal/httpapi"
 
 	"github.com/gin-gonic/gin"
 )
 
 type fakeService struct {
-	register               func(context.Context, auth.Actor, RegisterInput) (AuthSession, error)
-	login                  func(context.Context, auth.Actor, LoginInput) (AuthSession, error)
-	refresh                func(context.Context, auth.Actor, RefreshInput) (AuthSession, error)
-	logout                 func(context.Context, auth.Actor, LogoutInput) error
+	register               func(context.Context, auth.Actor, RegisterInput) (AuthResponse, error)
+	login                  func(context.Context, auth.Actor, LoginInput) (AuthResponse, error)
 	me                     func(context.Context, auth.Actor) (User, error)
 	listUsers              func(context.Context, auth.Actor, ListUsersInput) (UserList, error)
 	listUsersByCursor      func(context.Context, auth.Actor, ListUsersInput) (UserCursorPage, error)
@@ -33,26 +33,12 @@ type fakeService struct {
 	replaceRolePermissions func(context.Context, auth.Actor, string, ReplaceRolePermissionsInput) (RolePermissionView, error)
 }
 
-func (f fakeService) Register(ctx context.Context, actor auth.Actor, input RegisterInput) (AuthSession, error) {
+func (f fakeService) Register(ctx context.Context, actor auth.Actor, input RegisterInput) (AuthResponse, error) {
 	return f.register(ctx, actor, input)
 }
 
-func (f fakeService) Login(ctx context.Context, actor auth.Actor, input LoginInput) (AuthSession, error) {
+func (f fakeService) Login(ctx context.Context, actor auth.Actor, input LoginInput) (AuthResponse, error) {
 	return f.login(ctx, actor, input)
-}
-
-func (f fakeService) Refresh(ctx context.Context, actor auth.Actor, input RefreshInput) (AuthSession, error) {
-	if f.refresh == nil {
-		return AuthSession{}, errors.New("not implemented")
-	}
-	return f.refresh(ctx, actor, input)
-}
-
-func (f fakeService) Logout(ctx context.Context, actor auth.Actor, input LogoutInput) error {
-	if f.logout == nil {
-		return errors.New("not implemented")
-	}
-	return f.logout(ctx, actor, input)
 }
 
 func (f fakeService) Me(ctx context.Context, actor auth.Actor) (User, error) {
@@ -123,8 +109,8 @@ func TestHandlerRegisterRejectsBadJSON(t *testing.T) {
 
 func TestHandlerRegisterMapsConflict(t *testing.T) {
 	router := testRouter(fakeService{
-		register: func(context.Context, auth.Actor, RegisterInput) (AuthSession, error) {
-			return AuthSession{}, apperror.Conflict("user.email_conflict", "email already exists")
+		register: func(context.Context, auth.Actor, RegisterInput) (AuthResponse, error) {
+			return AuthResponse{}, apperror.Conflict("user.email_conflict", "email already exists")
 		},
 	})
 
@@ -144,8 +130,8 @@ func TestHandlerRegisterMapsConflict(t *testing.T) {
 
 func TestHandlerLoginMapsUnauthorized(t *testing.T) {
 	router := testRouter(fakeService{
-		login: func(context.Context, auth.Actor, LoginInput) (AuthSession, error) {
-			return AuthSession{}, apperror.Unauthorized("auth.invalid_credentials", "invalid credentials")
+		login: func(context.Context, auth.Actor, LoginInput) (AuthResponse, error) {
+			return AuthResponse{}, apperror.Unauthorized("auth.invalid_credentials", "invalid credentials")
 		},
 	})
 
@@ -188,39 +174,41 @@ func TestHandlerMeSuccess(t *testing.T) {
 	}
 }
 
-func TestHandlerRefreshSuccess(t *testing.T) {
+func TestAuthenticationRoutesReturnAccessOnly(t *testing.T) {
+	result := AuthResponse{User: User{ID: 7}, AccessToken: "test", ExpiresIn: 60}
 	router := testRouter(fakeService{
-		refresh: func(context.Context, auth.Actor, RefreshInput) (AuthSession, error) {
-			return AuthSession{AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 60}, nil
-		},
+		register: func(context.Context, auth.Actor, RegisterInput) (AuthResponse, error) { return result, nil },
+		login:    func(context.Context, auth.Actor, LoginInput) (AuthResponse, error) { return result, nil },
 	})
-
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/auth/refresh", jsonBody(RefreshInput{RefreshToken: "old-refresh"}))
-	req.Header.Set("Content-Type", "application/json")
-	router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d body=%s", rec.Code, http.StatusOK, rec.Body.String())
-	}
-}
-
-func TestHandlerLogoutSuccessNoContent(t *testing.T) {
-	router := testRouter(fakeService{
-		logout: func(context.Context, auth.Actor, LogoutInput) error {
-			return nil
-		},
-	})
-
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
-	router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want %d", rec.Code, http.StatusNoContent)
-	}
-	if rec.Body.Len() != 0 {
-		t.Fatalf("body = %q, want empty", rec.Body.String())
+	for path, status := range map[string]int{
+		"/auth/register": http.StatusCreated, "/auth/login": http.StatusOK,
+		"/auth/refresh": http.StatusNotFound, "/auth/logout": http.StatusNotFound,
+	} {
+		t.Run(path, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			input := RegisterInput{Email: "  user@example.test ", Username: "test", Password: t.Name()}
+			req := httptest.NewRequest(http.MethodPost, path, jsonBody(input))
+			req.Header.Set("Content-Type", "application/json")
+			router.ServeHTTP(rec, req)
+			if rec.Code != status {
+				t.Fatalf("status %d, want %d", rec.Code, status)
+			}
+			if status == http.StatusNotFound {
+				return
+			}
+			var body struct {
+				Data map[string]json.RawMessage `json:"data"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if len(body.Data) != 3 || body.Data["user"] == nil || string(body.Data["expires_in"]) != "60" || string(body.Data["access_token"]) != `"test"` {
+				t.Fatal("incorrect access response")
+			}
+			if strings.Contains(string(body.Data["user"]), "avatar") || strings.Contains(string(body.Data["user"]), "password") {
+				t.Fatal("private or removed user field leaked")
+			}
+		})
 	}
 }
 
@@ -269,6 +257,82 @@ func TestHandlerListUsersByCursorUsesSeekPagination(t *testing.T) {
 	}
 }
 
+type catalogStore struct {
+	RolePermissionStore
+	roles []RolePermissionView
+	err   error
+	calls int
+}
+
+func (s *catalogStore) ListRoles(context.Context) ([]RolePermissionView, error) {
+	s.calls++
+	return s.roles, s.err
+}
+
+func TestHandlerUserListAvailableRoles(t *testing.T) {
+	roles := []RolePermissionView{
+		{Code: "zone_admin", DisplayName: "Zone admin", Scope: "global", Locked: true, Permissions: []string{"audit.read"}},
+		{Code: "staff", DisplayName: "Contest staff", Scope: "contest"},
+		{Code: "editor", DisplayName: "Editor", Scope: "global"},
+	}
+	grant := []auth.Permission{authz.PermissionUserManage, authz.PermissionRoleGrant}
+	for _, tc := range []struct {
+		name        string
+		permissions []auth.Permission
+		roles       []RolePermissionView
+		err         error
+		status      int
+		calls       int
+		want        []map[string]string
+	}{
+		{
+			name: "grant without matrix access", permissions: grant, roles: roles, status: http.StatusOK, calls: 1,
+			want: []map[string]string{
+				{"code": "editor", "display_name": "Editor"},
+				{"code": "zone_admin", "display_name": "Zone admin"},
+			},
+		},
+		{
+			name: "no global roles", permissions: grant, roles: roles[1:2],
+			status: http.StatusOK, calls: 1, want: []map[string]string{},
+		},
+		{
+			name: "no grant", permissions: []auth.Permission{authz.PermissionUserManage, authz.PermissionRoleRevoke, authz.PermissionRolePermissionManage},
+			status: http.StatusOK, want: []map[string]string{},
+		},
+		{
+			name: "no user management", permissions: []auth.Permission{authz.PermissionRoleGrant}, status: http.StatusForbidden,
+		},
+		{
+			name: "catalog error", permissions: grant, err: errors.New("role lookup failed"), status: http.StatusInternalServerError, calls: 1,
+		},
+	} {
+		for _, path := range []string{"/admin/users", "/admin/users/cursor"} {
+			t.Run(tc.name+path, func(t *testing.T) {
+				store := &catalogStore{roles: tc.roles, err: tc.err}
+				service := NewService(&memoryRepo{}, nil, WithRolePermissionStore(store))
+				router := testRouterWithActor(service, auth.Actor{UserID: 42, Permissions: tc.permissions})
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+				if rec.Code != tc.status || store.calls != tc.calls {
+					t.Fatalf("status = %d, ListRoles calls = %d, want %d and %d", rec.Code, store.calls, tc.status, tc.calls)
+				}
+				var body struct {
+					Data struct {
+						AvailableRoles []map[string]string `json:"available_roles"`
+					} `json:"data"`
+				}
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(body.Data.AvailableRoles, tc.want) {
+					t.Fatalf("available_roles = %#v, want %#v", body.Data.AvailableRoles, tc.want)
+				}
+			})
+		}
+	}
+}
+
 func TestHandlerUpdateUserSuccess(t *testing.T) {
 	router := testRouter(fakeService{
 		updateUser: func(_ context.Context, _ auth.Actor, id int64, input UpdateUserInput) (User, error) {
@@ -299,7 +363,7 @@ func TestHandlerGrantRoleSuccess(t *testing.T) {
 		grantRole: func(_ context.Context, _ auth.Actor, id int64, input GrantRoleInput) (RoleAssignment, error) {
 			gotID = id
 			gotInput = input
-			return RoleAssignment{ID: 9, UserID: id, Role: auth.RoleAuthor}, nil
+			return RoleAssignment{ID: 9, UserID: id, Role: "author"}, nil
 		},
 	})
 
@@ -342,11 +406,15 @@ func TestHandlerRevokeRoleSuccess(t *testing.T) {
 }
 
 func testRouter(service HandlerService) *gin.Engine {
+	return testRouterWithActor(service, auth.Actor{UserID: 42, Roles: []auth.Role{auth.RoleUser}})
+}
+
+func testRouterWithActor(service HandlerService, actor auth.Actor) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.Use(httpapi.RequestID())
 	router.Use(func(c *gin.Context) {
-		c.Set(ActorContextKey, auth.Actor{UserID: 42, Role: auth.RoleUser, DeviceID: "device-1"})
+		c.Set(ActorContextKey, actor)
 		c.Next()
 	})
 	NewModule(service).RegisterRoutes(&router.RouterGroup)

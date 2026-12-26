@@ -11,179 +11,119 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const cancelPendingJudgeTaskForRejudge = `-- name: CancelPendingJudgeTaskForRejudge :one
-UPDATE judge_tasks
-SET status = 'done',
-    stream_id = NULL,
-    last_error = $1,
-    updated_at = now()
-WHERE id = $2
-  AND status = 'pending'
-RETURNING id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
+const cancelPendingRejudgeAttempts = `-- name: CancelPendingRejudgeAttempts :exec
+UPDATE judge_attempts
+SET status = CASE WHEN dispatched_at IS NOT NULL THEN 2 WHEN status = 1 THEN 1 ELSE 5 END,
+    finished_at = CASE WHEN status = 0 AND dispatched_at IS NULL THEN statement_timestamp() END,
+    retry_at = NULL, error_message = NULL, updated_at = statement_timestamp()
+WHERE rejudge_batch_id = $1 AND (status = 0 OR (status = 1 AND retry_at IS NOT NULL))
 `
 
-type CancelPendingJudgeTaskForRejudgeParams struct {
-	LastError pgtype.Text `db:"last_error" json:"last_error"`
-	ID        int64       `db:"id" json:"id"`
+// An unconfirmed dispatch may have reached the agent. Disarm its retry
+// without dropping the result. Previously delivered work can also be queued
+// after a timeout, and must not be published again after cancellation.
+func (q *Queries) CancelPendingRejudgeAttempts(ctx context.Context, rejudgeBatchID pgtype.Int8) error {
+	_, err := q.db.Exec(ctx, cancelPendingRejudgeAttempts, rejudgeBatchID)
+	return err
 }
 
-func (q *Queries) CancelPendingJudgeTaskForRejudge(ctx context.Context, arg CancelPendingJudgeTaskForRejudgeParams) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, cancelPendingJudgeTaskForRejudge, arg.LastError, arg.ID)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
-}
-
-const cancelQueuedRejudgeBatchItems = `-- name: CancelQueuedRejudgeBatchItems :many
-UPDATE rejudge_batch_items
-SET status = 'canceled',
-    error_message = $1,
-    finished_at = coalesce(finished_at, now()),
-    updated_at = now()
-WHERE batch_id = $2
-  AND status = 'queued'
-RETURNING id, batch_id, submission_id, task_id, attempt_id, status, error_message, started_at, finished_at, created_at, updated_at
-`
-
-type CancelQueuedRejudgeBatchItemsParams struct {
-	ErrorMessage pgtype.Text `db:"error_message" json:"error_message"`
-	BatchID      int64       `db:"batch_id" json:"batch_id"`
-}
-
-func (q *Queries) CancelQueuedRejudgeBatchItems(ctx context.Context, arg CancelQueuedRejudgeBatchItemsParams) ([]RejudgeBatchItem, error) {
-	rows, err := q.db.Query(ctx, cancelQueuedRejudgeBatchItems, arg.ErrorMessage, arg.BatchID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []RejudgeBatchItem
-	for rows.Next() {
-		var i RejudgeBatchItem
-		if err := rows.Scan(
-			&i.ID,
-			&i.BatchID,
-			&i.SubmissionID,
-			&i.TaskID,
-			&i.AttemptID,
-			&i.Status,
-			&i.ErrorMessage,
-			&i.StartedAt,
-			&i.FinishedAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const cancelRejudgeBatch = `-- name: CancelRejudgeBatch :one
-UPDATE rejudge_batches
-SET status = 'canceled',
-    canceled_count = $1,
-    error_message = $2,
-    finished_at = coalesce($3, finished_at, now()),
-    updated_at = now()
-WHERE id = $4
-  AND status IN ('queued', 'running')
-RETURNING id, problem_id, contest_id, requested_by, status, reason, filters, total_count, completed_count, failed_count, canceled_count, error_message, started_at, finished_at, created_at, updated_at
+const cancelRejudgeBatch = `-- name: CancelRejudgeBatch :execrows
+UPDATE rejudge_batches b
+SET canceled_by_user_id = $1, cancel_reason = $2,
+    canceled_at = statement_timestamp()
+WHERE b.id = $3 AND b.canceled_at IS NULL
+  AND EXISTS (SELECT 1 FROM judge_attempts a WHERE a.rejudge_batch_id = b.id AND a.finished_at IS NULL)
 `
 
 type CancelRejudgeBatchParams struct {
-	CanceledCount int32              `db:"canceled_count" json:"canceled_count"`
-	ErrorMessage  pgtype.Text        `db:"error_message" json:"error_message"`
-	FinishedAt    pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
-	ID            int64              `db:"id" json:"id"`
+	CanceledByUserID pgtype.Int8 `db:"canceled_by_user_id" json:"canceled_by_user_id"`
+	CancelReason     pgtype.Text `db:"cancel_reason" json:"cancel_reason"`
+	ID               int64       `db:"id" json:"id"`
 }
 
-func (q *Queries) CancelRejudgeBatch(ctx context.Context, arg CancelRejudgeBatchParams) (RejudgeBatch, error) {
-	row := q.db.QueryRow(ctx, cancelRejudgeBatch,
-		arg.CanceledCount,
-		arg.ErrorMessage,
-		arg.FinishedAt,
-		arg.ID,
-	)
-	var i RejudgeBatch
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.ContestID,
-		&i.RequestedBy,
-		&i.Status,
-		&i.Reason,
-		&i.Filters,
-		&i.TotalCount,
-		&i.CompletedCount,
-		&i.FailedCount,
-		&i.CanceledCount,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+func (q *Queries) CancelRejudgeBatch(ctx context.Context, arg CancelRejudgeBatchParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelRejudgeBatch, arg.CanceledByUserID, arg.CancelReason, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-const claimPendingJudgeTasks = `-- name: ClaimPendingJudgeTasks :many
-WITH claimed AS (
-    SELECT id
-    FROM judge_tasks
-    WHERE status = 'pending'
-      AND next_run_at <= now()
-      AND submission_id IS NOT NULL
-    ORDER BY next_run_at, id
+const claimPendingJudgeAttempts = `-- name: ClaimPendingJudgeAttempts :many
+WITH pending AS (
+    SELECT a.id, coalesce(a.retry_at, a.created_at) AS due_at
+    FROM judge_attempts a
+    WHERE ((a.status = 0 AND coalesce(a.retry_at, a.created_at) <= statement_timestamp())
+           OR (a.status = 1 AND a.retry_at <= statement_timestamp()))
+      AND NOT EXISTS (
+          SELECT 1 FROM rejudge_batches b WHERE b.id = a.rejudge_batch_id AND b.canceled_at IS NOT NULL
+      )
+    ORDER BY coalesce(a.retry_at, a.created_at), a.id
     LIMIT $1
     FOR UPDATE SKIP LOCKED
+), claimed AS (
+    UPDATE judge_attempts a
+    SET status = 1, retry_at = NULL, updated_at = statement_timestamp()
+    FROM pending p
+    WHERE a.id = p.id
+    RETURNING a.id, a.submission_id, a.retry_count, a.test_case_set_id, a.time_limit_ms,
+              a.memory_limit_kb, a.created_at
 )
-UPDATE judge_tasks
-SET status = 'dispatching',
-    updated_at = now()
-FROM claimed
-WHERE judge_tasks.id = claimed.id
-  AND judge_tasks.status = 'pending'
-RETURNING judge_tasks.id, judge_tasks.submission_id, judge_tasks.stream_id, judge_tasks.status, judge_tasks.attempts, judge_tasks.next_run_at, judge_tasks.last_error, judge_tasks.created_at, judge_tasks.updated_at, judge_tasks.run_id
+SELECT a.id, a.submission_id, a.retry_count, a.created_at, s.source_code, l.slug,
+       l.time_limit_ms AS language_time_ms, l.memory_limit_kb AS language_memory_kb,
+       a.test_case_set_id, a.time_limit_ms, a.memory_limit_kb,
+       t.checksum_sha256, t.storage_key, t.case_count
+FROM claimed a
+JOIN pending p ON p.id = a.id
+JOIN submissions s ON s.id = a.submission_id
+JOIN languages l ON l.id = s.language_id
+JOIN test_case_sets t ON t.id = a.test_case_set_id
+ORDER BY p.due_at, a.id
 `
 
-// Submission tasks only. Runs are claimed by ClaimPendingRunTasks so they can
-// be published to their own stream: playground traffic must not sit in front of
-// formal submissions.
-func (q *Queries) ClaimPendingJudgeTasks(ctx context.Context, limit int32) ([]JudgeTask, error) {
-	rows, err := q.db.Query(ctx, claimPendingJudgeTasks, limit)
+type ClaimPendingJudgeAttemptsRow struct {
+	ID               int64              `db:"id" json:"id"`
+	SubmissionID     int64              `db:"submission_id" json:"submission_id"`
+	RetryCount       int16              `db:"retry_count" json:"retry_count"`
+	CreatedAt        pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	SourceCode       string             `db:"source_code" json:"source_code"`
+	Slug             string             `db:"slug" json:"slug"`
+	LanguageTimeMs   int32              `db:"language_time_ms" json:"language_time_ms"`
+	LanguageMemoryKb int32              `db:"language_memory_kb" json:"language_memory_kb"`
+	TestCaseSetID    int64              `db:"test_case_set_id" json:"test_case_set_id"`
+	TimeLimitMs      int32              `db:"time_limit_ms" json:"time_limit_ms"`
+	MemoryLimitKb    int32              `db:"memory_limit_kb" json:"memory_limit_kb"`
+	ChecksumSha256   string             `db:"checksum_sha256" json:"checksum_sha256"`
+	StorageKey       string             `db:"storage_key" json:"storage_key"`
+	CaseCount        int32              `db:"case_count" json:"case_count"`
+}
+
+// Claim, change state and fetch the immutable request in one statement. Only
+// the worker dispatch path reads source. The queue publish happens afterwards.
+func (q *Queries) ClaimPendingJudgeAttempts(ctx context.Context, limit int32) ([]ClaimPendingJudgeAttemptsRow, error) {
+	rows, err := q.db.Query(ctx, claimPendingJudgeAttempts, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []JudgeTask
+	var items []ClaimPendingJudgeAttemptsRow
 	for rows.Next() {
-		var i JudgeTask
+		var i ClaimPendingJudgeAttemptsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.SubmissionID,
-			&i.StreamID,
-			&i.Status,
-			&i.Attempts,
-			&i.NextRunAt,
-			&i.LastError,
+			&i.RetryCount,
 			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.RunID,
+			&i.SourceCode,
+			&i.Slug,
+			&i.LanguageTimeMs,
+			&i.LanguageMemoryKb,
+			&i.TestCaseSetID,
+			&i.TimeLimitMs,
+			&i.MemoryLimitKb,
+			&i.ChecksumSha256,
+			&i.StorageKey,
+			&i.CaseCount,
 		); err != nil {
 			return nil, err
 		}
@@ -195,1753 +135,329 @@ func (q *Queries) ClaimPendingJudgeTasks(ctx context.Context, limit int32) ([]Ju
 	return items, nil
 }
 
-const claimPendingRunTasks = `-- name: ClaimPendingRunTasks :many
-WITH claimed AS (
-    SELECT id
-    FROM judge_tasks
-    WHERE status = 'pending'
-      AND next_run_at <= now()
-      AND run_id IS NOT NULL
-    ORDER BY next_run_at, id
-    LIMIT $1
-    FOR UPDATE SKIP LOCKED
+const clearRejudgeStandingsFinalization = `-- name: ClearRejudgeStandingsFinalization :exec
+UPDATE contests SET standings_finalized_at = NULL
+WHERE id = $1 AND standings_finalized_at IS NOT NULL
+`
+
+func (q *Queries) ClearRejudgeStandingsFinalization(ctx context.Context, id int64) error {
+	_, err := q.db.Exec(ctx, clearRejudgeStandingsFinalization, id)
+	return err
+}
+
+const createInitialJudgeAttempt = `-- name: CreateInitialJudgeAttempt :one
+INSERT INTO judge_attempts (
+    submission_id, problem_id, test_case_set_id, time_limit_ms, memory_limit_kb, created_at, updated_at
 )
-UPDATE judge_tasks
-SET status = 'dispatching',
-    updated_at = now()
-FROM claimed
-WHERE judge_tasks.id = claimed.id
-  AND judge_tasks.status = 'pending'
-RETURNING judge_tasks.id, judge_tasks.submission_id, judge_tasks.stream_id, judge_tasks.status, judge_tasks.attempts, judge_tasks.next_run_at, judge_tasks.last_error, judge_tasks.created_at, judge_tasks.updated_at, judge_tasks.run_id
+SELECT $1, t.problem_id, t.id, $2, $3,
+       $4::timestamptz, $4::timestamptz
+FROM test_case_sets t
+WHERE t.problem_id = $5 AND t.is_current AND t.case_count > 0
+RETURNING id
 `
 
-func (q *Queries) ClaimPendingRunTasks(ctx context.Context, limit int32) ([]JudgeTask, error) {
-	rows, err := q.db.Query(ctx, claimPendingRunTasks, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []JudgeTask
-	for rows.Next() {
-		var i JudgeTask
-		if err := rows.Scan(
-			&i.ID,
-			&i.SubmissionID,
-			&i.StreamID,
-			&i.Status,
-			&i.Attempts,
-			&i.NextRunAt,
-			&i.LastError,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.RunID,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+type CreateInitialJudgeAttemptParams struct {
+	SubmissionID  int64              `db:"submission_id" json:"submission_id"`
+	TimeLimitMs   int32              `db:"time_limit_ms" json:"time_limit_ms"`
+	MemoryLimitKb int32              `db:"memory_limit_kb" json:"memory_limit_kb"`
+	SubmittedAt   pgtype.Timestamptz `db:"submitted_at" json:"submitted_at"`
+	ProblemID     int64              `db:"problem_id" json:"problem_id"`
 }
 
-const completeRejudgeBatch = `-- name: CompleteRejudgeBatch :one
-UPDATE rejudge_batches
-SET status = 'completed',
-    completed_count = $1,
-    failed_count = $2,
-    canceled_count = $3,
-    error_message = NULL,
-    started_at = coalesce(started_at, now()),
-    finished_at = coalesce($4, finished_at, now()),
-    updated_at = now()
-WHERE id = $5
-  AND status IN ('queued', 'running')
-RETURNING id, problem_id, contest_id, requested_by, status, reason, filters, total_count, completed_count, failed_count, canceled_count, error_message, started_at, finished_at, created_at, updated_at
-`
-
-type CompleteRejudgeBatchParams struct {
-	CompletedCount int32              `db:"completed_count" json:"completed_count"`
-	FailedCount    int32              `db:"failed_count" json:"failed_count"`
-	CanceledCount  int32              `db:"canceled_count" json:"canceled_count"`
-	FinishedAt     pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
-	ID             int64              `db:"id" json:"id"`
-}
-
-func (q *Queries) CompleteRejudgeBatch(ctx context.Context, arg CompleteRejudgeBatchParams) (RejudgeBatch, error) {
-	row := q.db.QueryRow(ctx, completeRejudgeBatch,
-		arg.CompletedCount,
-		arg.FailedCount,
-		arg.CanceledCount,
-		arg.FinishedAt,
-		arg.ID,
-	)
-	var i RejudgeBatch
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.ContestID,
-		&i.RequestedBy,
-		&i.Status,
-		&i.Reason,
-		&i.Filters,
-		&i.TotalCount,
-		&i.CompletedCount,
-		&i.FailedCount,
-		&i.CanceledCount,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const countActiveRunsByUser = `-- name: CountActiveRunsByUser :one
-SELECT count(*)::bigint
-FROM runs
-WHERE user_id = $1
-  AND status IN ('queued', 'running')
-`
-
-// "Active" is what the per-user cap is about: a run the user is still waiting
-// on. Counted in the database so the cap holds across API replicas, where an
-// in-process counter would silently be N times the configured value.
-func (q *Queries) CountActiveRunsByUser(ctx context.Context, userID int64) (int64, error) {
-	row := q.db.QueryRow(ctx, countActiveRunsByUser, userID)
-	var column_1 int64
-	err := row.Scan(&column_1)
-	return column_1, err
-}
-
-const countRejudgeBatches = `-- name: CountRejudgeBatches :one
-SELECT count(*)::bigint
-FROM rejudge_batches
-WHERE ($1::bigint IS NULL OR problem_id = $1::bigint)
-  AND ($2::bigint IS NULL OR contest_id = $2::bigint)
-  AND ($3::bigint IS NULL OR requested_by = $3::bigint)
-  AND ($4::text IS NULL OR status = $4::text)
-`
-
-type CountRejudgeBatchesParams struct {
-	ProblemID   pgtype.Int8 `db:"problem_id" json:"problem_id"`
-	ContestID   pgtype.Int8 `db:"contest_id" json:"contest_id"`
-	RequestedBy pgtype.Int8 `db:"requested_by" json:"requested_by"`
-	Status      pgtype.Text `db:"status" json:"status"`
-}
-
-func (q *Queries) CountRejudgeBatches(ctx context.Context, arg CountRejudgeBatchesParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countRejudgeBatches,
+// Read the current set in a fresh statement after acquiring the problem lock.
+func (q *Queries) CreateInitialJudgeAttempt(ctx context.Context, arg CreateInitialJudgeAttemptParams) (int64, error) {
+	row := q.db.QueryRow(ctx, createInitialJudgeAttempt,
+		arg.SubmissionID,
+		arg.TimeLimitMs,
+		arg.MemoryLimitKb,
+		arg.SubmittedAt,
 		arg.ProblemID,
-		arg.ContestID,
-		arg.RequestedBy,
-		arg.Status,
 	)
-	var column_1 int64
-	err := row.Scan(&column_1)
-	return column_1, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
-const countSubmissions = `-- name: CountSubmissions :one
-SELECT count(*)::bigint
-FROM submissions s
-LEFT JOIN judge_attempts a ON a.id = s.effective_attempt_id
-WHERE ($1::bigint IS NULL OR s.user_id = $1::bigint)
-  AND ($2::bigint IS NULL OR s.problem_id = $2::bigint)
-  AND ($3::bigint IS NULL OR s.contest_id = $3::bigint)
-  AND ($4::text IS NULL OR (CASE WHEN s.status = 'judged' THEN a.status ELSE s.status END) = $4::text)
+const createRejudgeAttempts = `-- name: CreateRejudgeAttempts :execrows
+WITH targets AS (
+    SELECT s.id, s.problem_id, t.id AS set_id, p.time_limit_ms, p.memory_limit_kb
+    FROM submissions s
+    JOIN problems p ON p.id = s.problem_id
+    JOIN test_case_sets t ON t.problem_id = p.id AND t.is_current
+    WHERE ((s.contest_id IS NULL AND s.problem_id = $2::bigint)
+           OR s.contest_id = $3::bigint)
+      AND p.deleted_at IS NULL AND p.status = 3 AND p.content ~ '[^[:space:]]'
+      AND p.time_limit_ms > 0 AND p.memory_limit_kb > 0 AND t.case_count > 0
+      AND EXISTS (SELECT 1 FROM judge_attempts j WHERE j.submission_id = s.id AND j.finished_at IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM judge_attempts j WHERE j.submission_id = s.id AND j.finished_at IS NULL)
+    ORDER BY s.id FOR UPDATE OF s
+)
+INSERT INTO judge_attempts (
+    submission_id, problem_id, test_case_set_id, rejudge_batch_id,
+    time_limit_ms, memory_limit_kb, created_at, updated_at
+)
+SELECT id, problem_id, set_id, $1::bigint,
+       time_limit_ms, memory_limit_kb, statement_timestamp(), statement_timestamp()
+FROM targets ORDER BY id
 `
 
-type CountSubmissionsParams struct {
-	UserID    pgtype.Int8 `db:"user_id" json:"user_id"`
+type CreateRejudgeAttemptsParams struct {
+	BatchID   int64       `db:"batch_id" json:"batch_id"`
 	ProblemID pgtype.Int8 `db:"problem_id" json:"problem_id"`
 	ContestID pgtype.Int8 `db:"contest_id" json:"contest_id"`
-	Status    pgtype.Text `db:"status" json:"status"`
 }
 
-func (q *Queries) CountSubmissions(ctx context.Context, arg CountSubmissionsParams) (int64, error) {
-	row := q.db.QueryRow(ctx, countSubmissions,
-		arg.UserID,
-		arg.ProblemID,
-		arg.ContestID,
-		arg.Status,
-	)
-	var column_1 int64
-	err := row.Scan(&column_1)
-	return column_1, err
-}
-
-const createArtifact = `-- name: CreateArtifact :one
-
-INSERT INTO artifacts (
-    owner_type,
-    owner_id,
-    kind,
-    storage_key,
-    checksum_sha256,
-    size_bytes,
-    content_type
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7
-)
-RETURNING id, owner_type, owner_id, kind, storage_key, checksum_sha256, size_bytes, content_type, created_at
-`
-
-type CreateArtifactParams struct {
-	OwnerType      string `db:"owner_type" json:"owner_type"`
-	OwnerID        int64  `db:"owner_id" json:"owner_id"`
-	Kind           string `db:"kind" json:"kind"`
-	StorageKey     string `db:"storage_key" json:"storage_key"`
-	ChecksumSha256 string `db:"checksum_sha256" json:"checksum_sha256"`
-	SizeBytes      int64  `db:"size_bytes" json:"size_bytes"`
-	ContentType    string `db:"content_type" json:"content_type"`
-}
-
-// Owner: WP4 Submission/Run
-func (q *Queries) CreateArtifact(ctx context.Context, arg CreateArtifactParams) (Artifact, error) {
-	row := q.db.QueryRow(ctx, createArtifact,
-		arg.OwnerType,
-		arg.OwnerID,
-		arg.Kind,
-		arg.StorageKey,
-		arg.ChecksumSha256,
-		arg.SizeBytes,
-		arg.ContentType,
-	)
-	var i Artifact
-	err := row.Scan(
-		&i.ID,
-		&i.OwnerType,
-		&i.OwnerID,
-		&i.Kind,
-		&i.StorageKey,
-		&i.ChecksumSha256,
-		&i.SizeBytes,
-		&i.ContentType,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const createJudgeAttempt = `-- name: CreateJudgeAttempt :one
-INSERT INTO judge_attempts (
-    submission_id,
-    run_id,
-    task_id,
-    rejudge_batch_id,
-    attempt_no,
-    protocol_version,
-    judge_core_version,
-    judge_engine,
-    judge_agent_id,
-    language_id,
-    language_runtime,
-    sandbox_backend,
-    sandbox_profile,
-    testcase_set_id,
-    testcase_set_hash,
-    checker_hash,
-    validator_hash,
-    status,
-    time_ms,
-    memory_kb,
-    first_failed_case_index,
-    first_failed_group,
-    compile_output_summary,
-    stderr_summary,
-    checker_message,
-    error_class,
-    error_message,
-    manifest,
-    trace_id,
-    started_at,
-    finished_at
-) VALUES (
-    $1,
-    $2,
-    $3,
-    $4,
-    $5,
-    $6,
-    $7,
-    $8,
-    $9,
-    $10,
-    $11,
-    $12,
-    $13,
-    $14,
-    $15,
-    $16,
-    $17,
-    $18,
-    $19,
-    $20,
-    $21,
-    $22,
-    $23,
-    $24,
-    $25,
-    $26,
-    $27,
-    $28,
-    $29,
-    $30,
-    $31
-)
-RETURNING id, submission_id, run_id, task_id, rejudge_batch_id, attempt_no, protocol_version, judge_core_version, judge_engine, judge_agent_id, language_id, language_runtime, sandbox_backend, sandbox_profile, testcase_set_id, testcase_set_hash, checker_hash, validator_hash, status, time_ms, memory_kb, first_failed_case_index, first_failed_group, compile_output_summary, stderr_summary, checker_message, error_class, error_message, manifest, trace_id, started_at, finished_at, created_at, updated_at
-`
-
-type CreateJudgeAttemptParams struct {
-	SubmissionID         pgtype.Int8        `db:"submission_id" json:"submission_id"`
-	RunID                pgtype.Int8        `db:"run_id" json:"run_id"`
-	TaskID               pgtype.Int8        `db:"task_id" json:"task_id"`
-	RejudgeBatchID       pgtype.Int8        `db:"rejudge_batch_id" json:"rejudge_batch_id"`
-	AttemptNo            int32              `db:"attempt_no" json:"attempt_no"`
-	ProtocolVersion      string             `db:"protocol_version" json:"protocol_version"`
-	JudgeCoreVersion     string             `db:"judge_core_version" json:"judge_core_version"`
-	JudgeEngine          string             `db:"judge_engine" json:"judge_engine"`
-	JudgeAgentID         pgtype.Text        `db:"judge_agent_id" json:"judge_agent_id"`
-	LanguageID           int64              `db:"language_id" json:"language_id"`
-	LanguageRuntime      pgtype.Text        `db:"language_runtime" json:"language_runtime"`
-	SandboxBackend       pgtype.Text        `db:"sandbox_backend" json:"sandbox_backend"`
-	SandboxProfile       pgtype.Text        `db:"sandbox_profile" json:"sandbox_profile"`
-	TestcaseSetID        pgtype.Int8        `db:"testcase_set_id" json:"testcase_set_id"`
-	TestcaseSetHash      pgtype.Text        `db:"testcase_set_hash" json:"testcase_set_hash"`
-	CheckerHash          pgtype.Text        `db:"checker_hash" json:"checker_hash"`
-	ValidatorHash        pgtype.Text        `db:"validator_hash" json:"validator_hash"`
-	Status               string             `db:"status" json:"status"`
-	TimeMs               pgtype.Int4        `db:"time_ms" json:"time_ms"`
-	MemoryKb             pgtype.Int4        `db:"memory_kb" json:"memory_kb"`
-	FirstFailedCaseIndex pgtype.Int4        `db:"first_failed_case_index" json:"first_failed_case_index"`
-	FirstFailedGroup     pgtype.Text        `db:"first_failed_group" json:"first_failed_group"`
-	CompileOutputSummary pgtype.Text        `db:"compile_output_summary" json:"compile_output_summary"`
-	StderrSummary        pgtype.Text        `db:"stderr_summary" json:"stderr_summary"`
-	CheckerMessage       pgtype.Text        `db:"checker_message" json:"checker_message"`
-	ErrorClass           pgtype.Text        `db:"error_class" json:"error_class"`
-	ErrorMessage         pgtype.Text        `db:"error_message" json:"error_message"`
-	Manifest             []byte             `db:"manifest" json:"manifest"`
-	TraceID              pgtype.Text        `db:"trace_id" json:"trace_id"`
-	StartedAt            pgtype.Timestamptz `db:"started_at" json:"started_at"`
-	FinishedAt           pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
-}
-
-func (q *Queries) CreateJudgeAttempt(ctx context.Context, arg CreateJudgeAttemptParams) (JudgeAttempt, error) {
-	row := q.db.QueryRow(ctx, createJudgeAttempt,
-		arg.SubmissionID,
-		arg.RunID,
-		arg.TaskID,
-		arg.RejudgeBatchID,
-		arg.AttemptNo,
-		arg.ProtocolVersion,
-		arg.JudgeCoreVersion,
-		arg.JudgeEngine,
-		arg.JudgeAgentID,
-		arg.LanguageID,
-		arg.LanguageRuntime,
-		arg.SandboxBackend,
-		arg.SandboxProfile,
-		arg.TestcaseSetID,
-		arg.TestcaseSetHash,
-		arg.CheckerHash,
-		arg.ValidatorHash,
-		arg.Status,
-		arg.TimeMs,
-		arg.MemoryKb,
-		arg.FirstFailedCaseIndex,
-		arg.FirstFailedGroup,
-		arg.CompileOutputSummary,
-		arg.StderrSummary,
-		arg.CheckerMessage,
-		arg.ErrorClass,
-		arg.ErrorMessage,
-		arg.Manifest,
-		arg.TraceID,
-		arg.StartedAt,
-		arg.FinishedAt,
-	)
-	var i JudgeAttempt
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.RunID,
-		&i.TaskID,
-		&i.RejudgeBatchID,
-		&i.AttemptNo,
-		&i.ProtocolVersion,
-		&i.JudgeCoreVersion,
-		&i.JudgeEngine,
-		&i.JudgeAgentID,
-		&i.LanguageID,
-		&i.LanguageRuntime,
-		&i.SandboxBackend,
-		&i.SandboxProfile,
-		&i.TestcaseSetID,
-		&i.TestcaseSetHash,
-		&i.CheckerHash,
-		&i.ValidatorHash,
-		&i.Status,
-		&i.TimeMs,
-		&i.MemoryKb,
-		&i.FirstFailedCaseIndex,
-		&i.FirstFailedGroup,
-		&i.CompileOutputSummary,
-		&i.StderrSummary,
-		&i.CheckerMessage,
-		&i.ErrorClass,
-		&i.ErrorMessage,
-		&i.Manifest,
-		&i.TraceID,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const createJudgeCaseResult = `-- name: CreateJudgeCaseResult :one
-INSERT INTO judge_case_results (
-    attempt_id,
-    case_index,
-    group_name,
-    testcase_key,
-    status,
-    score,
-    time_ms,
-    memory_kb,
-    exit_code,
-    signal,
-    checker_message,
-    output_diff_summary
-) VALUES (
-    $1,
-    $2,
-    $3,
-    $4,
-    $5,
-    $6,
-    $7,
-    $8,
-    $9,
-    $10,
-    $11,
-    $12
-)
-RETURNING id, attempt_id, case_index, group_name, testcase_key, status, score, time_ms, memory_kb, exit_code, signal, checker_message, output_diff_summary, created_at
-`
-
-type CreateJudgeCaseResultParams struct {
-	AttemptID         int64       `db:"attempt_id" json:"attempt_id"`
-	CaseIndex         int32       `db:"case_index" json:"case_index"`
-	GroupName         pgtype.Text `db:"group_name" json:"group_name"`
-	TestcaseKey       pgtype.Text `db:"testcase_key" json:"testcase_key"`
-	Status            string      `db:"status" json:"status"`
-	Score             int32       `db:"score" json:"score"`
-	TimeMs            pgtype.Int4 `db:"time_ms" json:"time_ms"`
-	MemoryKb          pgtype.Int4 `db:"memory_kb" json:"memory_kb"`
-	ExitCode          pgtype.Int4 `db:"exit_code" json:"exit_code"`
-	Signal            pgtype.Text `db:"signal" json:"signal"`
-	CheckerMessage    pgtype.Text `db:"checker_message" json:"checker_message"`
-	OutputDiffSummary pgtype.Text `db:"output_diff_summary" json:"output_diff_summary"`
-}
-
-func (q *Queries) CreateJudgeCaseResult(ctx context.Context, arg CreateJudgeCaseResultParams) (JudgeCaseResult, error) {
-	row := q.db.QueryRow(ctx, createJudgeCaseResult,
-		arg.AttemptID,
-		arg.CaseIndex,
-		arg.GroupName,
-		arg.TestcaseKey,
-		arg.Status,
-		arg.Score,
-		arg.TimeMs,
-		arg.MemoryKb,
-		arg.ExitCode,
-		arg.Signal,
-		arg.CheckerMessage,
-		arg.OutputDiffSummary,
-	)
-	var i JudgeCaseResult
-	err := row.Scan(
-		&i.ID,
-		&i.AttemptID,
-		&i.CaseIndex,
-		&i.GroupName,
-		&i.TestcaseKey,
-		&i.Status,
-		&i.Score,
-		&i.TimeMs,
-		&i.MemoryKb,
-		&i.ExitCode,
-		&i.Signal,
-		&i.CheckerMessage,
-		&i.OutputDiffSummary,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const createJudgeTask = `-- name: CreateJudgeTask :one
-INSERT INTO judge_tasks (
-    submission_id,
-    run_id,
-    status,
-    next_run_at
-) VALUES (
-    $3,
-    $4,
-    $1, $2
-)
-RETURNING id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-`
-
-type CreateJudgeTaskParams struct {
-	Status       string             `db:"status" json:"status"`
-	NextRunAt    pgtype.Timestamptz `db:"next_run_at" json:"next_run_at"`
-	SubmissionID pgtype.Int8        `db:"submission_id" json:"submission_id"`
-	RunID        pgtype.Int8        `db:"run_id" json:"run_id"`
-}
-
-// Exactly one subject per task; the table CHECK enforces it. A run task and a
-// submission task share the whole lifecycle, which is why they share the table.
-func (q *Queries) CreateJudgeTask(ctx context.Context, arg CreateJudgeTaskParams) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, createJudgeTask,
-		arg.Status,
-		arg.NextRunAt,
-		arg.SubmissionID,
-		arg.RunID,
-	)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
+// Reuse the original submission (including source and submission time), but
+// pin the current package and limits. A failed initial attempt can be retried
+// by a rejudge. A still-active one cannot be included.
+func (q *Queries) CreateRejudgeAttempts(ctx context.Context, arg CreateRejudgeAttemptsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, createRejudgeAttempts, arg.BatchID, arg.ProblemID, arg.ContestID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const createRejudgeBatch = `-- name: CreateRejudgeBatch :one
-INSERT INTO rejudge_batches (
-    problem_id,
-    contest_id,
-    requested_by,
-    status,
-    reason,
-    filters,
-    total_count
-) VALUES (
-    $1,
-    $2,
-    $3,
-    $4,
-    $5,
-    $6,
-    $7
-)
-RETURNING id, problem_id, contest_id, requested_by, status, reason, filters, total_count, completed_count, failed_count, canceled_count, error_message, started_at, finished_at, created_at, updated_at
+INSERT INTO rejudge_batches (problem_id, contest_id, requested_by_user_id, request_reason, requested_at)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING id
 `
 
 type CreateRejudgeBatchParams struct {
-	ProblemID   pgtype.Int8 `db:"problem_id" json:"problem_id"`
-	ContestID   pgtype.Int8 `db:"contest_id" json:"contest_id"`
-	RequestedBy int64       `db:"requested_by" json:"requested_by"`
-	Status      string      `db:"status" json:"status"`
-	Reason      string      `db:"reason" json:"reason"`
-	Filters     []byte      `db:"filters" json:"filters"`
-	TotalCount  int32       `db:"total_count" json:"total_count"`
+	ProblemID         pgtype.Int8        `db:"problem_id" json:"problem_id"`
+	ContestID         pgtype.Int8        `db:"contest_id" json:"contest_id"`
+	RequestedByUserID int64              `db:"requested_by_user_id" json:"requested_by_user_id"`
+	RequestReason     string             `db:"request_reason" json:"request_reason"`
+	RequestedAt       pgtype.Timestamptz `db:"requested_at" json:"requested_at"`
 }
 
-func (q *Queries) CreateRejudgeBatch(ctx context.Context, arg CreateRejudgeBatchParams) (RejudgeBatch, error) {
+func (q *Queries) CreateRejudgeBatch(ctx context.Context, arg CreateRejudgeBatchParams) (int64, error) {
 	row := q.db.QueryRow(ctx, createRejudgeBatch,
 		arg.ProblemID,
 		arg.ContestID,
-		arg.RequestedBy,
-		arg.Status,
-		arg.Reason,
-		arg.Filters,
-		arg.TotalCount,
+		arg.RequestedByUserID,
+		arg.RequestReason,
+		arg.RequestedAt,
 	)
-	var i RejudgeBatch
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.ContestID,
-		&i.RequestedBy,
-		&i.Status,
-		&i.Reason,
-		&i.Filters,
-		&i.TotalCount,
-		&i.CompletedCount,
-		&i.FailedCount,
-		&i.CanceledCount,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const createRejudgeBatchItem = `-- name: CreateRejudgeBatchItem :one
-INSERT INTO rejudge_batch_items (
-    batch_id,
-    submission_id,
-    task_id,
-    status
-) VALUES (
-    $1, $2, $3, 'queued'
-)
-RETURNING id, batch_id, submission_id, task_id, attempt_id, status, error_message, started_at, finished_at, created_at, updated_at
-`
-
-type CreateRejudgeBatchItemParams struct {
-	BatchID      int64 `db:"batch_id" json:"batch_id"`
-	SubmissionID int64 `db:"submission_id" json:"submission_id"`
-	TaskID       int64 `db:"task_id" json:"task_id"`
-}
-
-func (q *Queries) CreateRejudgeBatchItem(ctx context.Context, arg CreateRejudgeBatchItemParams) (RejudgeBatchItem, error) {
-	row := q.db.QueryRow(ctx, createRejudgeBatchItem, arg.BatchID, arg.SubmissionID, arg.TaskID)
-	var i RejudgeBatchItem
-	err := row.Scan(
-		&i.ID,
-		&i.BatchID,
-		&i.SubmissionID,
-		&i.TaskID,
-		&i.AttemptID,
-		&i.Status,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const createRun = `-- name: CreateRun :one
-INSERT INTO runs (
-    user_id,
-    problem_id,
-    language_id,
-    status,
-    source_artifact_id,
-    stdin
-) VALUES (
-    $1,
-    $2,
-    $3,
-    $4,
-    $5,
-    $6
-)
-RETURNING id, user_id, problem_id, language_id, status, source_artifact_id, stdin, stdout, stderr, compile_output, time_ms, memory_kb, error_message, created_at, finished_at, updated_at
-`
-
-type CreateRunParams struct {
-	UserID           int64       `db:"user_id" json:"user_id"`
-	ProblemID        pgtype.Int8 `db:"problem_id" json:"problem_id"`
-	LanguageID       int64       `db:"language_id" json:"language_id"`
-	Status           string      `db:"status" json:"status"`
-	SourceArtifactID pgtype.Int8 `db:"source_artifact_id" json:"source_artifact_id"`
-	Stdin            pgtype.Text `db:"stdin" json:"stdin"`
-}
-
-// problem_id is optional: a run attached to a problem validates the problem
-// first, a playground run passes nothing and skips that check entirely.
-func (q *Queries) CreateRun(ctx context.Context, arg CreateRunParams) (Run, error) {
-	row := q.db.QueryRow(ctx, createRun,
-		arg.UserID,
-		arg.ProblemID,
-		arg.LanguageID,
-		arg.Status,
-		arg.SourceArtifactID,
-		arg.Stdin,
-	)
-	var i Run
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.ProblemID,
-		&i.LanguageID,
-		&i.Status,
-		&i.SourceArtifactID,
-		&i.Stdin,
-		&i.Stdout,
-		&i.Stderr,
-		&i.CompileOutput,
-		&i.TimeMs,
-		&i.MemoryKb,
-		&i.ErrorMessage,
-		&i.CreatedAt,
-		&i.FinishedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+	var id int64
+	err := row.Scan(&id)
+	return id, err
 }
 
 const createSubmission = `-- name: CreateSubmission :one
-INSERT INTO submissions (
-    user_id,
-    problem_id,
-    contest_id,
-    language_id,
-    testcase_set_id,
-    status,
-    source_artifact_id
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7
-)
-RETURNING id, user_id, problem_id, contest_id, language_id, testcase_set_id, status, source_artifact_id, submitted_at, judged_at, first_judged_at, updated_at, effective_attempt_id
+INSERT INTO submissions (user_id, problem_id, contest_id, language_id, source_code, submitted_at)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING id, user_id, problem_id, contest_id, language_id, submitted_at
 `
 
 type CreateSubmissionParams struct {
-	UserID           int64       `db:"user_id" json:"user_id"`
-	ProblemID        int64       `db:"problem_id" json:"problem_id"`
-	ContestID        pgtype.Int8 `db:"contest_id" json:"contest_id"`
-	LanguageID       int64       `db:"language_id" json:"language_id"`
-	TestcaseSetID    int64       `db:"testcase_set_id" json:"testcase_set_id"`
-	Status           string      `db:"status" json:"status"`
-	SourceArtifactID pgtype.Int8 `db:"source_artifact_id" json:"source_artifact_id"`
+	UserID      int64              `db:"user_id" json:"user_id"`
+	ProblemID   int64              `db:"problem_id" json:"problem_id"`
+	ContestID   pgtype.Int8        `db:"contest_id" json:"contest_id"`
+	LanguageID  int64              `db:"language_id" json:"language_id"`
+	SourceCode  string             `db:"source_code" json:"source_code"`
+	SubmittedAt pgtype.Timestamptz `db:"submitted_at" json:"submitted_at"`
 }
 
-func (q *Queries) CreateSubmission(ctx context.Context, arg CreateSubmissionParams) (Submission, error) {
+type CreateSubmissionRow struct {
+	ID          int64              `db:"id" json:"id"`
+	UserID      int64              `db:"user_id" json:"user_id"`
+	ProblemID   int64              `db:"problem_id" json:"problem_id"`
+	ContestID   pgtype.Int8        `db:"contest_id" json:"contest_id"`
+	LanguageID  int64              `db:"language_id" json:"language_id"`
+	SubmittedAt pgtype.Timestamptz `db:"submitted_at" json:"submitted_at"`
+}
+
+func (q *Queries) CreateSubmission(ctx context.Context, arg CreateSubmissionParams) (CreateSubmissionRow, error) {
 	row := q.db.QueryRow(ctx, createSubmission,
 		arg.UserID,
 		arg.ProblemID,
 		arg.ContestID,
 		arg.LanguageID,
-		arg.TestcaseSetID,
-		arg.Status,
-		arg.SourceArtifactID,
+		arg.SourceCode,
+		arg.SubmittedAt,
 	)
-	var i Submission
+	var i CreateSubmissionRow
 	err := row.Scan(
 		&i.ID,
 		&i.UserID,
 		&i.ProblemID,
 		&i.ContestID,
 		&i.LanguageID,
-		&i.TestcaseSetID,
-		&i.Status,
-		&i.SourceArtifactID,
 		&i.SubmittedAt,
-		&i.JudgedAt,
-		&i.FirstJudgedAt,
-		&i.UpdatedAt,
-		&i.EffectiveAttemptID,
 	)
 	return i, err
 }
 
-const deleteArtifactByID = `-- name: DeleteArtifactByID :exec
-DELETE FROM artifacts
-WHERE id = $1
+const finishJudgeAttempt = `-- name: FinishJudgeAttempt :exec
+UPDATE judge_attempts
+SET status = $1, verdict = $2, retry_at = NULL,
+    compile_output = $3, error_message = $4,
+    language_runtime = $5, trace_id = coalesce($6, trace_id),
+    finished_at = statement_timestamp(), updated_at = statement_timestamp()
+WHERE id = $7
 `
 
-func (q *Queries) DeleteArtifactByID(ctx context.Context, id int64) error {
-	_, err := q.db.Exec(ctx, deleteArtifactByID, id)
-	return err
+type FinishJudgeAttemptParams struct {
+	Status          int16       `db:"status" json:"status"`
+	Verdict         pgtype.Int2 `db:"verdict" json:"verdict"`
+	CompileOutput   pgtype.Text `db:"compile_output" json:"compile_output"`
+	ErrorMessage    pgtype.Text `db:"error_message" json:"error_message"`
+	LanguageRuntime pgtype.Text `db:"language_runtime" json:"language_runtime"`
+	TraceID         pgtype.Text `db:"trace_id" json:"trace_id"`
+	ID              int64       `db:"id" json:"id"`
 }
 
-const deleteRunByID = `-- name: DeleteRunByID :exec
-DELETE FROM runs
-WHERE id = $1
-`
-
-func (q *Queries) DeleteRunByID(ctx context.Context, id int64) error {
-	_, err := q.db.Exec(ctx, deleteRunByID, id)
-	return err
-}
-
-const ensureContestProblemResultProjection = `-- name: EnsureContestProblemResultProjection :exec
-INSERT INTO contest_problem_results (
-    contest_id,
-    user_id,
-    problem_id,
-    status,
-    attempts,
-    penalty_minutes
-) VALUES (
-    $1,
-    $2,
-    $3,
-    'none',
-    0,
-    0
-)
-ON CONFLICT (contest_id, user_id, problem_id) DO NOTHING
-`
-
-type EnsureContestProblemResultProjectionParams struct {
-	ContestID int64 `db:"contest_id" json:"contest_id"`
-	UserID    int64 `db:"user_id" json:"user_id"`
-	ProblemID int64 `db:"problem_id" json:"problem_id"`
-}
-
-func (q *Queries) EnsureContestProblemResultProjection(ctx context.Context, arg EnsureContestProblemResultProjectionParams) error {
-	_, err := q.db.Exec(ctx, ensureContestProblemResultProjection, arg.ContestID, arg.UserID, arg.ProblemID)
-	return err
-}
-
-const failActiveRejudgeBatchItemByTaskID = `-- name: FailActiveRejudgeBatchItemByTaskID :one
-UPDATE rejudge_batch_items
-SET status = 'failed',
-    error_message = $1,
-    finished_at = coalesce(finished_at, now()),
-    updated_at = now()
-WHERE task_id = $2
-  AND status IN ('queued', 'running')
-RETURNING id, batch_id, submission_id, task_id, attempt_id, status, error_message, started_at, finished_at, created_at, updated_at
-`
-
-type FailActiveRejudgeBatchItemByTaskIDParams struct {
-	ErrorMessage pgtype.Text `db:"error_message" json:"error_message"`
-	TaskID       int64       `db:"task_id" json:"task_id"`
-}
-
-func (q *Queries) FailActiveRejudgeBatchItemByTaskID(ctx context.Context, arg FailActiveRejudgeBatchItemByTaskIDParams) (RejudgeBatchItem, error) {
-	row := q.db.QueryRow(ctx, failActiveRejudgeBatchItemByTaskID, arg.ErrorMessage, arg.TaskID)
-	var i RejudgeBatchItem
-	err := row.Scan(
-		&i.ID,
-		&i.BatchID,
-		&i.SubmissionID,
-		&i.TaskID,
-		&i.AttemptID,
-		&i.Status,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const failRejudgeBatch = `-- name: FailRejudgeBatch :one
-UPDATE rejudge_batches
-SET status = 'failed',
-    completed_count = $1,
-    failed_count = $2,
-    canceled_count = $3,
-    error_message = $4,
-    started_at = coalesce(started_at, now()),
-    finished_at = coalesce($5, finished_at, now()),
-    updated_at = now()
-WHERE id = $6
-  AND status IN ('queued', 'running')
-RETURNING id, problem_id, contest_id, requested_by, status, reason, filters, total_count, completed_count, failed_count, canceled_count, error_message, started_at, finished_at, created_at, updated_at
-`
-
-type FailRejudgeBatchParams struct {
-	CompletedCount int32              `db:"completed_count" json:"completed_count"`
-	FailedCount    int32              `db:"failed_count" json:"failed_count"`
-	CanceledCount  int32              `db:"canceled_count" json:"canceled_count"`
-	ErrorMessage   pgtype.Text        `db:"error_message" json:"error_message"`
-	FinishedAt     pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
-	ID             int64              `db:"id" json:"id"`
-}
-
-func (q *Queries) FailRejudgeBatch(ctx context.Context, arg FailRejudgeBatchParams) (RejudgeBatch, error) {
-	row := q.db.QueryRow(ctx, failRejudgeBatch,
-		arg.CompletedCount,
-		arg.FailedCount,
-		arg.CanceledCount,
+// The database clock, after lock acquisition, determines the freeze cutoff.
+func (q *Queries) FinishJudgeAttempt(ctx context.Context, arg FinishJudgeAttemptParams) error {
+	_, err := q.db.Exec(ctx, finishJudgeAttempt,
+		arg.Status,
+		arg.Verdict,
+		arg.CompileOutput,
 		arg.ErrorMessage,
-		arg.FinishedAt,
+		arg.LanguageRuntime,
+		arg.TraceID,
 		arg.ID,
 	)
-	var i RejudgeBatch
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.ContestID,
-		&i.RequestedBy,
-		&i.Status,
-		&i.Reason,
-		&i.Filters,
-		&i.TotalCount,
-		&i.CompletedCount,
-		&i.FailedCount,
-		&i.CanceledCount,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
+	return err
+}
+
+const getAuthorizedSubmissionSource = `-- name: GetAuthorizedSubmissionSource :one
+SELECT s.source_code, s.language_id
+FROM submissions s
+JOIN users u ON u.id = $1 AND u.status = 1 AND u.deleted_at IS NULL
+LEFT JOIN contests c ON c.id = s.contest_id AND c.deleted_at IS NULL
+WHERE s.id = $2 AND (
+    s.user_id = u.id OR c.owner_user_id = u.id OR EXISTS (
+        SELECT 1 FROM role_assignments ra
+        JOIN roles r ON r.id = ra.role_id
+        JOIN role_permissions rp ON rp.role_id = r.id
+        WHERE ra.user_id = u.id AND (
+            (r.scope = 1 AND ra.contest_id IS NULL)
+            OR (r.scope = 2 AND ra.contest_id = c.id)
+        )
+        HAVING bool_or(r.scope = 1 AND (rp.permission_code = 'judge.inspect'
+                 OR (c.id IS NOT NULL AND rp.permission_code = 'contest.manage_all')))
+            OR (bool_or(r.scope = 2 AND rp.permission_code IN ('contest.manage', 'contest.judge'))
+                AND (bool_or(r.scope = 2 AND rp.permission_code = 'contest.read')
+                     OR (c.status = 1 AND (c.visibility = 1 OR EXISTS (
+                         SELECT 1 FROM contest_participants cp WHERE cp.contest_id = c.id AND cp.user_id = u.id
+                     )))))
+    )
+)
+`
+
+type GetAuthorizedSubmissionSourceParams struct {
+	ViewerID     int64 `db:"viewer_id" json:"viewer_id"`
+	SubmissionID int64 `db:"submission_id" json:"submission_id"`
+}
+
+type GetAuthorizedSubmissionSourceRow struct {
+	SourceCode string `db:"source_code" json:"source_code"`
+	LanguageID int64  `db:"language_id" json:"language_id"`
+}
+
+// Source is fetched separately, only for an active account. Recheck grants
+// here so a caller cannot read a source merely by knowing a submission ID.
+func (q *Queries) GetAuthorizedSubmissionSource(ctx context.Context, arg GetAuthorizedSubmissionSourceParams) (GetAuthorizedSubmissionSourceRow, error) {
+	row := q.db.QueryRow(ctx, getAuthorizedSubmissionSource, arg.ViewerID, arg.SubmissionID)
+	var i GetAuthorizedSubmissionSourceRow
+	err := row.Scan(&i.SourceCode, &i.LanguageID)
 	return i, err
 }
 
-const finishRejudgeBatchItem = `-- name: FinishRejudgeBatchItem :one
-UPDATE rejudge_batch_items
-SET status = $1,
-    error_message = $2,
-    finished_at = coalesce(finished_at, now()),
-    updated_at = now()
-WHERE attempt_id = $3
-  AND status = 'running'
-RETURNING id, batch_id, submission_id, task_id, attempt_id, status, error_message, started_at, finished_at, created_at, updated_at
+const getContestSubmissionEligibility = `-- name: GetContestSubmissionEligibility :one
+SELECT EXISTS (
+    SELECT 1 FROM contest_problems cp
+    WHERE cp.contest_id = $1 AND cp.problem_id = $2
+) AS has_problem, EXISTS (
+    SELECT 1 FROM contest_participants p
+    WHERE p.contest_id = $1 AND p.user_id = $3
+) AS registered
 `
 
-type FinishRejudgeBatchItemParams struct {
-	Status       string      `db:"status" json:"status"`
-	ErrorMessage pgtype.Text `db:"error_message" json:"error_message"`
-	AttemptID    pgtype.Int8 `db:"attempt_id" json:"attempt_id"`
-}
-
-func (q *Queries) FinishRejudgeBatchItem(ctx context.Context, arg FinishRejudgeBatchItemParams) (RejudgeBatchItem, error) {
-	row := q.db.QueryRow(ctx, finishRejudgeBatchItem, arg.Status, arg.ErrorMessage, arg.AttemptID)
-	var i RejudgeBatchItem
-	err := row.Scan(
-		&i.ID,
-		&i.BatchID,
-		&i.SubmissionID,
-		&i.TaskID,
-		&i.AttemptID,
-		&i.Status,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const getArtifactByID = `-- name: GetArtifactByID :one
-SELECT id, owner_type, owner_id, kind, storage_key, checksum_sha256, size_bytes, content_type, created_at
-FROM artifacts
-WHERE id = $1
-`
-
-func (q *Queries) GetArtifactByID(ctx context.Context, id int64) (Artifact, error) {
-	row := q.db.QueryRow(ctx, getArtifactByID, id)
-	var i Artifact
-	err := row.Scan(
-		&i.ID,
-		&i.OwnerType,
-		&i.OwnerID,
-		&i.Kind,
-		&i.StorageKey,
-		&i.ChecksumSha256,
-		&i.SizeBytes,
-		&i.ContentType,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
-const getJudgeAttemptByID = `-- name: GetJudgeAttemptByID :one
-SELECT id, submission_id, run_id, task_id, rejudge_batch_id, attempt_no, protocol_version, judge_core_version, judge_engine, judge_agent_id, language_id, language_runtime, sandbox_backend, sandbox_profile, testcase_set_id, testcase_set_hash, checker_hash, validator_hash, status, time_ms, memory_kb, first_failed_case_index, first_failed_group, compile_output_summary, stderr_summary, checker_message, error_class, error_message, manifest, trace_id, started_at, finished_at, created_at, updated_at
-FROM judge_attempts
-WHERE id = $1
-`
-
-func (q *Queries) GetJudgeAttemptByID(ctx context.Context, id int64) (JudgeAttempt, error) {
-	row := q.db.QueryRow(ctx, getJudgeAttemptByID, id)
-	var i JudgeAttempt
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.RunID,
-		&i.TaskID,
-		&i.RejudgeBatchID,
-		&i.AttemptNo,
-		&i.ProtocolVersion,
-		&i.JudgeCoreVersion,
-		&i.JudgeEngine,
-		&i.JudgeAgentID,
-		&i.LanguageID,
-		&i.LanguageRuntime,
-		&i.SandboxBackend,
-		&i.SandboxProfile,
-		&i.TestcaseSetID,
-		&i.TestcaseSetHash,
-		&i.CheckerHash,
-		&i.ValidatorHash,
-		&i.Status,
-		&i.TimeMs,
-		&i.MemoryKb,
-		&i.FirstFailedCaseIndex,
-		&i.FirstFailedGroup,
-		&i.CompileOutputSummary,
-		&i.StderrSummary,
-		&i.CheckerMessage,
-		&i.ErrorClass,
-		&i.ErrorMessage,
-		&i.Manifest,
-		&i.TraceID,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const getJudgeTaskByID = `-- name: GetJudgeTaskByID :one
-SELECT id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-FROM judge_tasks
-WHERE id = $1
-`
-
-func (q *Queries) GetJudgeTaskByID(ctx context.Context, id int64) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, getJudgeTaskByID, id)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
-}
-
-const getJudgeTaskByRunID = `-- name: GetJudgeTaskByRunID :one
-SELECT id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-FROM judge_tasks
-WHERE run_id = $1
-`
-
-func (q *Queries) GetJudgeTaskByRunID(ctx context.Context, runID pgtype.Int8) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, getJudgeTaskByRunID, runID)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
-}
-
-const getJudgeTaskBySubmissionID = `-- name: GetJudgeTaskBySubmissionID :one
-SELECT id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-FROM judge_tasks
-WHERE submission_id = $1
-`
-
-func (q *Queries) GetJudgeTaskBySubmissionID(ctx context.Context, submissionID pgtype.Int8) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, getJudgeTaskBySubmissionID, submissionID)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
-}
-
-const getLatestJudgeAttemptByRunID = `-- name: GetLatestJudgeAttemptByRunID :one
-SELECT id, submission_id, run_id, task_id, rejudge_batch_id, attempt_no, protocol_version, judge_core_version, judge_engine, judge_agent_id, language_id, language_runtime, sandbox_backend, sandbox_profile, testcase_set_id, testcase_set_hash, checker_hash, validator_hash, status, time_ms, memory_kb, first_failed_case_index, first_failed_group, compile_output_summary, stderr_summary, checker_message, error_class, error_message, manifest, trace_id, started_at, finished_at, created_at, updated_at
-FROM judge_attempts
-WHERE run_id = $1
-ORDER BY attempt_no DESC, id DESC
-LIMIT 1
-`
-
-func (q *Queries) GetLatestJudgeAttemptByRunID(ctx context.Context, runID pgtype.Int8) (JudgeAttempt, error) {
-	row := q.db.QueryRow(ctx, getLatestJudgeAttemptByRunID, runID)
-	var i JudgeAttempt
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.RunID,
-		&i.TaskID,
-		&i.RejudgeBatchID,
-		&i.AttemptNo,
-		&i.ProtocolVersion,
-		&i.JudgeCoreVersion,
-		&i.JudgeEngine,
-		&i.JudgeAgentID,
-		&i.LanguageID,
-		&i.LanguageRuntime,
-		&i.SandboxBackend,
-		&i.SandboxProfile,
-		&i.TestcaseSetID,
-		&i.TestcaseSetHash,
-		&i.CheckerHash,
-		&i.ValidatorHash,
-		&i.Status,
-		&i.TimeMs,
-		&i.MemoryKb,
-		&i.FirstFailedCaseIndex,
-		&i.FirstFailedGroup,
-		&i.CompileOutputSummary,
-		&i.StderrSummary,
-		&i.CheckerMessage,
-		&i.ErrorClass,
-		&i.ErrorMessage,
-		&i.Manifest,
-		&i.TraceID,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const getLatestJudgeAttemptBySubmissionID = `-- name: GetLatestJudgeAttemptBySubmissionID :one
-SELECT id, submission_id, run_id, task_id, rejudge_batch_id, attempt_no, protocol_version, judge_core_version, judge_engine, judge_agent_id, language_id, language_runtime, sandbox_backend, sandbox_profile, testcase_set_id, testcase_set_hash, checker_hash, validator_hash, status, time_ms, memory_kb, first_failed_case_index, first_failed_group, compile_output_summary, stderr_summary, checker_message, error_class, error_message, manifest, trace_id, started_at, finished_at, created_at, updated_at
-FROM judge_attempts
-WHERE submission_id = $1
-ORDER BY attempt_no DESC, id DESC
-LIMIT 1
-`
-
-func (q *Queries) GetLatestJudgeAttemptBySubmissionID(ctx context.Context, submissionID pgtype.Int8) (JudgeAttempt, error) {
-	row := q.db.QueryRow(ctx, getLatestJudgeAttemptBySubmissionID, submissionID)
-	var i JudgeAttempt
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.RunID,
-		&i.TaskID,
-		&i.RejudgeBatchID,
-		&i.AttemptNo,
-		&i.ProtocolVersion,
-		&i.JudgeCoreVersion,
-		&i.JudgeEngine,
-		&i.JudgeAgentID,
-		&i.LanguageID,
-		&i.LanguageRuntime,
-		&i.SandboxBackend,
-		&i.SandboxProfile,
-		&i.TestcaseSetID,
-		&i.TestcaseSetHash,
-		&i.CheckerHash,
-		&i.ValidatorHash,
-		&i.Status,
-		&i.TimeMs,
-		&i.MemoryKb,
-		&i.FirstFailedCaseIndex,
-		&i.FirstFailedGroup,
-		&i.CompileOutputSummary,
-		&i.StderrSummary,
-		&i.CheckerMessage,
-		&i.ErrorClass,
-		&i.ErrorMessage,
-		&i.Manifest,
-		&i.TraceID,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const getQueuedRejudgeBatchItemByTaskID = `-- name: GetQueuedRejudgeBatchItemByTaskID :one
-SELECT id, batch_id, submission_id, task_id, attempt_id, status, error_message, started_at, finished_at, created_at, updated_at
-FROM rejudge_batch_items
-WHERE task_id = $1
-  AND status = 'queued'
-`
-
-func (q *Queries) GetQueuedRejudgeBatchItemByTaskID(ctx context.Context, taskID int64) (RejudgeBatchItem, error) {
-	row := q.db.QueryRow(ctx, getQueuedRejudgeBatchItemByTaskID, taskID)
-	var i RejudgeBatchItem
-	err := row.Scan(
-		&i.ID,
-		&i.BatchID,
-		&i.SubmissionID,
-		&i.TaskID,
-		&i.AttemptID,
-		&i.Status,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const getReadyTestcaseSetByID = `-- name: GetReadyTestcaseSetByID :one
-SELECT id, problem_id, version, storage_key, checksum_sha256, size_bytes, case_count, is_current, created_by, created_at
-FROM testcase_sets
-WHERE id = $1
-  AND problem_id = $2
-`
-
-type GetReadyTestcaseSetByIDParams struct {
-	ID        int64 `db:"id" json:"id"`
+type GetContestSubmissionEligibilityParams struct {
+	ContestID int64 `db:"contest_id" json:"contest_id"`
 	ProblemID int64 `db:"problem_id" json:"problem_id"`
+	UserID    int64 `db:"user_id" json:"user_id"`
 }
 
-func (q *Queries) GetReadyTestcaseSetByID(ctx context.Context, arg GetReadyTestcaseSetByIDParams) (TestcaseSet, error) {
-	row := q.db.QueryRow(ctx, getReadyTestcaseSetByID, arg.ID, arg.ProblemID)
-	var i TestcaseSet
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.Version,
-		&i.StorageKey,
-		&i.ChecksumSha256,
-		&i.SizeBytes,
-		&i.CaseCount,
-		&i.IsCurrent,
-		&i.CreatedBy,
-		&i.CreatedAt,
-	)
+type GetContestSubmissionEligibilityRow struct {
+	HasProblem bool `db:"has_problem" json:"has_problem"`
+	Registered bool `db:"registered" json:"registered"`
+}
+
+func (q *Queries) GetContestSubmissionEligibility(ctx context.Context, arg GetContestSubmissionEligibilityParams) (GetContestSubmissionEligibilityRow, error) {
+	row := q.db.QueryRow(ctx, getContestSubmissionEligibility, arg.ContestID, arg.ProblemID, arg.UserID)
+	var i GetContestSubmissionEligibilityRow
+	err := row.Scan(&i.HasProblem, &i.Registered)
 	return i, err
 }
 
-const getRejudgeBatchByID = `-- name: GetRejudgeBatchByID :one
-SELECT id, problem_id, contest_id, requested_by, status, reason, filters, total_count, completed_count, failed_count, canceled_count, error_message, started_at, finished_at, created_at, updated_at
-FROM rejudge_batches
-WHERE id = $1
+const getRejudgeTarget = `-- name: GetRejudgeTarget :one
+SELECT problem_id, contest_id FROM rejudge_batches WHERE id = $1
 `
 
-func (q *Queries) GetRejudgeBatchByID(ctx context.Context, id int64) (RejudgeBatch, error) {
-	row := q.db.QueryRow(ctx, getRejudgeBatchByID, id)
-	var i RejudgeBatch
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.ContestID,
-		&i.RequestedBy,
-		&i.Status,
-		&i.Reason,
-		&i.Filters,
-		&i.TotalCount,
-		&i.CompletedCount,
-		&i.FailedCount,
-		&i.CanceledCount,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const getRunByID = `-- name: GetRunByID :one
-SELECT id, user_id, problem_id, language_id, status, source_artifact_id, stdin, stdout, stderr, compile_output, time_ms, memory_kb, error_message, created_at, finished_at, updated_at
-FROM runs
-WHERE id = $1
-`
-
-func (q *Queries) GetRunByID(ctx context.Context, id int64) (Run, error) {
-	row := q.db.QueryRow(ctx, getRunByID, id)
-	var i Run
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.ProblemID,
-		&i.LanguageID,
-		&i.Status,
-		&i.SourceArtifactID,
-		&i.Stdin,
-		&i.Stdout,
-		&i.Stderr,
-		&i.CompileOutput,
-		&i.TimeMs,
-		&i.MemoryKb,
-		&i.ErrorMessage,
-		&i.CreatedAt,
-		&i.FinishedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const getSubmissionByID = `-- name: GetSubmissionByID :one
-SELECT s.id, s.user_id, s.problem_id, s.contest_id, s.language_id, s.testcase_set_id, s.status, s.source_artifact_id, s.submitted_at, s.judged_at, s.first_judged_at, s.updated_at, s.effective_attempt_id, (CASE WHEN s.status = 'judged' THEN a.status ELSE s.status END)::text AS outcome_status
-FROM submissions s
-LEFT JOIN judge_attempts a ON a.id = s.effective_attempt_id
-WHERE s.id = $1
-`
-
-type GetSubmissionByIDRow struct {
-	Submission    Submission `db:"submission" json:"submission"`
-	OutcomeStatus string     `db:"outcome_status" json:"outcome_status"`
-}
-
-func (q *Queries) GetSubmissionByID(ctx context.Context, id int64) (GetSubmissionByIDRow, error) {
-	row := q.db.QueryRow(ctx, getSubmissionByID, id)
-	var i GetSubmissionByIDRow
-	err := row.Scan(
-		&i.Submission.ID,
-		&i.Submission.UserID,
-		&i.Submission.ProblemID,
-		&i.Submission.ContestID,
-		&i.Submission.LanguageID,
-		&i.Submission.TestcaseSetID,
-		&i.Submission.Status,
-		&i.Submission.SourceArtifactID,
-		&i.Submission.SubmittedAt,
-		&i.Submission.JudgedAt,
-		&i.Submission.FirstJudgedAt,
-		&i.Submission.UpdatedAt,
-		&i.Submission.EffectiveAttemptID,
-		&i.OutcomeStatus,
-	)
-	return i, err
-}
-
-const listContestProblemSubmissionsForProjection = `-- name: ListContestProblemSubmissionsForProjection :many
-SELECT s.id,
-       a.status,
-       s.submitted_at
-FROM submissions s
-JOIN judge_attempts a ON a.id = s.effective_attempt_id
-WHERE s.contest_id = $1
-  AND s.user_id = $2
-  AND s.problem_id = $3
-  AND s.status = 'judged'
-ORDER BY s.submitted_at, s.id
-`
-
-type ListContestProblemSubmissionsForProjectionParams struct {
+type GetRejudgeTargetRow struct {
+	ProblemID pgtype.Int8 `db:"problem_id" json:"problem_id"`
 	ContestID pgtype.Int8 `db:"contest_id" json:"contest_id"`
-	UserID    int64       `db:"user_id" json:"user_id"`
-	ProblemID int64       `db:"problem_id" json:"problem_id"`
 }
 
-type ListContestProblemSubmissionsForProjectionRow struct {
-	ID          int64              `db:"id" json:"id"`
-	Status      string             `db:"status" json:"status"`
-	SubmittedAt pgtype.Timestamptz `db:"submitted_at" json:"submitted_at"`
+// The target is immutable. Authorize before loading a potentially large batch.
+func (q *Queries) GetRejudgeTarget(ctx context.Context, id int64) (GetRejudgeTargetRow, error) {
+	row := q.db.QueryRow(ctx, getRejudgeTarget, id)
+	var i GetRejudgeTargetRow
+	err := row.Scan(&i.ProblemID, &i.ContestID)
+	return i, err
 }
 
-func (q *Queries) ListContestProblemSubmissionsForProjection(ctx context.Context, arg ListContestProblemSubmissionsForProjectionParams) ([]ListContestProblemSubmissionsForProjectionRow, error) {
-	rows, err := q.db.Query(ctx, listContestProblemSubmissionsForProjection, arg.ContestID, arg.UserID, arg.ProblemID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListContestProblemSubmissionsForProjectionRow
-	for rows.Next() {
-		var i ListContestProblemSubmissionsForProjectionRow
-		if err := rows.Scan(&i.ID, &i.Status, &i.SubmittedAt); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listEligibleContestSubmissionsForRejudge = `-- name: ListEligibleContestSubmissionsForRejudge :many
-SELECT id, user_id, problem_id, contest_id, language_id, testcase_set_id, status, source_artifact_id, submitted_at, judged_at, first_judged_at, updated_at, effective_attempt_id
-FROM submissions
-WHERE contest_id = $1
-  AND status = 'judged'
-ORDER BY id
+const insertJudgeCaseResults = `-- name: InsertJudgeCaseResults :exec
+INSERT INTO test_case_results (judge_attempt_id, case_index, verdict, time_ms, memory_kb)
+SELECT $1::bigint, unnest($2::integer[]),
+       unnest($3::smallint[]), unnest($4::integer[]),
+       nullif(unnest($5::integer[]), 0)
 `
 
-func (q *Queries) ListEligibleContestSubmissionsForRejudge(ctx context.Context, contestID pgtype.Int8) ([]Submission, error) {
-	rows, err := q.db.Query(ctx, listEligibleContestSubmissionsForRejudge, contestID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []Submission
-	for rows.Next() {
-		var i Submission
-		if err := rows.Scan(
-			&i.ID,
-			&i.UserID,
-			&i.ProblemID,
-			&i.ContestID,
-			&i.LanguageID,
-			&i.TestcaseSetID,
-			&i.Status,
-			&i.SourceArtifactID,
-			&i.SubmittedAt,
-			&i.JudgedAt,
-			&i.FirstJudgedAt,
-			&i.UpdatedAt,
-			&i.EffectiveAttemptID,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+type InsertJudgeCaseResultsParams struct {
+	AttemptID  int64   `db:"attempt_id" json:"attempt_id"`
+	Indices    []int32 `db:"indices" json:"indices"`
+	Verdicts   []int16 `db:"verdicts" json:"verdicts"`
+	TimesMs    []int32 `db:"times_ms" json:"times_ms"`
+	MemoriesKb []int32 `db:"memories_kb" json:"memories_kb"`
 }
 
-const listEligibleProblemSubmissionsForRejudge = `-- name: ListEligibleProblemSubmissionsForRejudge :many
-SELECT id, user_id, problem_id, contest_id, language_id, testcase_set_id, status, source_artifact_id, submitted_at, judged_at, first_judged_at, updated_at, effective_attempt_id
-FROM submissions
-WHERE problem_id = $1
-  AND contest_id IS NULL
-  AND status = 'judged'
-ORDER BY id
-`
-
-func (q *Queries) ListEligibleProblemSubmissionsForRejudge(ctx context.Context, problemID int64) ([]Submission, error) {
-	rows, err := q.db.Query(ctx, listEligibleProblemSubmissionsForRejudge, problemID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []Submission
-	for rows.Next() {
-		var i Submission
-		if err := rows.Scan(
-			&i.ID,
-			&i.UserID,
-			&i.ProblemID,
-			&i.ContestID,
-			&i.LanguageID,
-			&i.TestcaseSetID,
-			&i.Status,
-			&i.SourceArtifactID,
-			&i.SubmittedAt,
-			&i.JudgedAt,
-			&i.FirstJudgedAt,
-			&i.UpdatedAt,
-			&i.EffectiveAttemptID,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listExpiredRuns = `-- name: ListExpiredRuns :many
-SELECT
-    runs.id,
-    runs.source_artifact_id,
-    artifacts.storage_key
-FROM runs
-LEFT JOIN artifacts ON artifacts.id = runs.source_artifact_id
-WHERE runs.status NOT IN ('queued', 'running')
-  AND runs.created_at < $1
-ORDER BY runs.created_at, runs.id
-LIMIT $2
-`
-
-type ListExpiredRunsParams struct {
-	CreatedBefore pgtype.Timestamptz `db:"created_before" json:"created_before"`
-	Limit         int32              `db:"limit" json:"limit"`
-}
-
-type ListExpiredRunsRow struct {
-	ID               int64       `db:"id" json:"id"`
-	SourceArtifactID pgtype.Int8 `db:"source_artifact_id" json:"source_artifact_id"`
-	StorageKey       pgtype.Text `db:"storage_key" json:"storage_key"`
-}
-
-// Self-runs past the retention window, with the storage key of the object that
-// has to be removed before the row.
-//
-// Terminal status only. A run that never finished is MarkStaleRunsSystemError's
-// business; deleting something that might still be executing would be
-// indefensible, and that sweep has already terminated anything older than half
-// an hour anyway.
-//
-// LEFT JOIN so a run whose artifact is already gone is still deleted. An inner
-// join would hide exactly the rows that most need removing.
-func (q *Queries) ListExpiredRuns(ctx context.Context, arg ListExpiredRunsParams) ([]ListExpiredRunsRow, error) {
-	rows, err := q.db.Query(ctx, listExpiredRuns, arg.CreatedBefore, arg.Limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListExpiredRunsRow
-	for rows.Next() {
-		var i ListExpiredRunsRow
-		if err := rows.Scan(&i.ID, &i.SourceArtifactID, &i.StorageKey); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listJudgeAttemptsByRejudgeBatch = `-- name: ListJudgeAttemptsByRejudgeBatch :many
-SELECT id, submission_id, run_id, task_id, rejudge_batch_id, attempt_no, protocol_version, judge_core_version, judge_engine, judge_agent_id, language_id, language_runtime, sandbox_backend, sandbox_profile, testcase_set_id, testcase_set_hash, checker_hash, validator_hash, status, time_ms, memory_kb, first_failed_case_index, first_failed_group, compile_output_summary, stderr_summary, checker_message, error_class, error_message, manifest, trace_id, started_at, finished_at, created_at, updated_at
-FROM judge_attempts
-WHERE rejudge_batch_id = $1
-ORDER BY id
-`
-
-func (q *Queries) ListJudgeAttemptsByRejudgeBatch(ctx context.Context, rejudgeBatchID pgtype.Int8) ([]JudgeAttempt, error) {
-	rows, err := q.db.Query(ctx, listJudgeAttemptsByRejudgeBatch, rejudgeBatchID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []JudgeAttempt
-	for rows.Next() {
-		var i JudgeAttempt
-		if err := rows.Scan(
-			&i.ID,
-			&i.SubmissionID,
-			&i.RunID,
-			&i.TaskID,
-			&i.RejudgeBatchID,
-			&i.AttemptNo,
-			&i.ProtocolVersion,
-			&i.JudgeCoreVersion,
-			&i.JudgeEngine,
-			&i.JudgeAgentID,
-			&i.LanguageID,
-			&i.LanguageRuntime,
-			&i.SandboxBackend,
-			&i.SandboxProfile,
-			&i.TestcaseSetID,
-			&i.TestcaseSetHash,
-			&i.CheckerHash,
-			&i.ValidatorHash,
-			&i.Status,
-			&i.TimeMs,
-			&i.MemoryKb,
-			&i.FirstFailedCaseIndex,
-			&i.FirstFailedGroup,
-			&i.CompileOutputSummary,
-			&i.StderrSummary,
-			&i.CheckerMessage,
-			&i.ErrorClass,
-			&i.ErrorMessage,
-			&i.Manifest,
-			&i.TraceID,
-			&i.StartedAt,
-			&i.FinishedAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listJudgeAttemptsBySubmissionID = `-- name: ListJudgeAttemptsBySubmissionID :many
-SELECT id, submission_id, run_id, task_id, rejudge_batch_id, attempt_no, protocol_version, judge_core_version, judge_engine, judge_agent_id, language_id, language_runtime, sandbox_backend, sandbox_profile, testcase_set_id, testcase_set_hash, checker_hash, validator_hash, status, time_ms, memory_kb, first_failed_case_index, first_failed_group, compile_output_summary, stderr_summary, checker_message, error_class, error_message, manifest, trace_id, started_at, finished_at, created_at, updated_at
-FROM judge_attempts
-WHERE submission_id = $1
-ORDER BY attempt_no DESC, id DESC
-`
-
-func (q *Queries) ListJudgeAttemptsBySubmissionID(ctx context.Context, submissionID pgtype.Int8) ([]JudgeAttempt, error) {
-	rows, err := q.db.Query(ctx, listJudgeAttemptsBySubmissionID, submissionID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []JudgeAttempt
-	for rows.Next() {
-		var i JudgeAttempt
-		if err := rows.Scan(
-			&i.ID,
-			&i.SubmissionID,
-			&i.RunID,
-			&i.TaskID,
-			&i.RejudgeBatchID,
-			&i.AttemptNo,
-			&i.ProtocolVersion,
-			&i.JudgeCoreVersion,
-			&i.JudgeEngine,
-			&i.JudgeAgentID,
-			&i.LanguageID,
-			&i.LanguageRuntime,
-			&i.SandboxBackend,
-			&i.SandboxProfile,
-			&i.TestcaseSetID,
-			&i.TestcaseSetHash,
-			&i.CheckerHash,
-			&i.ValidatorHash,
-			&i.Status,
-			&i.TimeMs,
-			&i.MemoryKb,
-			&i.FirstFailedCaseIndex,
-			&i.FirstFailedGroup,
-			&i.CompileOutputSummary,
-			&i.StderrSummary,
-			&i.CheckerMessage,
-			&i.ErrorClass,
-			&i.ErrorMessage,
-			&i.Manifest,
-			&i.TraceID,
-			&i.StartedAt,
-			&i.FinishedAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+func (q *Queries) InsertJudgeCaseResults(ctx context.Context, arg InsertJudgeCaseResultsParams) error {
+	_, err := q.db.Exec(ctx, insertJudgeCaseResults,
+		arg.AttemptID,
+		arg.Indices,
+		arg.Verdicts,
+		arg.TimesMs,
+		arg.MemoriesKb,
+	)
+	return err
 }
 
 const listJudgeCaseResultsByAttemptID = `-- name: ListJudgeCaseResultsByAttemptID :many
-SELECT id, attempt_id, case_index, group_name, testcase_key, status, score, time_ms, memory_kb, exit_code, signal, checker_message, output_diff_summary, created_at
-FROM judge_case_results
-WHERE attempt_id = $1
-ORDER BY case_index
+SELECT judge_attempt_id, case_index, verdict, time_ms, memory_kb FROM test_case_results WHERE judge_attempt_id = $1 ORDER BY case_index
 `
 
-func (q *Queries) ListJudgeCaseResultsByAttemptID(ctx context.Context, attemptID int64) ([]JudgeCaseResult, error) {
-	rows, err := q.db.Query(ctx, listJudgeCaseResultsByAttemptID, attemptID)
+func (q *Queries) ListJudgeCaseResultsByAttemptID(ctx context.Context, judgeAttemptID int64) ([]TestCaseResult, error) {
+	rows, err := q.db.Query(ctx, listJudgeCaseResultsByAttemptID, judgeAttemptID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []JudgeCaseResult
+	var items []TestCaseResult
 	for rows.Next() {
-		var i JudgeCaseResult
+		var i TestCaseResult
 		if err := rows.Scan(
-			&i.ID,
-			&i.AttemptID,
+			&i.JudgeAttemptID,
 			&i.CaseIndex,
-			&i.GroupName,
-			&i.TestcaseKey,
-			&i.Status,
-			&i.Score,
+			&i.Verdict,
 			&i.TimeMs,
 			&i.MemoryKb,
-			&i.ExitCode,
-			&i.Signal,
-			&i.CheckerMessage,
-			&i.OutputDiffSummary,
-			&i.CreatedAt,
 		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listJudgeTasksBySubmissionIDs = `-- name: ListJudgeTasksBySubmissionIDs :many
-SELECT id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-FROM judge_tasks
-WHERE submission_id = ANY($1::bigint[])
-`
-
-func (q *Queries) ListJudgeTasksBySubmissionIDs(ctx context.Context, submissionIds []int64) ([]JudgeTask, error) {
-	rows, err := q.db.Query(ctx, listJudgeTasksBySubmissionIDs, submissionIds)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []JudgeTask
-	for rows.Next() {
-		var i JudgeTask
-		if err := rows.Scan(
-			&i.ID,
-			&i.SubmissionID,
-			&i.StreamID,
-			&i.Status,
-			&i.Attempts,
-			&i.NextRunAt,
-			&i.LastError,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.RunID,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listOrphanedRunArtifacts = `-- name: ListOrphanedRunArtifacts :many
-SELECT artifacts.id, artifacts.storage_key
-FROM artifacts
-LEFT JOIN runs ON runs.source_artifact_id = artifacts.id
-WHERE artifacts.owner_type = 'run'
-  AND artifacts.kind = 'source'
-  AND artifacts.created_at < $1
-  AND runs.id IS NULL
-ORDER BY artifacts.created_at, artifacts.id
-LIMIT $2
-`
-
-type ListOrphanedRunArtifactsParams struct {
-	CreatedBefore pgtype.Timestamptz `db:"created_before" json:"created_before"`
-	Limit         int32              `db:"limit" json:"limit"`
-}
-
-type ListOrphanedRunArtifactsRow struct {
-	ID         int64  `db:"id" json:"id"`
-	StorageKey string `db:"storage_key" json:"storage_key"`
-}
-
-// Run source objects that no run points at.
-//
-// These are left by a run whose source was uploaded and whose admission was then
-// refused, or whose process died in between: the object is written before the
-// decision is made, so the decision is the only place that can undo it, and a
-// crash has no place at all. Without this sweep such an object is invisible to
-// every other query in the system and stays forever.
-//
-// Scoped to owner_type = 'run' and kind = 'source' so a submission's source,
-// which is kept for rejudge, can never be picked up.
-func (q *Queries) ListOrphanedRunArtifacts(ctx context.Context, arg ListOrphanedRunArtifactsParams) ([]ListOrphanedRunArtifactsRow, error) {
-	rows, err := q.db.Query(ctx, listOrphanedRunArtifacts, arg.CreatedBefore, arg.Limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListOrphanedRunArtifactsRow
-	for rows.Next() {
-		var i ListOrphanedRunArtifactsRow
-		if err := rows.Scan(&i.ID, &i.StorageKey); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -1953,32 +469,36 @@ func (q *Queries) ListOrphanedRunArtifacts(ctx context.Context, arg ListOrphaned
 }
 
 const listRejudgeBatchItems = `-- name: ListRejudgeBatchItems :many
-SELECT id, batch_id, submission_id, task_id, attempt_id, status, error_message, started_at, finished_at, created_at, updated_at
-FROM rejudge_batch_items
-WHERE batch_id = $1
-ORDER BY id
+SELECT id, submission_id, status, created_at, dispatched_at, finished_at, updated_at
+FROM judge_attempts WHERE rejudge_batch_id = $1 ORDER BY submission_id
 `
 
-func (q *Queries) ListRejudgeBatchItems(ctx context.Context, batchID int64) ([]RejudgeBatchItem, error) {
-	rows, err := q.db.Query(ctx, listRejudgeBatchItems, batchID)
+type ListRejudgeBatchItemsRow struct {
+	ID           int64              `db:"id" json:"id"`
+	SubmissionID int64              `db:"submission_id" json:"submission_id"`
+	Status       int16              `db:"status" json:"status"`
+	CreatedAt    pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	DispatchedAt pgtype.Timestamptz `db:"dispatched_at" json:"dispatched_at"`
+	FinishedAt   pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
+	UpdatedAt    pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+}
+
+func (q *Queries) ListRejudgeBatchItems(ctx context.Context, rejudgeBatchID pgtype.Int8) ([]ListRejudgeBatchItemsRow, error) {
+	rows, err := q.db.Query(ctx, listRejudgeBatchItems, rejudgeBatchID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []RejudgeBatchItem
+	var items []ListRejudgeBatchItemsRow
 	for rows.Next() {
-		var i RejudgeBatchItem
+		var i ListRejudgeBatchItemsRow
 		if err := rows.Scan(
 			&i.ID,
-			&i.BatchID,
 			&i.SubmissionID,
-			&i.TaskID,
-			&i.AttemptID,
 			&i.Status,
-			&i.ErrorMessage,
-			&i.StartedAt,
-			&i.FinishedAt,
 			&i.CreatedAt,
+			&i.DispatchedAt,
+			&i.FinishedAt,
 			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
@@ -1992,58 +512,115 @@ func (q *Queries) ListRejudgeBatchItems(ctx context.Context, batchID int64) ([]R
 }
 
 const listRejudgeBatches = `-- name: ListRejudgeBatches :many
-SELECT id, problem_id, contest_id, requested_by, status, reason, filters, total_count, completed_count, failed_count, canceled_count, error_message, started_at, finished_at, created_at, updated_at
-FROM rejudge_batches
-WHERE ($1::bigint IS NULL OR problem_id = $1::bigint)
-  AND ($2::bigint IS NULL OR contest_id = $2::bigint)
-  AND ($3::bigint IS NULL OR requested_by = $3::bigint)
-  AND ($4::text IS NULL OR status = $4::text)
-ORDER BY created_at DESC, id DESC
-LIMIT $6 OFFSET $5
+WITH progress AS (
+    SELECT b.id, count(*)::integer AS total_count,
+           (count(*) FILTER (WHERE a.status = 3))::integer AS completed_count,
+           (count(*) FILTER (WHERE a.status = 4))::integer AS failed_count,
+           (count(*) FILTER (WHERE a.status = 5))::integer AS canceled_count,
+           CASE WHEN bool_and(a.finished_at IS NOT NULL) THEN max(a.finished_at) END AS finished_at,
+           (CASE
+               WHEN b.canceled_at IS NOT NULL THEN 'canceled'
+               WHEN bool_and(a.status = 0 AND a.dispatched_at IS NULL) THEN 'queued'
+               WHEN bool_or(a.finished_at IS NULL) THEN 'running'
+               WHEN bool_or(a.status = 4) THEN 'failed'
+               WHEN bool_or(a.status = 5) THEN 'canceled'
+               ELSE 'completed'
+           END)::text AS batch_status
+    FROM rejudge_batches b
+    JOIN judge_attempts a ON a.rejudge_batch_id = b.id
+    LEFT JOIN contests c ON c.id = b.contest_id
+    WHERE ($4::bigint IS NULL OR b.id = $4)
+      AND ($5::bigint IS NULL OR b.problem_id = $5)
+      AND ($6::bigint IS NULL OR b.contest_id = $6)
+      AND ($7::bigint IS NULL OR b.requested_by_user_id = $7)
+      -- ID lookups are authorized by the service/transaction. On list reads,
+      -- apply the current target grants before aggregation, count and paging.
+      AND ($4::bigint IS NOT NULL OR EXISTS (
+          SELECT 1 FROM users u
+          WHERE u.id = $8::bigint AND u.status = 1 AND u.deleted_at IS NULL
+            AND (c.owner_user_id = u.id OR EXISTS (
+                SELECT 1 FROM role_assignments ra
+                JOIN roles r ON r.id = ra.role_id
+                JOIN role_permissions rp ON rp.role_id = r.id
+                WHERE ra.user_id = u.id AND (
+                    (r.scope = 1 AND ra.contest_id IS NULL AND (
+                        (b.problem_id IS NOT NULL AND rp.permission_code = 'submission.rejudge')
+                        OR (b.contest_id IS NOT NULL AND rp.permission_code = 'contest.manage_all')
+                    ))
+                    OR (r.scope = 2 AND ra.contest_id = c.id AND c.deleted_at IS NULL
+                        AND rp.permission_code IN ('contest.manage', 'contest.judge'))
+                )
+            ))
+      ))
+    GROUP BY b.id
+)
+SELECT b.id, b.problem_id, b.contest_id, b.requested_by_user_id, b.request_reason, b.requested_at, b.canceled_by_user_id, b.cancel_reason, b.canceled_at, p.total_count, p.completed_count, p.failed_count, p.canceled_count,
+       p.finished_at::timestamptz AS finished_at, p.batch_status, count(*) OVER () AS matching_count
+FROM progress p JOIN rejudge_batches b ON b.id = p.id
+WHERE $1::text IS NULL OR p.batch_status = $1
+ORDER BY b.requested_at DESC, b.id DESC
+LIMIT $3 OFFSET $2
 `
 
 type ListRejudgeBatchesParams struct {
-	ProblemID   pgtype.Int8 `db:"problem_id" json:"problem_id"`
-	ContestID   pgtype.Int8 `db:"contest_id" json:"contest_id"`
-	RequestedBy pgtype.Int8 `db:"requested_by" json:"requested_by"`
-	Status      pgtype.Text `db:"status" json:"status"`
-	Offset      int32       `db:"offset" json:"offset"`
-	Limit       int32       `db:"limit" json:"limit"`
+	Status            pgtype.Text `db:"status" json:"status"`
+	Offset            int32       `db:"offset" json:"offset"`
+	Limit             int32       `db:"limit" json:"limit"`
+	BatchID           pgtype.Int8 `db:"batch_id" json:"batch_id"`
+	ProblemID         pgtype.Int8 `db:"problem_id" json:"problem_id"`
+	ContestID         pgtype.Int8 `db:"contest_id" json:"contest_id"`
+	RequestedByUserID pgtype.Int8 `db:"requested_by_user_id" json:"requested_by_user_id"`
+	ViewerID          int64       `db:"viewer_id" json:"viewer_id"`
 }
 
-func (q *Queries) ListRejudgeBatches(ctx context.Context, arg ListRejudgeBatchesParams) ([]RejudgeBatch, error) {
+type ListRejudgeBatchesRow struct {
+	RejudgeBatch   RejudgeBatch       `db:"rejudge_batch" json:"rejudge_batch"`
+	TotalCount     int32              `db:"total_count" json:"total_count"`
+	CompletedCount int32              `db:"completed_count" json:"completed_count"`
+	FailedCount    int32              `db:"failed_count" json:"failed_count"`
+	CanceledCount  int32              `db:"canceled_count" json:"canceled_count"`
+	FinishedAt     pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
+	BatchStatus    string             `db:"batch_status" json:"batch_status"`
+	MatchingCount  int64              `db:"matching_count" json:"matching_count"`
+}
+
+// Filter aggregate status before pagination. The same query handles a single
+// batch, including the read-back within the create/cancel transaction.
+func (q *Queries) ListRejudgeBatches(ctx context.Context, arg ListRejudgeBatchesParams) ([]ListRejudgeBatchesRow, error) {
 	rows, err := q.db.Query(ctx, listRejudgeBatches,
-		arg.ProblemID,
-		arg.ContestID,
-		arg.RequestedBy,
 		arg.Status,
 		arg.Offset,
 		arg.Limit,
+		arg.BatchID,
+		arg.ProblemID,
+		arg.ContestID,
+		arg.RequestedByUserID,
+		arg.ViewerID,
 	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []RejudgeBatch
+	var items []ListRejudgeBatchesRow
 	for rows.Next() {
-		var i RejudgeBatch
+		var i ListRejudgeBatchesRow
 		if err := rows.Scan(
-			&i.ID,
-			&i.ProblemID,
-			&i.ContestID,
-			&i.RequestedBy,
-			&i.Status,
-			&i.Reason,
-			&i.Filters,
+			&i.RejudgeBatch.ID,
+			&i.RejudgeBatch.ProblemID,
+			&i.RejudgeBatch.ContestID,
+			&i.RejudgeBatch.RequestedByUserID,
+			&i.RejudgeBatch.RequestReason,
+			&i.RejudgeBatch.RequestedAt,
+			&i.RejudgeBatch.CanceledByUserID,
+			&i.RejudgeBatch.CancelReason,
+			&i.RejudgeBatch.CanceledAt,
 			&i.TotalCount,
 			&i.CompletedCount,
 			&i.FailedCount,
 			&i.CanceledCount,
-			&i.ErrorMessage,
-			&i.StartedAt,
 			&i.FinishedAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
+			&i.BatchStatus,
+			&i.MatchingCount,
 		); err != nil {
 			return nil, err
 		}
@@ -2056,19 +633,36 @@ func (q *Queries) ListRejudgeBatches(ctx context.Context, arg ListRejudgeBatches
 }
 
 const listSubmissionOutcomesByAttemptIDs = `-- name: ListSubmissionOutcomesByAttemptIDs :many
-SELECT a.id, a.submission_id, a.run_id, a.task_id, a.rejudge_batch_id, a.attempt_no, a.protocol_version, a.judge_core_version, a.judge_engine, a.judge_agent_id, a.language_id, a.language_runtime, a.sandbox_backend, a.sandbox_profile, a.testcase_set_id, a.testcase_set_hash, a.checker_hash, a.validator_hash, a.status, a.time_ms, a.memory_kb, a.first_failed_case_index, a.first_failed_group, a.compile_output_summary, a.stderr_summary, a.checker_message, a.error_class, a.error_message, a.manifest, a.trace_id, a.started_at, a.finished_at, a.created_at, a.updated_at, c.output_diff_summary AS first_failed_case_diff
+SELECT a.id, a.submission_id, a.status, a.verdict, a.language_runtime, a.trace_id,
+       a.compile_output, a.error_message, a.dispatched_at, a.finished_at, a.updated_at,
+       coalesce(max(t.time_ms), -1)::integer AS max_time_ms,
+       coalesce(max(t.memory_kb), -1)::integer AS max_memory_kb,
+       coalesce(min(t.case_index) FILTER (WHERE t.verdict <> 1), 0)::integer AS first_failed_case_index
 FROM judge_attempts a
-LEFT JOIN judge_case_results c
-       ON c.attempt_id = a.id AND c.case_index = a.first_failed_case_index
+LEFT JOIN test_case_results t ON t.judge_attempt_id = a.id
 WHERE a.id = ANY($1::bigint[])
+GROUP BY a.id
 `
 
 type ListSubmissionOutcomesByAttemptIDsRow struct {
-	JudgeAttempt        JudgeAttempt `db:"judge_attempt" json:"judge_attempt"`
-	FirstFailedCaseDiff pgtype.Text  `db:"first_failed_case_diff" json:"first_failed_case_diff"`
+	ID                   int64              `db:"id" json:"id"`
+	SubmissionID         int64              `db:"submission_id" json:"submission_id"`
+	Status               int16              `db:"status" json:"status"`
+	Verdict              pgtype.Int2        `db:"verdict" json:"verdict"`
+	LanguageRuntime      pgtype.Text        `db:"language_runtime" json:"language_runtime"`
+	TraceID              pgtype.Text        `db:"trace_id" json:"trace_id"`
+	CompileOutput        pgtype.Text        `db:"compile_output" json:"compile_output"`
+	ErrorMessage         pgtype.Text        `db:"error_message" json:"error_message"`
+	DispatchedAt         pgtype.Timestamptz `db:"dispatched_at" json:"dispatched_at"`
+	FinishedAt           pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
+	UpdatedAt            pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	MaxTimeMs            int32              `db:"max_time_ms" json:"max_time_ms"`
+	MaxMemoryKb          int32              `db:"max_memory_kb" json:"max_memory_kb"`
+	FirstFailedCaseIndex int32              `db:"first_failed_case_index" json:"first_failed_case_index"`
 }
 
-// Callers pass the effective attempt IDs from the submission records they read.
+// Page and detail reads pin attempt IDs before visibility checks. Aggregate
+// only those visible IDs and never select source, stderr or case contents.
 func (q *Queries) ListSubmissionOutcomesByAttemptIDs(ctx context.Context, attemptIds []int64) ([]ListSubmissionOutcomesByAttemptIDsRow, error) {
 	rows, err := q.db.Query(ctx, listSubmissionOutcomesByAttemptIDs, attemptIds)
 	if err != nil {
@@ -2079,41 +673,20 @@ func (q *Queries) ListSubmissionOutcomesByAttemptIDs(ctx context.Context, attemp
 	for rows.Next() {
 		var i ListSubmissionOutcomesByAttemptIDsRow
 		if err := rows.Scan(
-			&i.JudgeAttempt.ID,
-			&i.JudgeAttempt.SubmissionID,
-			&i.JudgeAttempt.RunID,
-			&i.JudgeAttempt.TaskID,
-			&i.JudgeAttempt.RejudgeBatchID,
-			&i.JudgeAttempt.AttemptNo,
-			&i.JudgeAttempt.ProtocolVersion,
-			&i.JudgeAttempt.JudgeCoreVersion,
-			&i.JudgeAttempt.JudgeEngine,
-			&i.JudgeAttempt.JudgeAgentID,
-			&i.JudgeAttempt.LanguageID,
-			&i.JudgeAttempt.LanguageRuntime,
-			&i.JudgeAttempt.SandboxBackend,
-			&i.JudgeAttempt.SandboxProfile,
-			&i.JudgeAttempt.TestcaseSetID,
-			&i.JudgeAttempt.TestcaseSetHash,
-			&i.JudgeAttempt.CheckerHash,
-			&i.JudgeAttempt.ValidatorHash,
-			&i.JudgeAttempt.Status,
-			&i.JudgeAttempt.TimeMs,
-			&i.JudgeAttempt.MemoryKb,
-			&i.JudgeAttempt.FirstFailedCaseIndex,
-			&i.JudgeAttempt.FirstFailedGroup,
-			&i.JudgeAttempt.CompileOutputSummary,
-			&i.JudgeAttempt.StderrSummary,
-			&i.JudgeAttempt.CheckerMessage,
-			&i.JudgeAttempt.ErrorClass,
-			&i.JudgeAttempt.ErrorMessage,
-			&i.JudgeAttempt.Manifest,
-			&i.JudgeAttempt.TraceID,
-			&i.JudgeAttempt.StartedAt,
-			&i.JudgeAttempt.FinishedAt,
-			&i.JudgeAttempt.CreatedAt,
-			&i.JudgeAttempt.UpdatedAt,
-			&i.FirstFailedCaseDiff,
+			&i.ID,
+			&i.SubmissionID,
+			&i.Status,
+			&i.Verdict,
+			&i.LanguageRuntime,
+			&i.TraceID,
+			&i.CompileOutput,
+			&i.ErrorMessage,
+			&i.DispatchedAt,
+			&i.FinishedAt,
+			&i.UpdatedAt,
+			&i.MaxTimeMs,
+			&i.MaxMemoryKb,
+			&i.FirstFailedCaseIndex,
 		); err != nil {
 			return nil, err
 		}
@@ -2125,1261 +698,386 @@ func (q *Queries) ListSubmissionOutcomesByAttemptIDs(ctx context.Context, attemp
 	return items, nil
 }
 
-const listSubmissions = `-- name: ListSubmissions :many
-SELECT s.id, s.user_id, s.problem_id, s.contest_id, s.language_id, s.testcase_set_id, s.status, s.source_artifact_id, s.submitted_at, s.judged_at, s.first_judged_at, s.updated_at, s.effective_attempt_id, (CASE WHEN s.status = 'judged' THEN a.status ELSE s.status END)::text AS outcome_status
-FROM submissions s
-LEFT JOIN judge_attempts a ON a.id = s.effective_attempt_id
-WHERE ($1::bigint IS NULL OR s.user_id = $1::bigint)
-  AND ($2::bigint IS NULL OR s.problem_id = $2::bigint)
-  AND ($3::bigint IS NULL OR s.contest_id = $3::bigint)
-  AND ($4::text IS NULL OR (CASE WHEN s.status = 'judged' THEN a.status ELSE s.status END) = $4::text)
-ORDER BY s.submitted_at DESC, s.id DESC
-LIMIT $6 OFFSET $5
+const lockContestRejudgeProblems = `-- name: LockContestRejudgeProblems :exec
+SELECT p.id FROM problems p
+JOIN contest_problems cp ON cp.problem_id = p.id
+WHERE cp.contest_id = $1 ORDER BY p.id FOR SHARE OF p
 `
 
-type ListSubmissionsParams struct {
-	UserID    pgtype.Int8 `db:"user_id" json:"user_id"`
-	ProblemID pgtype.Int8 `db:"problem_id" json:"problem_id"`
+func (q *Queries) LockContestRejudgeProblems(ctx context.Context, contestID int64) error {
+	_, err := q.db.Exec(ctx, lockContestRejudgeProblems, contestID)
+	return err
+}
+
+const lockJudgeAttemptForResult = `-- name: LockJudgeAttemptForResult :one
+SELECT a.status, s.contest_id, s.user_id, t.case_count
+FROM judge_attempts a
+JOIN submissions s ON s.id = a.submission_id
+JOIN test_case_sets t ON t.id = a.test_case_set_id
+WHERE a.id = $1 FOR UPDATE OF a
+`
+
+type LockJudgeAttemptForResultRow struct {
+	Status    int16       `db:"status" json:"status"`
 	ContestID pgtype.Int8 `db:"contest_id" json:"contest_id"`
-	Status    pgtype.Text `db:"status" json:"status"`
-	Offset    int32       `db:"offset" json:"offset"`
-	Limit     int32       `db:"limit" json:"limit"`
+	UserID    int64       `db:"user_id" json:"user_id"`
+	CaseCount int32       `db:"case_count" json:"case_count"`
 }
 
-type ListSubmissionsRow struct {
-	Submission    Submission `db:"submission" json:"submission"`
-	OutcomeStatus string     `db:"outcome_status" json:"outcome_status"`
-}
-
-func (q *Queries) ListSubmissions(ctx context.Context, arg ListSubmissionsParams) ([]ListSubmissionsRow, error) {
-	rows, err := q.db.Query(ctx, listSubmissions,
-		arg.UserID,
-		arg.ProblemID,
-		arg.ContestID,
-		arg.Status,
-		arg.Offset,
-		arg.Limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListSubmissionsRow
-	for rows.Next() {
-		var i ListSubmissionsRow
-		if err := rows.Scan(
-			&i.Submission.ID,
-			&i.Submission.UserID,
-			&i.Submission.ProblemID,
-			&i.Submission.ContestID,
-			&i.Submission.LanguageID,
-			&i.Submission.TestcaseSetID,
-			&i.Submission.Status,
-			&i.Submission.SourceArtifactID,
-			&i.Submission.SubmittedAt,
-			&i.Submission.JudgedAt,
-			&i.Submission.FirstJudgedAt,
-			&i.Submission.UpdatedAt,
-			&i.Submission.EffectiveAttemptID,
-			&i.OutcomeStatus,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listSubmissionsByUserBefore = `-- name: ListSubmissionsByUserBefore :many
-SELECT s.id, s.user_id, s.problem_id, s.contest_id, s.language_id, s.testcase_set_id, s.status, s.source_artifact_id, s.submitted_at, s.judged_at, s.first_judged_at, s.updated_at, s.effective_attempt_id, (CASE WHEN s.status = 'judged' THEN a.status ELSE s.status END)::text AS outcome_status
-FROM submissions s
-LEFT JOIN judge_attempts a ON a.id = s.effective_attempt_id
-WHERE s.user_id = $1
-  AND (s.submitted_at, s.id) < (
-      $2::timestamptz,
-      $3::bigint
-  )
-ORDER BY s.submitted_at DESC, s.id DESC
-LIMIT $4
-`
-
-type ListSubmissionsByUserBeforeParams struct {
-	UserID            int64              `db:"user_id" json:"user_id"`
-	BeforeSubmittedAt pgtype.Timestamptz `db:"before_submitted_at" json:"before_submitted_at"`
-	BeforeID          int64              `db:"before_id" json:"before_id"`
-	Limit             int32              `db:"limit" json:"limit"`
-}
-
-type ListSubmissionsByUserBeforeRow struct {
-	Submission    Submission `db:"submission" json:"submission"`
-	OutcomeStatus string     `db:"outcome_status" json:"outcome_status"`
-}
-
-func (q *Queries) ListSubmissionsByUserBefore(ctx context.Context, arg ListSubmissionsByUserBeforeParams) ([]ListSubmissionsByUserBeforeRow, error) {
-	rows, err := q.db.Query(ctx, listSubmissionsByUserBefore,
-		arg.UserID,
-		arg.BeforeSubmittedAt,
-		arg.BeforeID,
-		arg.Limit,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListSubmissionsByUserBeforeRow
-	for rows.Next() {
-		var i ListSubmissionsByUserBeforeRow
-		if err := rows.Scan(
-			&i.Submission.ID,
-			&i.Submission.UserID,
-			&i.Submission.ProblemID,
-			&i.Submission.ContestID,
-			&i.Submission.LanguageID,
-			&i.Submission.TestcaseSetID,
-			&i.Submission.Status,
-			&i.Submission.SourceArtifactID,
-			&i.Submission.SubmittedAt,
-			&i.Submission.JudgedAt,
-			&i.Submission.FirstJudgedAt,
-			&i.Submission.UpdatedAt,
-			&i.Submission.EffectiveAttemptID,
-			&i.OutcomeStatus,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const lockContestProblemResultProjection = `-- name: LockContestProblemResultProjection :one
-SELECT contest_id, user_id, problem_id, status, attempts, accepted_at, penalty_minutes, last_submission_id, updated_at
-FROM contest_problem_results
-WHERE contest_id = $1
-  AND user_id = $2
-  AND problem_id = $3
-FOR UPDATE
-`
-
-type LockContestProblemResultProjectionParams struct {
-	ContestID int64 `db:"contest_id" json:"contest_id"`
-	UserID    int64 `db:"user_id" json:"user_id"`
-	ProblemID int64 `db:"problem_id" json:"problem_id"`
-}
-
-func (q *Queries) LockContestProblemResultProjection(ctx context.Context, arg LockContestProblemResultProjectionParams) (ContestProblemResult, error) {
-	row := q.db.QueryRow(ctx, lockContestProblemResultProjection, arg.ContestID, arg.UserID, arg.ProblemID)
-	var i ContestProblemResult
+func (q *Queries) LockJudgeAttemptForResult(ctx context.Context, id int64) (LockJudgeAttemptForResultRow, error) {
+	row := q.db.QueryRow(ctx, lockJudgeAttemptForResult, id)
+	var i LockJudgeAttemptForResultRow
 	err := row.Scan(
+		&i.Status,
 		&i.ContestID,
 		&i.UserID,
-		&i.ProblemID,
-		&i.Status,
-		&i.Attempts,
-		&i.AcceptedAt,
-		&i.PenaltyMinutes,
-		&i.LastSubmissionID,
-		&i.UpdatedAt,
+		&i.CaseCount,
 	)
 	return i, err
 }
 
-const lockJudgeAttemptByID = `-- name: LockJudgeAttemptByID :one
-SELECT id, submission_id, run_id, task_id, rejudge_batch_id, attempt_no, protocol_version, judge_core_version, judge_engine, judge_agent_id, language_id, language_runtime, sandbox_backend, sandbox_profile, testcase_set_id, testcase_set_hash, checker_hash, validator_hash, status, time_ms, memory_kb, first_failed_case_index, first_failed_group, compile_output_summary, stderr_summary, checker_message, error_class, error_message, manifest, trace_id, started_at, finished_at, created_at, updated_at
-FROM judge_attempts
-WHERE id = $1
-FOR UPDATE
+const lockRejudgeBatch = `-- name: LockRejudgeBatch :one
+SELECT id, problem_id, contest_id, requested_by_user_id, request_reason, requested_at, canceled_by_user_id, cancel_reason, canceled_at FROM rejudge_batches WHERE id = $1 FOR UPDATE
 `
 
-func (q *Queries) LockJudgeAttemptByID(ctx context.Context, id int64) (JudgeAttempt, error) {
-	row := q.db.QueryRow(ctx, lockJudgeAttemptByID, id)
-	var i JudgeAttempt
+func (q *Queries) LockRejudgeBatch(ctx context.Context, id int64) (RejudgeBatch, error) {
+	row := q.db.QueryRow(ctx, lockRejudgeBatch, id)
+	var i RejudgeBatch
 	err := row.Scan(
 		&i.ID,
-		&i.SubmissionID,
-		&i.RunID,
-		&i.TaskID,
-		&i.RejudgeBatchID,
-		&i.AttemptNo,
-		&i.ProtocolVersion,
-		&i.JudgeCoreVersion,
-		&i.JudgeEngine,
-		&i.JudgeAgentID,
-		&i.LanguageID,
-		&i.LanguageRuntime,
-		&i.SandboxBackend,
-		&i.SandboxProfile,
-		&i.TestcaseSetID,
-		&i.TestcaseSetHash,
-		&i.CheckerHash,
-		&i.ValidatorHash,
-		&i.Status,
-		&i.TimeMs,
-		&i.MemoryKb,
-		&i.FirstFailedCaseIndex,
-		&i.FirstFailedGroup,
-		&i.CompileOutputSummary,
-		&i.StderrSummary,
-		&i.CheckerMessage,
-		&i.ErrorClass,
-		&i.ErrorMessage,
-		&i.Manifest,
-		&i.TraceID,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const lockJudgeTaskByID = `-- name: LockJudgeTaskByID :one
-SELECT id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-FROM judge_tasks
-WHERE id = $1
-FOR UPDATE
-`
-
-func (q *Queries) LockJudgeTaskByID(ctx context.Context, id int64) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, lockJudgeTaskByID, id)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
-}
-
-const lockRunByID = `-- name: LockRunByID :one
-SELECT id, user_id, problem_id, language_id, status, source_artifact_id, stdin, stdout, stderr, compile_output, time_ms, memory_kb, error_message, created_at, finished_at, updated_at
-FROM runs
-WHERE id = $1
-FOR UPDATE
-`
-
-func (q *Queries) LockRunByID(ctx context.Context, id int64) (Run, error) {
-	row := q.db.QueryRow(ctx, lockRunByID, id)
-	var i Run
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.ProblemID,
-		&i.LanguageID,
-		&i.Status,
-		&i.SourceArtifactID,
-		&i.Stdin,
-		&i.Stdout,
-		&i.Stderr,
-		&i.CompileOutput,
-		&i.TimeMs,
-		&i.MemoryKb,
-		&i.ErrorMessage,
-		&i.CreatedAt,
-		&i.FinishedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const lockSubmissionByID = `-- name: LockSubmissionByID :one
-SELECT id, user_id, problem_id, contest_id, language_id, testcase_set_id, status, source_artifact_id, submitted_at, judged_at, first_judged_at, updated_at, effective_attempt_id
-FROM submissions
-WHERE id = $1
-FOR UPDATE
-`
-
-func (q *Queries) LockSubmissionByID(ctx context.Context, id int64) (Submission, error) {
-	row := q.db.QueryRow(ctx, lockSubmissionByID, id)
-	var i Submission
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
 		&i.ProblemID,
 		&i.ContestID,
-		&i.LanguageID,
-		&i.TestcaseSetID,
-		&i.Status,
-		&i.SourceArtifactID,
-		&i.SubmittedAt,
-		&i.JudgedAt,
-		&i.FirstJudgedAt,
-		&i.UpdatedAt,
-		&i.EffectiveAttemptID,
+		&i.RequestedByUserID,
+		&i.RequestReason,
+		&i.RequestedAt,
+		&i.CanceledByUserID,
+		&i.CancelReason,
+		&i.CanceledAt,
 	)
 	return i, err
 }
 
-const lockUserForRunAdmission = `-- name: LockUserForRunAdmission :one
-SELECT id
-FROM users
-WHERE id = $1
-FOR UPDATE
+const lockRejudgeContest = `-- name: LockRejudgeContest :one
+SELECT id, owner_user_id, status, end_at
+FROM contests WHERE id = $1 AND deleted_at IS NULL FOR UPDATE
 `
 
-// Serialises run admission per user so the count above cannot race an insert.
-func (q *Queries) LockUserForRunAdmission(ctx context.Context, id int64) (int64, error) {
-	row := q.db.QueryRow(ctx, lockUserForRunAdmission, id)
+type LockRejudgeContestRow struct {
+	ID          int64              `db:"id" json:"id"`
+	OwnerUserID int64              `db:"owner_user_id" json:"owner_user_id"`
+	Status      int16              `db:"status" json:"status"`
+	EndAt       pgtype.Timestamptz `db:"end_at" json:"end_at"`
+}
+
+// Rejudge creation and final publication take the same contest lock.
+func (q *Queries) LockRejudgeContest(ctx context.Context, id int64) (LockRejudgeContestRow, error) {
+	row := q.db.QueryRow(ctx, lockRejudgeContest, id)
+	var i LockRejudgeContestRow
+	err := row.Scan(
+		&i.ID,
+		&i.OwnerUserID,
+		&i.Status,
+		&i.EndAt,
+	)
+	return i, err
+}
+
+const lockRejudgeProblem = `-- name: LockRejudgeProblem :one
+SELECT id FROM problems WHERE id = $1 AND status = 3 AND deleted_at IS NULL FOR UPDATE
+`
+
+// Serialize overlapping practice batches. A contest batch locks its problems
+// by ID as well, so a concurrent package switch cannot split the snapshot.
+func (q *Queries) LockRejudgeProblem(ctx context.Context, id int64) (int64, error) {
+	row := q.db.QueryRow(ctx, lockRejudgeProblem, id)
 	err := row.Scan(&id)
 	return id, err
 }
 
-const markJudgeAttemptFinished = `-- name: MarkJudgeAttemptFinished :one
+const lockSubmissionAccount = `-- name: LockSubmissionAccount :one
+SELECT u.id, ARRAY(
+    SELECT rp.permission_code
+    FROM role_assignments ra
+    JOIN roles r ON r.id = ra.role_id
+    JOIN role_permissions rp ON rp.role_id = r.id
+    WHERE ra.user_id = u.id AND (
+        (r.scope = 1 AND ra.contest_id IS NULL AND rp.permission_code IN
+            ('problem.manage_all', 'submission.rejudge', 'contest.manage_all'))
+        OR (r.scope = 2 AND ra.contest_id = $1::bigint
+            AND EXISTS (SELECT 1 FROM contests c WHERE c.id = ra.contest_id AND c.deleted_at IS NULL)
+            AND rp.permission_code IN ('contest.read', 'contest.manage', 'contest.judge'))
+    )
+)::text[] AS permissions
+FROM users u
+WHERE u.id = $2 AND u.status = 1 AND u.deleted_at IS NULL
+FOR SHARE OF u
+`
+
+type LockSubmissionAccountParams struct {
+	ContestID pgtype.Int8 `db:"contest_id" json:"contest_id"`
+	UserID    int64       `db:"user_id" json:"user_id"`
+}
+
+type LockSubmissionAccountRow struct {
+	ID          int64    `db:"id" json:"id"`
+	Permissions []string `db:"permissions" json:"permissions"`
+}
+
+// The global actor never carries scoped permissions. Resolve only grants in
+// this contest, from the current role matrix, at the point of admission.
+func (q *Queries) LockSubmissionAccount(ctx context.Context, arg LockSubmissionAccountParams) (LockSubmissionAccountRow, error) {
+	row := q.db.QueryRow(ctx, lockSubmissionAccount, arg.ContestID, arg.UserID)
+	var i LockSubmissionAccountRow
+	err := row.Scan(&i.ID, &i.Permissions)
+	return i, err
+}
+
+const lockSubmissionContest = `-- name: LockSubmissionContest :one
+SELECT id, owner_user_id, status, start_at, end_at
+FROM contests WHERE id = $1 AND deleted_at IS NULL FOR SHARE
+`
+
+type LockSubmissionContestRow struct {
+	ID          int64              `db:"id" json:"id"`
+	OwnerUserID int64              `db:"owner_user_id" json:"owner_user_id"`
+	Status      int16              `db:"status" json:"status"`
+	StartAt     pgtype.Timestamptz `db:"start_at" json:"start_at"`
+	EndAt       pgtype.Timestamptz `db:"end_at" json:"end_at"`
+}
+
+// Lock the schedule before the problem and read membership after any lock wait.
+// Registration, authoring, rejudging and finalizing also lock the contest.
+func (q *Queries) LockSubmissionContest(ctx context.Context, id int64) (LockSubmissionContestRow, error) {
+	row := q.db.QueryRow(ctx, lockSubmissionContest, id)
+	var i LockSubmissionContestRow
+	err := row.Scan(
+		&i.ID,
+		&i.OwnerUserID,
+		&i.Status,
+		&i.StartAt,
+		&i.EndAt,
+	)
+	return i, err
+}
+
+const lockSubmissionParticipant = `-- name: LockSubmissionParticipant :one
+SELECT c.start_at
+FROM contests c
+JOIN contest_participants p ON p.contest_id = c.id
+WHERE c.id = $1 AND p.user_id = $2
+FOR SHARE OF c FOR UPDATE OF p
+`
+
+type LockSubmissionParticipantParams struct {
+	ContestID int64 `db:"contest_id" json:"contest_id"`
+	UserID    int64 `db:"user_id" json:"user_id"`
+}
+
+// Synchronize with freeze publication and serialize only the affected user's
+// score writes. A staff submission without a participant row has no score.
+func (q *Queries) LockSubmissionParticipant(ctx context.Context, arg LockSubmissionParticipantParams) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, lockSubmissionParticipant, arg.ContestID, arg.UserID)
+	var start_at pgtype.Timestamptz
+	err := row.Scan(&start_at)
+	return start_at, err
+}
+
+const lockSubmissionProblem = `-- name: LockSubmissionProblem :one
+SELECT id, owner_user_id, visibility, time_limit_ms, memory_limit_kb
+FROM problems
+WHERE id = $1 AND deleted_at IS NULL AND status = 3 AND content ~ '[^[:space:]]'
+FOR SHARE
+`
+
+type LockSubmissionProblemRow struct {
+	ID            int64 `db:"id" json:"id"`
+	OwnerUserID   int64 `db:"owner_user_id" json:"owner_user_id"`
+	Visibility    int16 `db:"visibility" json:"visibility"`
+	TimeLimitMs   int32 `db:"time_limit_ms" json:"time_limit_ms"`
+	MemoryLimitKb int32 `db:"memory_limit_kb" json:"memory_limit_kb"`
+}
+
+func (q *Queries) LockSubmissionProblem(ctx context.Context, id int64) (LockSubmissionProblemRow, error) {
+	row := q.db.QueryRow(ctx, lockSubmissionProblem, id)
+	var i LockSubmissionProblemRow
+	err := row.Scan(
+		&i.ID,
+		&i.OwnerUserID,
+		&i.Visibility,
+		&i.TimeLimitMs,
+		&i.MemoryLimitKb,
+	)
+	return i, err
+}
+
+const markJudgeAttemptDispatched = `-- name: MarkJudgeAttemptDispatched :execrows
 UPDATE judge_attempts
-SET status = $1,
-    judge_core_version = coalesce($2, judge_core_version),
-    judge_agent_id = coalesce($3, judge_agent_id),
-    language_runtime = coalesce($4, language_runtime),
-    sandbox_backend = coalesce($5, sandbox_backend),
-    sandbox_profile = coalesce($6, sandbox_profile),
-    testcase_set_hash = coalesce($7, testcase_set_hash),
-    checker_hash = coalesce($8, checker_hash),
-    validator_hash = coalesce($9, validator_hash),
-    time_ms = $10,
-    memory_kb = $11,
-    first_failed_case_index = $12,
-    first_failed_group = $13,
-    compile_output_summary = $14,
-    stderr_summary = $15,
-    checker_message = $16,
-    error_class = $17,
-    error_message = $18,
-    manifest = $19,
-    trace_id = coalesce($20, trace_id),
-    finished_at = coalesce($21, finished_at, now()),
-    updated_at = now()
-WHERE id = $22
-RETURNING id, submission_id, run_id, task_id, rejudge_batch_id, attempt_no, protocol_version, judge_core_version, judge_engine, judge_agent_id, language_id, language_runtime, sandbox_backend, sandbox_profile, testcase_set_id, testcase_set_hash, checker_hash, validator_hash, status, time_ms, memory_kb, first_failed_case_index, first_failed_group, compile_output_summary, stderr_summary, checker_message, error_class, error_message, manifest, trace_id, started_at, finished_at, created_at, updated_at
+SET status = 2, dispatched_at = coalesce(dispatched_at, statement_timestamp()),
+    trace_id = $1, error_message = NULL, updated_at = statement_timestamp()
+WHERE id = $2 AND status = 1 AND retry_at IS NULL AND retry_count = $3
 `
 
-type MarkJudgeAttemptFinishedParams struct {
-	Status               string             `db:"status" json:"status"`
-	JudgeCoreVersion     pgtype.Text        `db:"judge_core_version" json:"judge_core_version"`
-	JudgeAgentID         pgtype.Text        `db:"judge_agent_id" json:"judge_agent_id"`
-	LanguageRuntime      pgtype.Text        `db:"language_runtime" json:"language_runtime"`
-	SandboxBackend       pgtype.Text        `db:"sandbox_backend" json:"sandbox_backend"`
-	SandboxProfile       pgtype.Text        `db:"sandbox_profile" json:"sandbox_profile"`
-	TestcaseSetHash      pgtype.Text        `db:"testcase_set_hash" json:"testcase_set_hash"`
-	CheckerHash          pgtype.Text        `db:"checker_hash" json:"checker_hash"`
-	ValidatorHash        pgtype.Text        `db:"validator_hash" json:"validator_hash"`
-	TimeMs               pgtype.Int4        `db:"time_ms" json:"time_ms"`
-	MemoryKb             pgtype.Int4        `db:"memory_kb" json:"memory_kb"`
-	FirstFailedCaseIndex pgtype.Int4        `db:"first_failed_case_index" json:"first_failed_case_index"`
-	FirstFailedGroup     pgtype.Text        `db:"first_failed_group" json:"first_failed_group"`
-	CompileOutputSummary pgtype.Text        `db:"compile_output_summary" json:"compile_output_summary"`
-	StderrSummary        pgtype.Text        `db:"stderr_summary" json:"stderr_summary"`
-	CheckerMessage       pgtype.Text        `db:"checker_message" json:"checker_message"`
-	ErrorClass           pgtype.Text        `db:"error_class" json:"error_class"`
-	ErrorMessage         pgtype.Text        `db:"error_message" json:"error_message"`
-	Manifest             []byte             `db:"manifest" json:"manifest"`
-	TraceID              pgtype.Text        `db:"trace_id" json:"trace_id"`
-	FinishedAt           pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
-	ID                   int64              `db:"id" json:"id"`
+type MarkJudgeAttemptDispatchedParams struct {
+	TraceID    pgtype.Text `db:"trace_id" json:"trace_id"`
+	ID         int64       `db:"id" json:"id"`
+	RetryCount int16       `db:"retry_count" json:"retry_count"`
 }
 
-func (q *Queries) MarkJudgeAttemptFinished(ctx context.Context, arg MarkJudgeAttemptFinishedParams) (JudgeAttempt, error) {
-	row := q.db.QueryRow(ctx, markJudgeAttemptFinished,
-		arg.Status,
-		arg.JudgeCoreVersion,
-		arg.JudgeAgentID,
-		arg.LanguageRuntime,
-		arg.SandboxBackend,
-		arg.SandboxProfile,
-		arg.TestcaseSetHash,
-		arg.CheckerHash,
-		arg.ValidatorHash,
-		arg.TimeMs,
-		arg.MemoryKb,
-		arg.FirstFailedCaseIndex,
-		arg.FirstFailedGroup,
-		arg.CompileOutputSummary,
-		arg.StderrSummary,
-		arg.CheckerMessage,
-		arg.ErrorClass,
-		arg.ErrorMessage,
-		arg.Manifest,
-		arg.TraceID,
-		arg.FinishedAt,
-		arg.ID,
-	)
-	var i JudgeAttempt
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.RunID,
-		&i.TaskID,
-		&i.RejudgeBatchID,
-		&i.AttemptNo,
-		&i.ProtocolVersion,
-		&i.JudgeCoreVersion,
-		&i.JudgeEngine,
-		&i.JudgeAgentID,
-		&i.LanguageID,
-		&i.LanguageRuntime,
-		&i.SandboxBackend,
-		&i.SandboxProfile,
-		&i.TestcaseSetID,
-		&i.TestcaseSetHash,
-		&i.CheckerHash,
-		&i.ValidatorHash,
-		&i.Status,
-		&i.TimeMs,
-		&i.MemoryKb,
-		&i.FirstFailedCaseIndex,
-		&i.FirstFailedGroup,
-		&i.CompileOutputSummary,
-		&i.StderrSummary,
-		&i.CheckerMessage,
-		&i.ErrorClass,
-		&i.ErrorMessage,
-		&i.Manifest,
-		&i.TraceID,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+func (q *Queries) MarkJudgeAttemptDispatched(ctx context.Context, arg MarkJudgeAttemptDispatchedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markJudgeAttemptDispatched, arg.TraceID, arg.ID, arg.RetryCount)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-const markJudgeTaskDead = `-- name: MarkJudgeTaskDead :one
-UPDATE judge_tasks
-SET status = 'dead',
-    last_error = $2,
-    updated_at = now()
-WHERE id = $1
-  AND status IN ('dispatching', 'dispatched', 'running')
-RETURNING id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
+const recomputeSubmissionScore = `-- name: RecomputeSubmissionScore :exec
+WITH outcomes AS (
+    SELECT s.problem_id, s.submitted_at, s.id, effective.verdict,
+           row_number() OVER (PARTITION BY s.problem_id ORDER BY s.submitted_at, s.id) - 1 AS prior
+    FROM submissions s
+    JOIN LATERAL (
+        SELECT a.verdict FROM judge_attempts a
+        WHERE a.submission_id = s.id AND a.status = 3 AND a.verdict IS NOT NULL
+        ORDER BY a.finished_at DESC, a.id DESC LIMIT 1
+    ) effective ON true
+    WHERE s.contest_id = $1::bigint AND s.user_id = $2
+), solves AS (
+    SELECT DISTINCT ON (problem_id) problem_id,
+           floor(extract(epoch FROM (submitted_at - $3::timestamptz)) / 60)::bigint + 20 * prior AS penalty
+    FROM outcomes WHERE verdict = 1 ORDER BY problem_id, submitted_at, id
+)
+UPDATE contest_participants p
+SET solved_count = (SELECT count(*) FROM solves),
+    penalty_minutes = (SELECT coalesce(sum(penalty), 0) FROM solves)
+WHERE p.contest_id = $1 AND p.user_id = $2
 `
 
-type MarkJudgeTaskDeadParams struct {
-	ID        int64       `db:"id" json:"id"`
-	LastError pgtype.Text `db:"last_error" json:"last_error"`
+type RecomputeSubmissionScoreParams struct {
+	ContestID int64              `db:"contest_id" json:"contest_id"`
+	UserID    int64              `db:"user_id" json:"user_id"`
+	StartAt   pgtype.Timestamptz `db:"start_at" json:"start_at"`
 }
 
-func (q *Queries) MarkJudgeTaskDead(ctx context.Context, arg MarkJudgeTaskDeadParams) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, markJudgeTaskDead, arg.ID, arg.LastError)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
+// Every effective verdict before the first acceptance is a penalty. Because
+// each submission has at most one selected verdict, retries cannot add points.
+func (q *Queries) RecomputeSubmissionScore(ctx context.Context, arg RecomputeSubmissionScoreParams) error {
+	_, err := q.db.Exec(ctx, recomputeSubmissionScore, arg.ContestID, arg.UserID, arg.StartAt)
+	return err
 }
 
-const markJudgeTaskDispatched = `-- name: MarkJudgeTaskDispatched :one
-UPDATE judge_tasks
-SET status = CASE
-        WHEN status = 'dispatching' THEN 'dispatched'
-        ELSE status
-    END,
-    stream_id = $2,
-    updated_at = now()
-WHERE id = $1
-  AND status IN ('dispatching', 'running', 'done')
-RETURNING id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
+const resetStaleJudgeAttempts = `-- name: ResetStaleJudgeAttempts :execrows
+WITH stale AS (
+    SELECT a.id, a.retry_count,
+           CASE
+               WHEN b.canceled_at IS NOT NULL AND a.dispatched_at IS NULL THEN 5
+               WHEN b.canceled_at IS NOT NULL OR a.retry_count >= $1::smallint THEN 4
+               ELSE 0
+           END AS next_status
+    FROM judge_attempts a
+    JOIN test_case_sets t ON t.id = a.test_case_set_id
+    LEFT JOIN LATERAL (
+        SELECT rb.canceled_at FROM rejudge_batches rb WHERE rb.id = a.rejudge_batch_id FOR SHARE
+    ) b ON true
+    -- Unconfirmed deliveries already scheduled for retry are claimed by the
+    -- dispatcher. A delayed worker must not charge for a retry it never sent.
+    WHERE a.status IN (1, 2) AND a.retry_at IS NULL
+      AND a.updated_at < $2::timestamptz
+      AND extract(epoch FROM (statement_timestamp() - a.updated_at)) * 1000 >=
+          60000 + t.case_count::numeric * (a.time_limit_ms::numeric + 1000)
+    ORDER BY a.updated_at, a.id
+    FOR UPDATE OF a SKIP LOCKED
+)
+UPDATE judge_attempts a
+SET status = stale.next_status,
+    retry_at = CASE WHEN stale.next_status = 0 THEN statement_timestamp() END,
+    finished_at = CASE WHEN stale.next_status <> 0 THEN statement_timestamp() END,
+    retry_count = stale.retry_count + (stale.next_status = 0)::integer,
+    error_message = 'judge dispatch or result timed out', updated_at = statement_timestamp()
+FROM stale WHERE a.id = stale.id
 `
 
-type MarkJudgeTaskDispatchedParams struct {
-	ID       int64       `db:"id" json:"id"`
-	StreamID pgtype.Text `db:"stream_id" json:"stream_id"`
+type ResetStaleJudgeAttemptsParams struct {
+	MaxRetries int16              `db:"max_retries" json:"max_retries"`
+	BeforeTime pgtype.Timestamptz `db:"before_time" json:"before_time"`
 }
 
-func (q *Queries) MarkJudgeTaskDispatched(ctx context.Context, arg MarkJudgeTaskDispatchedParams) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, markJudgeTaskDispatched, arg.ID, arg.StreamID)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
+// A missing receipt can also mean that the agent is already judging. Apply
+// the larger of the caller's stale budget and 30s compile + 30s setup +
+// every pinned case with 1s startup overhead. Numeric interval comparison
+// avoids both int32 multiplication and overflowing PostgreSQL intervals.
+func (q *Queries) ResetStaleJudgeAttempts(ctx context.Context, arg ResetStaleJudgeAttemptsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, resetStaleJudgeAttempts, arg.MaxRetries, arg.BeforeTime)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-const markJudgeTaskDone = `-- name: MarkJudgeTaskDone :one
-UPDATE judge_tasks
-SET status = 'done',
-    updated_at = now()
-WHERE id = $1
-  AND status IN ('dispatching', 'dispatched', 'running')
-RETURNING id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
+const retryJudgeAttemptDispatch = `-- name: RetryJudgeAttemptDispatch :execrows
+WITH decision AS (
+    SELECT a.id, a.retry_count,
+           (b.canceled_at IS NULL AND a.retry_count < $4::smallint) AS can_retry,
+           CASE
+               WHEN $5::boolean THEN 1
+               WHEN b.canceled_at IS NOT NULL AND a.dispatched_at IS NOT NULL THEN 2
+               WHEN b.canceled_at IS NOT NULL THEN 5
+               WHEN a.retry_count >= $4 THEN 4
+               ELSE 0
+           END AS next_status
+    FROM judge_attempts a
+    LEFT JOIN LATERAL (
+        SELECT rb.canceled_at FROM rejudge_batches rb WHERE rb.id = a.rejudge_batch_id FOR SHARE
+    ) b ON true
+    WHERE a.id = $6 AND a.status = 1 AND a.retry_at IS NULL AND a.retry_count = $7
+    FOR UPDATE OF a
+)
+UPDATE judge_attempts a
+SET status = d.next_status,
+    retry_at = CASE WHEN d.can_retry THEN $1::timestamptz END,
+    finished_at = CASE WHEN d.next_status IN (4, 5) THEN statement_timestamp() END,
+    retry_count = d.retry_count + d.can_retry::integer,
+    trace_id = $2, error_message = $3, updated_at = statement_timestamp()
+FROM decision d WHERE a.id = d.id
 `
 
-func (q *Queries) MarkJudgeTaskDone(ctx context.Context, id int64) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, markJudgeTaskDone, id)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
-}
-
-const markJudgeTaskRunning = `-- name: MarkJudgeTaskRunning :one
-UPDATE judge_tasks
-SET status = 'running',
-    updated_at = now()
-WHERE id = $1
-  AND status IN ('dispatching', 'dispatched', 'running')
-RETURNING id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-`
-
-func (q *Queries) MarkJudgeTaskRunning(ctx context.Context, id int64) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, markJudgeTaskRunning, id)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
-}
-
-const markRunRunning = `-- name: MarkRunRunning :one
-UPDATE runs
-SET status = 'running',
-    updated_at = now()
-WHERE id = $1
-  AND status = 'queued'
-RETURNING id, user_id, problem_id, language_id, status, source_artifact_id, stdin, stdout, stderr, compile_output, time_ms, memory_kb, error_message, created_at, finished_at, updated_at
-`
-
-func (q *Queries) MarkRunRunning(ctx context.Context, id int64) (Run, error) {
-	row := q.db.QueryRow(ctx, markRunRunning, id)
-	var i Run
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.ProblemID,
-		&i.LanguageID,
-		&i.Status,
-		&i.SourceArtifactID,
-		&i.Stdin,
-		&i.Stdout,
-		&i.Stderr,
-		&i.CompileOutput,
-		&i.TimeMs,
-		&i.MemoryKb,
-		&i.ErrorMessage,
-		&i.CreatedAt,
-		&i.FinishedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const markStaleRunsSystemError = `-- name: MarkStaleRunsSystemError :many
-UPDATE runs
-SET status = 'system_error',
-    error_message = $1,
-    finished_at = CASE WHEN finished_at IS NULL THEN now() ELSE finished_at END,
-    updated_at = now()
-WHERE status IN ('queued', 'running')
-  AND updated_at < $2
-RETURNING id, user_id, problem_id, language_id, status, source_artifact_id, stdin, stdout, stderr, compile_output, time_ms, memory_kb, error_message, created_at, finished_at, updated_at
-`
-
-type MarkStaleRunsSystemErrorParams struct {
+type RetryJudgeAttemptDispatchParams struct {
+	RetryAt      pgtype.Timestamptz `db:"retry_at" json:"retry_at"`
+	TraceID      pgtype.Text        `db:"trace_id" json:"trace_id"`
 	ErrorMessage pgtype.Text        `db:"error_message" json:"error_message"`
-	StaleBefore  pgtype.Timestamptz `db:"stale_before" json:"stale_before"`
-}
-
-func (q *Queries) MarkStaleRunsSystemError(ctx context.Context, arg MarkStaleRunsSystemErrorParams) ([]Run, error) {
-	rows, err := q.db.Query(ctx, markStaleRunsSystemError, arg.ErrorMessage, arg.StaleBefore)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []Run
-	for rows.Next() {
-		var i Run
-		if err := rows.Scan(
-			&i.ID,
-			&i.UserID,
-			&i.ProblemID,
-			&i.LanguageID,
-			&i.Status,
-			&i.SourceArtifactID,
-			&i.Stdin,
-			&i.Stdout,
-			&i.Stderr,
-			&i.CompileOutput,
-			&i.TimeMs,
-			&i.MemoryKb,
-			&i.ErrorMessage,
-			&i.CreatedAt,
-			&i.FinishedAt,
-			&i.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const markSubmissionQueued = `-- name: MarkSubmissionQueued :one
-UPDATE submissions
-SET status = 'queued',
-    updated_at = now()
-WHERE id = $1
-  AND status IN ('queued', 'running')
-RETURNING id, user_id, problem_id, contest_id, language_id, testcase_set_id, status, source_artifact_id, submitted_at, judged_at, first_judged_at, updated_at, effective_attempt_id
-`
-
-func (q *Queries) MarkSubmissionQueued(ctx context.Context, id int64) (Submission, error) {
-	row := q.db.QueryRow(ctx, markSubmissionQueued, id)
-	var i Submission
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.ProblemID,
-		&i.ContestID,
-		&i.LanguageID,
-		&i.TestcaseSetID,
-		&i.Status,
-		&i.SourceArtifactID,
-		&i.SubmittedAt,
-		&i.JudgedAt,
-		&i.FirstJudgedAt,
-		&i.UpdatedAt,
-		&i.EffectiveAttemptID,
-	)
-	return i, err
-}
-
-const markSubmissionRunning = `-- name: MarkSubmissionRunning :one
-UPDATE submissions
-SET status = 'running',
-    updated_at = now()
-WHERE id = $1
-  AND status = 'queued'
-RETURNING id, user_id, problem_id, contest_id, language_id, testcase_set_id, status, source_artifact_id, submitted_at, judged_at, first_judged_at, updated_at, effective_attempt_id
-`
-
-func (q *Queries) MarkSubmissionRunning(ctx context.Context, id int64) (Submission, error) {
-	row := q.db.QueryRow(ctx, markSubmissionRunning, id)
-	var i Submission
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.ProblemID,
-		&i.ContestID,
-		&i.LanguageID,
-		&i.TestcaseSetID,
-		&i.Status,
-		&i.SourceArtifactID,
-		&i.SubmittedAt,
-		&i.JudgedAt,
-		&i.FirstJudgedAt,
-		&i.UpdatedAt,
-		&i.EffectiveAttemptID,
-	)
-	return i, err
-}
-
-const prepareJudgeTaskForRejudge = `-- name: PrepareJudgeTaskForRejudge :one
-UPDATE judge_tasks
-SET status = 'pending',
-    stream_id = NULL,
-    attempts = 0,
-    next_run_at = $1,
-    last_error = NULL,
-    updated_at = now()
-WHERE id = $2
-  AND submission_id = $3
-  AND status IN ('done', 'dead')
-RETURNING id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-`
-
-type PrepareJudgeTaskForRejudgeParams struct {
-	NextRunAt    pgtype.Timestamptz `db:"next_run_at" json:"next_run_at"`
+	MaxRetries   int16              `db:"max_retries" json:"max_retries"`
+	Uncertain    bool               `db:"uncertain" json:"uncertain"`
 	ID           int64              `db:"id" json:"id"`
-	SubmissionID pgtype.Int8        `db:"submission_id" json:"submission_id"`
+	RetryCount   int16              `db:"retry_count" json:"retry_count"`
 }
 
-func (q *Queries) PrepareJudgeTaskForRejudge(ctx context.Context, arg PrepareJudgeTaskForRejudgeParams) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, prepareJudgeTaskForRejudge, arg.NextRunAt, arg.ID, arg.SubmissionID)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
-}
-
-const prepareSubmissionForRejudge = `-- name: PrepareSubmissionForRejudge :one
-UPDATE submissions
-SET status = 'queued',
-    judged_at = NULL,
-    updated_at = now()
-WHERE id = $1
-  AND status = 'judged'
-RETURNING id, user_id, problem_id, contest_id, language_id, testcase_set_id, status, source_artifact_id, submitted_at, judged_at, first_judged_at, updated_at, effective_attempt_id
-`
-
-func (q *Queries) PrepareSubmissionForRejudge(ctx context.Context, id int64) (Submission, error) {
-	row := q.db.QueryRow(ctx, prepareSubmissionForRejudge, id)
-	var i Submission
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.ProblemID,
-		&i.ContestID,
-		&i.LanguageID,
-		&i.TestcaseSetID,
-		&i.Status,
-		&i.SourceArtifactID,
-		&i.SubmittedAt,
-		&i.JudgedAt,
-		&i.FirstJudgedAt,
-		&i.UpdatedAt,
-		&i.EffectiveAttemptID,
-	)
-	return i, err
-}
-
-const recoverDeadJudgeTask = `-- name: RecoverDeadJudgeTask :one
-WITH recovered AS (
-    UPDATE judge_tasks
-    SET status = 'pending',
-        attempts = 0,
-        next_run_at = $1,
-        last_error = $2,
-        updated_at = now()
-    WHERE judge_tasks.id = $3
-      AND judge_tasks.status = 'dead'
-      AND EXISTS (
-          SELECT 1
-          FROM submissions
-          JOIN judge_attempts ON judge_attempts.id = submissions.effective_attempt_id
-          WHERE submissions.id = judge_tasks.submission_id
-            AND submissions.status = 'judged'
-            AND judge_attempts.status = 'system_error'
-      )
-    RETURNING id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-), recovered_submissions AS (
-    UPDATE submissions
-    SET status = 'queued',
-        judged_at = NULL,
-        updated_at = now()
-    FROM recovered
-    WHERE submissions.id = recovered.submission_id
-    RETURNING submissions.id
-)
-SELECT id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-FROM recovered
-`
-
-type RecoverDeadJudgeTaskParams struct {
-	NextRunAt pgtype.Timestamptz `db:"next_run_at" json:"next_run_at"`
-	LastError pgtype.Text        `db:"last_error" json:"last_error"`
-	ID        int64              `db:"id" json:"id"`
-}
-
-type RecoverDeadJudgeTaskRow struct {
-	ID           int64              `db:"id" json:"id"`
-	SubmissionID pgtype.Int8        `db:"submission_id" json:"submission_id"`
-	StreamID     pgtype.Text        `db:"stream_id" json:"stream_id"`
-	Status       string             `db:"status" json:"status"`
-	Attempts     int32              `db:"attempts" json:"attempts"`
-	NextRunAt    pgtype.Timestamptz `db:"next_run_at" json:"next_run_at"`
-	LastError    pgtype.Text        `db:"last_error" json:"last_error"`
-	CreatedAt    pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt    pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-	RunID        pgtype.Int8        `db:"run_id" json:"run_id"`
-}
-
-func (q *Queries) RecoverDeadJudgeTask(ctx context.Context, arg RecoverDeadJudgeTaskParams) (RecoverDeadJudgeTaskRow, error) {
-	row := q.db.QueryRow(ctx, recoverDeadJudgeTask, arg.NextRunAt, arg.LastError, arg.ID)
-	var i RecoverDeadJudgeTaskRow
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
-}
-
-const refreshRejudgeBatchProgress = `-- name: RefreshRejudgeBatchProgress :one
-WITH counts AS (
-    SELECT count(*) FILTER (WHERE status = 'completed')::integer AS completed_count,
-           count(*) FILTER (WHERE status = 'failed')::integer AS failed_count,
-           count(*) FILTER (WHERE status = 'canceled')::integer AS canceled_count,
-           count(*) FILTER (WHERE status IN ('queued', 'running'))::integer AS active_count
-    FROM rejudge_batch_items
-    WHERE batch_id = $1
-)
-UPDATE rejudge_batches
-SET status = CASE
-        WHEN rejudge_batches.status = 'canceled' THEN 'canceled'
-        WHEN counts.active_count = 0 AND counts.failed_count > 0 THEN 'failed'
-        WHEN counts.active_count = 0 THEN 'completed'
-        ELSE 'running'
-    END,
-    completed_count = counts.completed_count,
-    failed_count = counts.failed_count,
-    canceled_count = counts.canceled_count,
-    started_at = coalesce(started_at, now()),
-    finished_at = CASE
-        WHEN counts.active_count = 0 THEN coalesce(finished_at, now())
-        ELSE finished_at
-    END,
-    updated_at = now()
-FROM counts
-WHERE rejudge_batches.id = $1
-  AND rejudge_batches.status IN ('queued', 'running', 'canceled')
-RETURNING rejudge_batches.id, rejudge_batches.problem_id, rejudge_batches.contest_id, rejudge_batches.requested_by, rejudge_batches.status, rejudge_batches.reason, rejudge_batches.filters, rejudge_batches.total_count, rejudge_batches.completed_count, rejudge_batches.failed_count, rejudge_batches.canceled_count, rejudge_batches.error_message, rejudge_batches.started_at, rejudge_batches.finished_at, rejudge_batches.created_at, rejudge_batches.updated_at
-`
-
-func (q *Queries) RefreshRejudgeBatchProgress(ctx context.Context, id int64) (RejudgeBatch, error) {
-	row := q.db.QueryRow(ctx, refreshRejudgeBatchProgress, id)
-	var i RejudgeBatch
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.ContestID,
-		&i.RequestedBy,
-		&i.Status,
-		&i.Reason,
-		&i.Filters,
-		&i.TotalCount,
-		&i.CompletedCount,
-		&i.FailedCount,
-		&i.CanceledCount,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const resetStaleJudgeTasks = `-- name: ResetStaleJudgeTasks :many
-WITH reset_tasks AS (
-    UPDATE judge_tasks
-    SET status = 'pending',
-        next_run_at = now(),
-        last_error = $1,
-        updated_at = now()
-    WHERE judge_tasks.status IN ('dispatching', 'running')
-      AND judge_tasks.updated_at < $2
-      AND EXISTS (
-          SELECT 1
-          FROM submissions
-          WHERE submissions.id = judge_tasks.submission_id
-            AND submissions.status IN ('queued', 'running')
-      )
-    RETURNING id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-), reset_submissions AS (
-    UPDATE submissions
-    SET status = 'queued',
-        updated_at = now()
-    FROM reset_tasks
-    WHERE submissions.id = reset_tasks.submission_id
-      AND submissions.status = 'running'
-    RETURNING submissions.id
-)
-SELECT id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-FROM reset_tasks
-ORDER BY id
-`
-
-type ResetStaleJudgeTasksParams struct {
-	LastError   pgtype.Text        `db:"last_error" json:"last_error"`
-	StaleBefore pgtype.Timestamptz `db:"stale_before" json:"stale_before"`
-}
-
-type ResetStaleJudgeTasksRow struct {
-	ID           int64              `db:"id" json:"id"`
-	SubmissionID pgtype.Int8        `db:"submission_id" json:"submission_id"`
-	StreamID     pgtype.Text        `db:"stream_id" json:"stream_id"`
-	Status       string             `db:"status" json:"status"`
-	Attempts     int32              `db:"attempts" json:"attempts"`
-	NextRunAt    pgtype.Timestamptz `db:"next_run_at" json:"next_run_at"`
-	LastError    pgtype.Text        `db:"last_error" json:"last_error"`
-	CreatedAt    pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt    pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-	RunID        pgtype.Int8        `db:"run_id" json:"run_id"`
-}
-
-func (q *Queries) ResetStaleJudgeTasks(ctx context.Context, arg ResetStaleJudgeTasksParams) ([]ResetStaleJudgeTasksRow, error) {
-	rows, err := q.db.Query(ctx, resetStaleJudgeTasks, arg.LastError, arg.StaleBefore)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ResetStaleJudgeTasksRow
-	for rows.Next() {
-		var i ResetStaleJudgeTasksRow
-		if err := rows.Scan(
-			&i.ID,
-			&i.SubmissionID,
-			&i.StreamID,
-			&i.Status,
-			&i.Attempts,
-			&i.NextRunAt,
-			&i.LastError,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.RunID,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const restoreSubmissionAfterCanceledRejudge = `-- name: RestoreSubmissionAfterCanceledRejudge :one
-UPDATE submissions
-SET status = 'judged',
-    judged_at = judge_attempts.finished_at,
-    updated_at = now()
-FROM judge_attempts
-WHERE submissions.id = $1
-  AND judge_attempts.id = submissions.effective_attempt_id
-  AND judge_attempts.submission_id = submissions.id
-  AND submissions.status = 'queued'
-RETURNING submissions.id, submissions.user_id, submissions.problem_id, submissions.contest_id, submissions.language_id, submissions.testcase_set_id, submissions.status, submissions.source_artifact_id, submissions.submitted_at, submissions.judged_at, submissions.first_judged_at, submissions.updated_at, submissions.effective_attempt_id
-`
-
-func (q *Queries) RestoreSubmissionAfterCanceledRejudge(ctx context.Context, submissionID int64) (Submission, error) {
-	row := q.db.QueryRow(ctx, restoreSubmissionAfterCanceledRejudge, submissionID)
-	var i Submission
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.ProblemID,
-		&i.ContestID,
-		&i.LanguageID,
-		&i.TestcaseSetID,
-		&i.Status,
-		&i.SourceArtifactID,
-		&i.SubmittedAt,
-		&i.JudgedAt,
-		&i.FirstJudgedAt,
-		&i.UpdatedAt,
-		&i.EffectiveAttemptID,
-	)
-	return i, err
-}
-
-const retryJudgeTask = `-- name: RetryJudgeTask :one
-UPDATE judge_tasks
-SET status = 'pending',
-    attempts = attempts + 1,
-    next_run_at = $1,
-    last_error = $2,
-    updated_at = now()
-WHERE id = $3
-  AND status IN ('dispatching', 'dispatched', 'running')
-RETURNING id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-`
-
-type RetryJudgeTaskParams struct {
-	NextRunAt pgtype.Timestamptz `db:"next_run_at" json:"next_run_at"`
-	LastError pgtype.Text        `db:"last_error" json:"last_error"`
-	ID        int64              `db:"id" json:"id"`
-}
-
-func (q *Queries) RetryJudgeTask(ctx context.Context, arg RetryJudgeTaskParams) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, retryJudgeTask, arg.NextRunAt, arg.LastError, arg.ID)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
-}
-
-const startRejudgeBatchItem = `-- name: StartRejudgeBatchItem :one
-UPDATE rejudge_batch_items
-SET status = 'running',
-    attempt_id = $1,
-    started_at = coalesce(started_at, now()),
-    updated_at = now()
-WHERE id = $2
-  AND status = 'queued'
-  AND attempt_id IS NULL
-RETURNING id, batch_id, submission_id, task_id, attempt_id, status, error_message, started_at, finished_at, created_at, updated_at
-`
-
-type StartRejudgeBatchItemParams struct {
-	AttemptID pgtype.Int8 `db:"attempt_id" json:"attempt_id"`
-	ID        int64       `db:"id" json:"id"`
-}
-
-func (q *Queries) StartRejudgeBatchItem(ctx context.Context, arg StartRejudgeBatchItemParams) (RejudgeBatchItem, error) {
-	row := q.db.QueryRow(ctx, startRejudgeBatchItem, arg.AttemptID, arg.ID)
-	var i RejudgeBatchItem
-	err := row.Scan(
-		&i.ID,
-		&i.BatchID,
-		&i.SubmissionID,
-		&i.TaskID,
-		&i.AttemptID,
-		&i.Status,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const updateJudgeTaskDispatching = `-- name: UpdateJudgeTaskDispatching :one
-UPDATE judge_tasks
-SET status = 'dispatching',
-    updated_at = now()
-WHERE id = $1
-  AND status = 'pending'
-RETURNING id, submission_id, stream_id, status, attempts, next_run_at, last_error, created_at, updated_at, run_id
-`
-
-func (q *Queries) UpdateJudgeTaskDispatching(ctx context.Context, id int64) (JudgeTask, error) {
-	row := q.db.QueryRow(ctx, updateJudgeTaskDispatching, id)
-	var i JudgeTask
-	err := row.Scan(
-		&i.ID,
-		&i.SubmissionID,
-		&i.StreamID,
-		&i.Status,
-		&i.Attempts,
-		&i.NextRunAt,
-		&i.LastError,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-		&i.RunID,
-	)
-	return i, err
-}
-
-const updateRejudgeBatchProgress = `-- name: UpdateRejudgeBatchProgress :one
-UPDATE rejudge_batches
-SET status = CASE
-        WHEN status = 'queued' THEN 'running'
-        ELSE status
-    END,
-    completed_count = $1,
-    failed_count = $2,
-    canceled_count = $3,
-    started_at = coalesce(started_at, now()),
-    updated_at = now()
-WHERE id = $4
-  AND status IN ('queued', 'running')
-RETURNING id, problem_id, contest_id, requested_by, status, reason, filters, total_count, completed_count, failed_count, canceled_count, error_message, started_at, finished_at, created_at, updated_at
-`
-
-type UpdateRejudgeBatchProgressParams struct {
-	CompletedCount int32 `db:"completed_count" json:"completed_count"`
-	FailedCount    int32 `db:"failed_count" json:"failed_count"`
-	CanceledCount  int32 `db:"canceled_count" json:"canceled_count"`
-	ID             int64 `db:"id" json:"id"`
-}
-
-func (q *Queries) UpdateRejudgeBatchProgress(ctx context.Context, arg UpdateRejudgeBatchProgressParams) (RejudgeBatch, error) {
-	row := q.db.QueryRow(ctx, updateRejudgeBatchProgress,
-		arg.CompletedCount,
-		arg.FailedCount,
-		arg.CanceledCount,
-		arg.ID,
-	)
-	var i RejudgeBatch
-	err := row.Scan(
-		&i.ID,
-		&i.ProblemID,
-		&i.ContestID,
-		&i.RequestedBy,
-		&i.Status,
-		&i.Reason,
-		&i.Filters,
-		&i.TotalCount,
-		&i.CompletedCount,
-		&i.FailedCount,
-		&i.CanceledCount,
-		&i.ErrorMessage,
-		&i.StartedAt,
-		&i.FinishedAt,
-		&i.CreatedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const updateRunStatus = `-- name: UpdateRunStatus :one
-UPDATE runs
-SET status = $1,
-    stdout = $2,
-    stderr = $3,
-    compile_output = $4,
-    time_ms = $5,
-    memory_kb = $6,
-    error_message = $7,
-    finished_at = CASE
-        WHEN finished_at IS NULL
-          AND $1::text IN ('accepted', 'wrong_answer', 'compile_error', 'runtime_error', 'time_limit', 'memory_limit', 'output_limit', 'system_error', 'canceled') THEN now()
-        ELSE finished_at
-    END,
-    updated_at = now()
-WHERE id = $8
-  AND status NOT IN ('accepted', 'wrong_answer', 'compile_error', 'runtime_error', 'time_limit', 'memory_limit', 'output_limit', 'system_error', 'canceled')
-RETURNING id, user_id, problem_id, language_id, status, source_artifact_id, stdin, stdout, stderr, compile_output, time_ms, memory_kb, error_message, created_at, finished_at, updated_at
-`
-
-type UpdateRunStatusParams struct {
-	Status        string      `db:"status" json:"status"`
-	Stdout        pgtype.Text `db:"stdout" json:"stdout"`
-	Stderr        pgtype.Text `db:"stderr" json:"stderr"`
-	CompileOutput pgtype.Text `db:"compile_output" json:"compile_output"`
-	TimeMs        pgtype.Int4 `db:"time_ms" json:"time_ms"`
-	MemoryKb      pgtype.Int4 `db:"memory_kb" json:"memory_kb"`
-	ErrorMessage  pgtype.Text `db:"error_message" json:"error_message"`
-	ID            int64       `db:"id" json:"id"`
-}
-
-func (q *Queries) UpdateRunStatus(ctx context.Context, arg UpdateRunStatusParams) (Run, error) {
-	row := q.db.QueryRow(ctx, updateRunStatus,
-		arg.Status,
-		arg.Stdout,
-		arg.Stderr,
-		arg.CompileOutput,
-		arg.TimeMs,
-		arg.MemoryKb,
+// A failed XADD response is not proof that no message was delivered. Keep
+// such an attempt dispatching (1) with a retry deadline. Cancellation removes
+// the deadline but still allows a late result. Pre-publish failures are safe
+// to cancel immediately. Lock the batch before its member, as cancellation does.
+func (q *Queries) RetryJudgeAttemptDispatch(ctx context.Context, arg RetryJudgeAttemptDispatchParams) (int64, error) {
+	result, err := q.db.Exec(ctx, retryJudgeAttemptDispatch,
+		arg.RetryAt,
+		arg.TraceID,
 		arg.ErrorMessage,
+		arg.MaxRetries,
+		arg.Uncertain,
 		arg.ID,
+		arg.RetryCount,
 	)
-	var i Run
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.ProblemID,
-		&i.LanguageID,
-		&i.Status,
-		&i.SourceArtifactID,
-		&i.Stdin,
-		&i.Stdout,
-		&i.Stderr,
-		&i.CompileOutput,
-		&i.TimeMs,
-		&i.MemoryKb,
-		&i.ErrorMessage,
-		&i.CreatedAt,
-		&i.FinishedAt,
-		&i.UpdatedAt,
-	)
-	return i, err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
-const updateSubmissionStatus = `-- name: UpdateSubmissionStatus :one
-UPDATE submissions
-SET status = 'judged',
-    effective_attempt_id = $1,
-    judged_at = coalesce($2, now()),
-    first_judged_at = coalesce(first_judged_at, $2, now()),
-    updated_at = now()
-WHERE id = $3
-  AND status IN ('queued', 'running')
-RETURNING id, user_id, problem_id, contest_id, language_id, testcase_set_id, status, source_artifact_id, submitted_at, judged_at, first_judged_at, updated_at, effective_attempt_id
+const submissionClock = `-- name: SubmissionClock :one
+SELECT clock_timestamp()::timestamptz AS submitted_at
 `
 
-type UpdateSubmissionStatusParams struct {
-	EffectiveAttemptID pgtype.Int8        `db:"effective_attempt_id" json:"effective_attempt_id"`
-	JudgedAt           pgtype.Timestamptz `db:"judged_at" json:"judged_at"`
-	ID                 int64              `db:"id" json:"id"`
-}
-
-func (q *Queries) UpdateSubmissionStatus(ctx context.Context, arg UpdateSubmissionStatusParams) (Submission, error) {
-	row := q.db.QueryRow(ctx, updateSubmissionStatus, arg.EffectiveAttemptID, arg.JudgedAt, arg.ID)
-	var i Submission
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.ProblemID,
-		&i.ContestID,
-		&i.LanguageID,
-		&i.TestcaseSetID,
-		&i.Status,
-		&i.SourceArtifactID,
-		&i.SubmittedAt,
-		&i.JudgedAt,
-		&i.FirstJudgedAt,
-		&i.UpdatedAt,
-		&i.EffectiveAttemptID,
-	)
-	return i, err
+func (q *Queries) SubmissionClock(ctx context.Context) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, submissionClock)
+	var submitted_at pgtype.Timestamptz
+	err := row.Scan(&submitted_at)
+	return submitted_at, err
 }

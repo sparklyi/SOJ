@@ -77,7 +77,7 @@ func RunAPI(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 
 	// 站级聚合（首页三数）：PG 是事实源，Redis 缓存 cache-aside；
 	// 各领域服务在自己的 PG 写入成功后调 Refresh，顺序是先 PG 后 Redis。
-	redisClient := redis.NewClient(&redis.Options{Addr: cfg.Redis.Addr})
+	redisClient := redis.NewClient(&redis.Options{Addr: cfg.Redis.Addr, ContextTimeoutEnabled: true})
 	defer func() { _ = redisClient.Close() }()
 	statsService := stats.NewService(
 		stats.NewPostgresStore(pool),
@@ -93,16 +93,6 @@ func RunAPI(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		jwtManager,
 		user.WithRoleStore(roleRepo),
 		user.WithRolePermissionStore(user.NewPostgresRolePermissionStore(pool)),
-		user.WithTokenTTLs(cfg.Auth.AccessTokenTTL, cfg.Auth.RefreshTokenTTL),
-	)
-	problemRepo := problem.NewPostgresRepository(pool)
-	problemReader := problem.NewProblemReader(problemRepo, objectStorage)
-	problemReview := problem.NewProblemReviewService(problemRepo, problemRepo, problem.RBACProblemPolicy{}, problem.WithStatsRefresher(statsService))
-	problemService := problem.NewService(
-		problemReader,
-		problem.NewProblemAuthoring(problemRepo, objectStorage, problem.WithAuthoringStatsRefresher(statsService)),
-		problem.NewProblemCheckService(problemRepo, objectStorage, time.Now),
-		problemReview,
 	)
 	contestRepo := contest.NewPostgresRepository(pool)
 	contestRoleStore := contest.NewPostgresContestRoleStore(pool)
@@ -113,6 +103,15 @@ func RunAPI(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		contest.NewContestPolicy(contestReader, contestRepo),
 		contest.NewScoreboardService(contestReader, contestRepo),
 		contestRoleStore,
+	)
+	problemRepo := problem.NewPostgresRepository(pool)
+	problemReader := problem.NewProblemReader(problemRepo, objectStorage, contestService)
+	problemReview := problem.NewProblemReviewService(problemRepo, objectStorage, problem.RBACProblemPolicy{}, problem.WithStatsRefresher(statsService))
+	problemService := problem.NewService(
+		problemReader,
+		problem.NewProblemAuthoring(problemRepo, objectStorage, problem.WithAuthoringStatsRefresher(statsService)),
+		problem.NewProblemCheckService(problemRepo, objectStorage),
+		problemReview,
 	)
 	submissionRepo := submission.NewSQLRepositoryWithTxRunner(queries, pool)
 	catalog, err := loadLanguages(cfg)
@@ -133,22 +132,18 @@ func RunAPI(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 	if err != nil {
 		return err
 	}
-	sourceStore := submission.NewObjectSourceStore(objectStorage)
 	creator := submission.NewSubmissionCreator(submission.SubmissionCreatorOptions{
-		Store:         submissionRepo,
-		ProblemReader: problemReader,
-		SourceStore:   sourceStore,
-		ContestPolicy: contestService,
-		Stats:         statsService,
+		Store: submissionRepo,
+		Stats: statsService,
 	})
-	reader := submission.NewSubmissionReader(submissionRepo, contestService, sourceStore)
+	reader := submission.NewSubmissionReader(submissionRepo, contestService)
 	runs := submission.NewRunService(submission.RunServiceOptions{
-		Store:         submissionRepo,
-		ProblemReader: problemReader,
-		SourceStore:   sourceStore,
-		// A nil run engine is not a misconfiguration: it means this process
-		// enqueues runs for the judge-agent instead of executing them. See
-		// newRunEngine.
+		Store:          submissionRepo,
+		ProblemReader:  problemReader,
+		Redis:          redisClient,
+		Stream:         cfg.Redis.RunStream,
+		StreamMaxLen:   cfg.Redis.StreamMaxLen,
+		ResultTTL:      cfg.Judge.RunResultTTL,
 		Runner:         runEngine,
 		Context:        ctx,
 		Parallelism:    cfg.Judge.RunParallelism,
@@ -157,8 +152,7 @@ func RunAPI(ctx context.Context, args []string, stdout, stderr io.Writer) error 
 		Timeout:        cfg.Judge.Timeout,
 	})
 	languages := submission.NewLanguageService(submissionRepo, statsService)
-	completer := submission.NewSubmissionCompleter(submissionRepo)
-	submissionService := submission.NewService(creator, reader, runs, languages, completer)
+	submissionService := submission.NewService(creator, reader, runs, languages)
 	rejudgeService := submission.NewRejudgeService(submissionRepo, rejudgeAuthorizationPolicy{problems: problemReader, contests: contestService}, nil, metrics)
 
 	middleware := httpapi.DefaultMiddlewareSet()
@@ -224,7 +218,7 @@ func actorMiddleware(jwtManager *auth.JWTManager, actors user.ActorResolver) gin
 			if parsed, err := jwtManager.ParseAccessToken(token); err == nil {
 				// Roles are re-read on every request so grants and revocations
 				// apply immediately. Account status travels with them: a disabled
-				// account loses its session here, not when its token expires.
+				// account loses access immediately even with an unexpired JWT.
 				if state, stateErr := actors.ResolveActor(c.Request.Context(), parsed.UserID); stateErr == nil && state.Status == user.StatusActive {
 					parsed.Roles = state.Roles
 					parsed.Permissions = state.Permissions
