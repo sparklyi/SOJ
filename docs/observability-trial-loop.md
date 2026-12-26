@@ -14,9 +14,9 @@ Keep `/metrics` and any tracing backend on a private network or behind ingress p
 | Worker queue flow | `soj_queue_depth`, `soj_queue_pending_messages`, `soj_queue_oldest_pending_age_seconds`, `soj_worker_judge_task_dispatch_total`, `soj_worker_result_consumer_messages_total` | Submissions remain queued or result events do not land. |
 | Judge-agent capacity | `soj_judge_agent_slots_used`, `soj_judge_agent_slots_capacity` | Judge throughput is low or request backlog grows. |
 | Sandbox latency | `soj_sandbox_phase_duration_seconds` | Compile/run/check phases get slow. |
-| Verdict/error distribution | `soj_worker_judge_tasks_total`, `soj_sandbox_backend_errors_total`, `soj_sandbox_cleanup_failures_total` | Verdicts shift, tasks die, or backend failures increase. |
+| Result handling | `soj_worker_result_consumer_messages_total`, `soj_sandbox_backend_errors_total`, `soj_sandbox_cleanup_failures_total` | Worker or sandbox errors rise. |
 | Readiness | `soj_readiness_checks_total`, `soj_readiness_check_duration_seconds` | `/readyz` fails or a dependency flaps. |
-| Recovery | `soj_worker_judge_task_recovery_total`, `soj_worker_reconciliation_total` | Operators recover dead tasks or reconciliation starts changing state. |
+| Recovery | `soj_worker_reconciliation_total` | Stalled attempts were reset or exhausted retries. |
 
 Prometheus adds the scrape `job` label (`soj-api`, `soj-worker`, `soj-judge-agent`). SOJ also emits a constant `service` label from each process. Prefer `job` for deployment dashboards and `service` when you need the process name emitted by SOJ itself.
 
@@ -93,7 +93,7 @@ sum by (job, result) (
 )
 ```
 
-Expected healthy flow is mostly `success`. Any sustained `error` result should be correlated with Redis readiness, object storage readiness, and worker logs.
+Expected healthy flow is mostly `success`. Any sustained `error` result should be correlated with PostgreSQL and Redis readiness, and worker logs.
 
 Result-consumer rate and errors:
 
@@ -165,17 +165,9 @@ sum by (job, backend, phase, result) (
 
 Use this with latency to distinguish "slow because there is more traffic" from "slow per attempt."
 
-### Verdict And Error Distribution
+### Result and sandbox errors
 
-Judge task outcomes:
-
-```promql
-sum by (job, result) (
-  rate(soj_worker_judge_tasks_total[10m])
-)
-```
-
-This shows processed Redis request outcomes such as `success`, `retry`, `dead`, `skipped`, and `error`. `dead` should be treated as page-level during trial deployment because it means the retry budget was exhausted.
+Use `soj_worker_result_consumer_messages_total` to distinguish persistence failures from judge verdicts. For a verdict breakdown, group the effective attempts from PostgreSQL. Canceled and failed rejudges leave the last valid result effective.
 
 Sandbox backend errors:
 
@@ -230,16 +222,6 @@ Use this before a dependency fully fails. A rising readiness duration can explai
 
 ### Recovery
 
-Recovery operations:
-
-```promql
-sum by (job, action, result) (
-  increase(soj_worker_judge_task_recovery_total[24h])
-)
-```
-
-This is an audit panel. A recovery event means an operator or recovery command changed task state. Pair it with notes about the fixed dependency and the affected task IDs.
-
 Reconciliation activity:
 
 ```promql
@@ -259,10 +241,9 @@ The checked-in alert rules live in `deploy/prometheus-rules/soj-alerts.yml` and 
 | `SOJReadinessDependencyFailure` | warning | Check the dependency label, then inspect that process `/readyz` and logs. |
 | `SOJHTTP5xxResponses` | warning | Check the route, request logs, and downstream readiness. |
 | `SOJHTTPLatencyHigh` | warning | Compare API p95 with readiness latency and queue panels. |
-| `SOJJudgeDispatchFailures` | warning | Check worker Redis/object storage readiness and dispatch logs. |
+| `SOJJudgeDispatchFailures` | warning | Check worker PostgreSQL and Redis readiness and dispatch logs. |
 | `SOJResultConsumerFailures` | warning | Check result event validation, PostgreSQL writes, and worker logs. |
-| `SOJJudgeTasksDead` | page | Inspect task errors and fix the underlying dependency before recovery. |
-| `SOJJudgeTaskRecoveryActivity` | warning | Confirm the recovery was intentional and record the reason. |
+| `SOJStaleJudgeAttempts` | warning | Check agent health and Redis for interrupted work before rejudging. |
 | `SOJWorkerReconciliationFailures` | warning | Inspect reconciler logs and database connectivity. |
 | `SOJJudgeAgentSlotSaturation` | warning | Compare slot utilization with queue depth before changing capacity. |
 | `SOJSandboxBackendErrors` | warning | Check backend, phase, class, runner images, and runtime availability. |
@@ -297,7 +278,7 @@ Use this workflow when an alert fires:
 3. Check logs for the same process and bounded identifiers. API responses include `request_id`; judge attempts expose `trace_id` through admin diagnostics.
 4. If tracing is enabled, search the tracing backend for the process service name and time window. For API symptoms, start from the route span and request ID. For worker or judge-agent symptoms, search by the persisted `trace_id` when available.
 5. Follow the trace across API, worker dispatch, Redis request consumption, judge-agent processing, sandbox phases, result publish, result consumer, and final persistence.
-6. If the task reached `dead`, inspect persisted attempt diagnostics and `judge_tasks.last_error`, fix the underlying dependency, then use the documented dead-task recovery flow.
+6. For a system failure inspect `judge_attempts.error_message`, `retry_count` and `trace_id`. Resolve the issue before scheduling a new rejudge batch.
 
 When tracing is disabled, `trace_id` remains an operator correlation value in judge attempts, but there is no exported trace to query. Use Prometheus labels, logs, Redis stream state, and persisted attempt diagnostics instead.
 
@@ -321,7 +302,7 @@ Sandbox errors increasing:
 
 - Start with `soj_sandbox_backend_errors_total` and `soj_sandbox_phase_duration_seconds`.
 - Check runner image availability, Docker/runtime configuration, object storage access, and cleanup failures.
-- Compare with recent deployment or runner image changes before recovering dead tasks.
+- Compare with recent deployment or runner image changes before starting a rejudge.
 
 Readiness failing:
 
@@ -331,6 +312,6 @@ Readiness failing:
 
 Unexpected verdict diagnostics:
 
-- Compare the attempt manifest fields: judge core version, sandbox backend/profile, language runtime, testcase set hash, checker hash, and `trace_id`.
+- Use `trace_id` to correlate the recorded language runtime and test case set with the sandbox logs.
 - If tracing is enabled, open the trace by `trace_id` and inspect sandbox phase spans.
 - Do not infer scoreboard or retry behavior from dashboard panels; PostgreSQL remains the source of truth for terminal state.

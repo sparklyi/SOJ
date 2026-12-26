@@ -10,12 +10,7 @@ permissions; some gates additionally require that the actor owns the resource.
 - the permission constants and the ordered directory (`AllPermissions` / `Catalog`),
 - the named permission combinations shared with the web client (`Combos`).
 
-The role-to-permission mapping is *not* in Go any more. Since phase 2 it lives
-in the `role_permissions` table and is edited through the admin matrix; see
-[Dynamic role permissions](#dynamic-role-permissions-phase-2) below. The
-directory stays the only Go source of permission codes, so a code can never
-appear in `role_permissions` without a matching `Catalog()` entry (the resolver
-and the integration tests reject it).
+Role definitions, scope and grants come from PostgreSQL. The application validates permission codes, scope and delegation when writing assignments or changing the matrix. See [dynamic role permissions](#dynamic-role-permissions).
 
 `SOJ-web` mirrors the same directory in `lib/auth/gates.ts`. The two copies are
 not generated from one another; each repository locks its own copy with a test
@@ -37,14 +32,9 @@ not referenced by a non-test file under `internal/`.
 | `contest_staff` | `contest.read` |
 | `contest_manager` | `contest.read`, `contest.manage` |
 | `contest_judge` | `contest.read`, `contest.judge` |
-| `admin`, `root` | every permission (full access, synthesized) |
+| `admin`, `root` | 16 explicit global grants, including `contest.manage_all` |
 
-The table above is the seed in `000001_baseline.up.sql` and can change at
-runtime. `admin` and `root` are full-access roles defined by `fullAccessRoles`:
-they intentionally have no `role_permissions` rows and the resolver expands
-them to the whole directory. `root` is the break-glass account. Neither role has
-an `Actor.Admin()` / `Actor.Root()` helper any more: every production gate
-authorizes through a permission.
+The [initial migration](../internal/migrations/000001_initial.up.sql) seeds nine system roles. The permission directory contains 16 global and three contest-local codes. Adding a code grants it to nobody until an explicit assignment is made. Registration assigns `user`. Removing the last active `root` is blocked. A system role's identity alone confers no permission.
 
 ## Ownership axis
 
@@ -86,7 +76,7 @@ the directory:
   comment on `RunService.CreateRun`.
 - public problem reads: `published` + `public` problems are readable by anyone
   (`problem.canReadProblem`).
-- public contest reads: `public` contests are readable by anyone
+- public contest reads: published `public` contests are readable by anyone
   (`contest.ContestReader`).
 - `GET /languages`: the public language list (`LanguageService.ListPublicLanguages`).
 
@@ -95,7 +85,7 @@ the directory:
 There are two authorized rejudge paths:
 
 - Global problem rejudge: `problem.RBACProblemPolicy.CanRejudge` requires
-  `submission.rejudge` (or full access), and the problem must be published.
+  `submission.rejudge`, and the problem must be published.
 - Contest rejudge: `contest.AuthorizeContestRejudge` requires `contest.judge`,
   or contest ownership / `contest.manage`, and the contest must be ended.
 
@@ -128,82 +118,14 @@ This table matches the `Consumer` field of `Catalog()`.
 | `system.manage` | global | no | `submission.LanguageService` (language administration) |
 | `user.manage` | global | no | `user.Service.ListUsers` / `ListUsersByCursor` / `UpdateUser` |
 
-`Delegable=false` means the permission may only be held through `admin`/`root`;
-the phase-2 permission matrix must not assign it to a scoped role.
+## Dynamic role permissions
 
-## Dynamic role permissions (phase 2)
+`roles.scope` is 1 for global roles or 2 for contest roles. A row of `role_assignments` links a user and role with an optional contest ID. Global assignments require an empty contest ID. Contest assignments require the target contest. Revocation removes the row and records the action in `audit_events` in the same transaction.
 
-The database is the runtime fact for the role→permission mapping. The admin
-console edits it and the next request sees the new set; there is no snapshot,
-no cache, and no fallback to a compile-time map.
-
-### Data model and writes
-
-- `role_permissions (role_code, permission_code)` has set semantics: one row per
-grant. `role_code` references `roles(code)`; `permission_code` is validated by
-the Go directory, not by a database foreign key (the directory stays the single
-source of truth).
-- Each write replaces a role's *whole* set: `DELETE` then `INSERT ... unnest`.
-  A repeated write with the same normalized set is an idempotent no-op and does
-  not append an audit event.
-- History lives in `audit_events`, not in `role_permissions`. Every real change
-  appends one `role.permissions.updated` event (`object_type = 'role'`,
-  `object_id = NULL`, `metadata.role/before/after`). Concurrent writes to the
-  same role are last-write-wins.
-- Contest role assignments remain contest-scoped. A successful grant or
-  revoke appends `contest.role.granted` or `contest.role.revoked` in the same
-  transaction (`object_type = 'contest'`, `object_id` is the contest ID,
-  `metadata.user_id` is the target user ID as a decimal string, and
-  `metadata.role` is the assigned role code). The shared history remains
-  restricted to callers with `audit.read`.
-
-### Runtime read path
-
-- The request middleware calls `ResolveActor`, which joins `users` →
-  `user_role_assignments` → `role_permissions` in one query and attaches the
-  resulting `Actor.Permissions`. Any `admin`/`root` role expands to
-  `AllPermissions()`.
-- `internal/authz.NewSubject` copies `Actor.Permissions`; it never derives
-  permissions from roles. An actor with no resolved permissions has none
-  (fail closed).
-- Contest-scoped roles are resolved per contest by `ContestRoleStore` and merged
-  into the actor the same way, so their `contest.*` permissions also come from
-  `role_permissions`.
-- `ListAccess` / `ListAccessForUsers` use the same join for `/me` and the admin
-  user list.
+The request middleware validates an access JWT, then resolves the active account and global grants through `users`, `role_assignments`, `roles` and `role_permissions`. Only active, undeleted users authenticate. Changing permissions or disabling an account takes effect on the next request. The application resolves contest grants separately for the selected contest and never promotes them to global access.
 
 ### Matrix API
 
-`GET /admin/roles` returns the permission directory plus every role's current
-set. `PUT /admin/roles/:role/permissions` replaces one role's set and validates
-(see the table below). Role scope is derived from the role code
-(`auth.IsGlobalRole` / `auth.IsContestRole`), never from `roles.scope`.
+`GET /api/v1/admin/roles` returns the directory and current role assignments to permission codes. `PUT /api/v1/admin/roles/:role/permissions` requires `role.permission.manage` and replaces the full grant set under a lock on the role. An empty array clears grants. A missing array is invalid. A role holding non-delegable grants is locked. The API requires a reason of 1 to 500 characters.
 
-| Rule | Error code |
-| --- | --- |
-| Unknown role | `role.not_found` |
-| `admin` / `root` | `role.locked` |
-| Unknown permission code | `role.permission_invalid` |
-| `Delegable=false` permission | `role.permission_not_delegable` |
-| Role scope ≠ permission scope | `role.permission_scope_mismatch` |
-| Missing or >500-byte reason | `role.permission_reason_required` |
-
-`permissions: null` (field missing) is a 400; `permissions: []` is legal and
-clears the role. The request is gated by `role.permission.manage`, which only
-full-access roles hold.
-
-### Removing a permission from the directory
-
-The directory is the source of truth, so a migration that removes a permission
-constant must delete the matching `role_permissions` rows in the same migration
-(otherwise the resolver would reject an unknown code). The integration test that
-asserts `role_permissions.permission_code ⊆ Catalog()` is the tripwire for that
-cleanup.
-
-## Phase 1 cleanup
-
-The first pass removed permissions that no production gate read
-(`problem.read`, `problem.testcase.manage_own`, `problem.check_own`,
-`submission.create`, `submission.read_own`, `contest.join`) and split the audit
-read surface onto its own `audit.read` permission. `system.manage` now gates
-only language administration.
+Each real change appends one `role.permissions.updated` event with the numeric role ID and the added and removed permission codes. Repeating a normalized set is a no-op. Retire permission grants before removing a code from the application directory.

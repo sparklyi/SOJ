@@ -16,9 +16,7 @@ import (
 	"SOJ/internal/observability"
 	"SOJ/internal/postgres"
 	"SOJ/internal/postgres/db"
-	"SOJ/internal/problem"
 	"SOJ/internal/queue"
-	"SOJ/internal/storage"
 	"SOJ/internal/submission"
 
 	"github.com/redis/go-redis/v9"
@@ -28,16 +26,15 @@ import (
 )
 
 func RunWorker(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	if len(args) > 0 && args[0] == "recover-dead-task" {
-		return runWorkerRecoverDeadTask(ctx, args[1:], stdout)
-	}
-
 	fs := flag.NewFlagSet("soj-worker", flag.ContinueOnError)
 	fs.SetOutput(stdout)
 	configFlags := config.RegisterFlags(fs)
 	healthAddr := fs.String("health-addr", "", "worker health HTTP listen address")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unsupported worker command %q", fs.Arg(0))
 	}
 	if configFlags.Print {
 		return config.Print(stdout, configFlags.File)
@@ -64,10 +61,6 @@ func RunWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	defer pool.Close()
 
-	objectStore, err := newWorkerObjectStorage(cfg.Storage)
-	if err != nil {
-		return err
-	}
 	redisClient := redis.NewClient(&redis.Options{Addr: cfg.Redis.Addr})
 	defer func() {
 		_ = redisClient.Close()
@@ -75,11 +68,10 @@ func RunWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 
 	queries := db.New(pool)
 	submissionRepo := submission.NewSQLRepositoryWithTxRunner(queries, pool)
-	problemReader := problem.NewProblemReader(problem.NewPostgresRepository(pool), objectStore)
-	testcaseResolver := submission.NewTestcaseSnapshotResolver(queries, objectStore)
 	taskQueue := queue.NewRedisStreamQueue(redisClient, queue.RedisStreamConfig{
 		Stream:     cfg.Redis.Stream,
-		Group:      cfg.Redis.Group,
+		Group:      cfg.Redis.AgentGroup,
+		StartID:    "0",
 		Consumer:   workerConsumerName(),
 		MaxLen:     cfg.Redis.StreamMaxLen,
 		DeadMaxLen: cfg.Redis.DeadStreamMaxLen,
@@ -98,14 +90,7 @@ func RunWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	if err := resultQueue.Ensure(ctx); err != nil {
 		return err
 	}
-	// Self-runs are published to their own stream. The worker is the only
-	// publisher of both, so the split costs one extra queue and keeps playground
-	// traffic out of the submission backlog.
-	//
-	// Ensure also creates the consumer group the agent will read from, which is
-	// load-bearing rather than incidental: it is what guarantees the group exists
-	// before the first run is published, so no run can be published into a stream
-	// nobody is positioned to read.
+	// Self-runs go directly from API to agent. Sample the queue for metrics only.
 	runQueue := queue.NewRedisStreamQueue(redisClient, queue.RedisStreamConfig{
 		Stream:     cfg.Redis.RunStream,
 		Group:      cfg.Redis.RunGroup,
@@ -113,52 +98,25 @@ func RunWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		MaxLen:     cfg.Redis.StreamMaxLen,
 		DeadMaxLen: cfg.Redis.DeadStreamMaxLen,
 	})
-	if err := runQueue.Ensure(ctx); err != nil {
-		return err
-	}
-	judgeEngine := workerJudgeEngine(cfg.Judge)
-	sourceStore := submission.NewObjectSourceStore(objectStore)
 	dispatcher := submission.NewTaskDispatcher(submission.TaskDispatcherOptions{
-		Store:            submissionRepo,
-		Queue:            taskQueue,
-		RunQueue:         runQueue,
-		TestcaseResolver: testcaseResolver,
-		Metrics:          metrics,
+		Store:   submissionRepo,
+		Queue:   taskQueue,
+		Metrics: metrics,
 	})
-	failures := submission.NewTaskFailureHandler(submissionRepo, taskQueue, 0, nil, nil)
-	processor := submission.NewTaskProcessor(submission.TaskProcessorOptions{
-		Store:            submissionRepo,
-		Failures:         failures,
-		Queue:            taskQueue,
-		Judge:            judgeEngine,
-		ProblemReader:    problemReader,
-		TestcaseResolver: testcaseResolver,
-		SourceStore:      sourceStore,
-		Metrics:          metrics,
-	})
-	worker := submission.NewWorker(dispatcher, processor, taskQueue)
 	resultConsumer := submission.NewResultConsumer(submissionRepo)
-	reconciler := submission.NewReconciler(submissionRepo, taskQueue, worker, nil, metrics)
-	retention := submission.NewRunRetention(submission.RunRetentionOptions{
-		Store:    submissionRepo,
-		Objects:  objectStore,
-		Age:      time.Duration(cfg.Retention.RunDays) * 24 * time.Hour,
-		Interval: cfg.Retention.RunInterval,
-		Batch:    cfg.Retention.RunBatch,
-		Metrics:  metrics,
-	})
+	reconciler := submission.NewReconciler(submissionRepo, nil, metrics)
 	contestRepo := contest.NewPostgresRepository(pool)
 	contestReader := contest.NewContestReader(contestRepo, time.Now)
 	scoreboardService := contest.NewScoreboardService(contestReader, contestRepo)
 
-	readiness := newWorkerReadiness(pool.Ping, taskQueue, runQueue, resultQueue, objectStore, metrics)
+	readiness := newWorkerReadiness(pool.Ping, taskQueue, resultQueue, metrics)
 	router := httpapi.NewRouter(httpapi.RouterOptions{
 		Metrics:        metrics,
 		ReadyCheck:     readiness.Check,
 		TracingEnabled: tracing.Enabled(),
 		TracingService: tracing.ServiceName(),
 	})
-	logger.InfoContext(ctx, "starting soj worker", "health_addr", cfg.Worker.HealthAddr, "request_stream", cfg.Redis.Stream, "request_group", cfg.Redis.Group, "run_stream", cfg.Redis.RunStream, "result_stream", cfg.Redis.ResultStream, "result_group", cfg.Redis.ResultGroup, "reconcile_interval", cfg.Worker.ReconcileInterval, "run_retention_days", cfg.Retention.RunDays, "run_retention_interval", cfg.Retention.RunInterval)
+	logger.InfoContext(ctx, "starting soj worker", "health_addr", cfg.Worker.HealthAddr, "request_stream", cfg.Redis.Stream, "request_group", cfg.Redis.AgentGroup, "run_stream", cfg.Redis.RunStream, "result_stream", cfg.Redis.ResultStream, "result_group", cfg.Redis.ResultGroup, "reconcile_interval", cfg.Worker.ReconcileInterval)
 
 	server := &http.Server{
 		Addr:         cfg.Worker.HealthAddr,
@@ -173,7 +131,7 @@ func RunWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 		errCh <- runHTTPServer(runCtx, server, cfg.Worker.ShutdownTimeout)
 	}()
 	go func() {
-		errCh <- runWorkerLoops(runCtx, worker, resultConsumer, taskQueue, runQueue, resultQueue, reconciler, retention, scoreboardService, metrics, cfg.Redis.BatchSize, cfg.Redis.Block, cfg.Worker.ReconcileInterval)
+		errCh <- runWorkerLoops(runCtx, dispatcher, resultConsumer, taskQueue, runQueue, resultQueue, reconciler, scoreboardService, metrics, cfg.Redis.BatchSize, cfg.Redis.Block, cfg.Worker.ReconcileInterval)
 	}()
 
 	err = <-errCh
@@ -188,25 +146,19 @@ func RunWorker(ctx context.Context, args []string, stdout, stderr io.Writer) err
 }
 
 type workerReconciler interface {
-	ClaimStaleTasks(context.Context, time.Duration, int) (int, error)
 	ResetStaleTasks(context.Context, time.Duration) (int, error)
-	MarkStaleRuns(context.Context, time.Duration) (int, error)
+}
+
+type dispatchWorker interface {
+	DispatchPending(context.Context, int32) (int, error)
 }
 
 type scoreSnapshotGenerator interface {
 	GenerateDueScoreSnapshots(context.Context, int32) (contest.ScoreSnapshotGenerationResult, error)
 }
 
-// runRetentionSweeper is the destructive maintenance half of the worker: it
-// removes finished self-runs and the objects they left behind.
-type runRetentionSweeper interface {
-	Enabled() bool
-	Interval() time.Duration
-	Sweep(context.Context) (submission.RunRetentionResult, error)
-}
-
-func runWorkerLoops(ctx context.Context, worker *submission.Worker, resultConsumer *submission.ResultConsumer, requestQueue, runQueue, resultQueue queue.TaskQueue, reconciler workerReconciler, retention runRetentionSweeper, snapshots scoreSnapshotGenerator, metrics workerLoopMetrics, batchSize int, block time.Duration, reconcileEvery time.Duration) error {
-	errCh := make(chan error, 4)
+func runWorkerLoops(ctx context.Context, worker dispatchWorker, resultConsumer *submission.ResultConsumer, requestQueue, runQueue, resultQueue queue.TaskQueue, reconciler workerReconciler, snapshots scoreSnapshotGenerator, metrics workerLoopMetrics, batchSize int, block time.Duration, reconcileEvery time.Duration) error {
+	errCh := make(chan error, 3)
 	go func() {
 		errCh <- runDispatchLoop(ctx, worker, requestQueue, runQueue, batchSize, dispatchInterval(block), metrics)
 	}()
@@ -216,11 +168,6 @@ func runWorkerLoops(ctx context.Context, worker *submission.Worker, resultConsum
 	go func() {
 		errCh <- runReconcilerLoop(ctx, reconciler, snapshots, reconcileEvery)
 	}()
-	if retention != nil && retention.Enabled() {
-		go func() {
-			errCh <- runRunRetentionLoop(ctx, retention)
-		}()
-	}
 	err := <-errCh
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return nil
@@ -233,7 +180,7 @@ type workerLoopMetrics interface {
 	RecordResultConsumerProcess(queueName, result string, duration time.Duration)
 }
 
-func runDispatchLoop(ctx context.Context, worker *submission.Worker, requestQueue, runQueue queue.TaskQueue, batchSize int, interval time.Duration, metrics workerLoopMetrics) error {
+func runDispatchLoop(ctx context.Context, worker dispatchWorker, requestQueue, runQueue queue.TaskQueue, batchSize int, interval time.Duration, metrics workerLoopMetrics) error {
 	if batchSize <= 0 {
 		batchSize = 16
 	}
@@ -269,13 +216,14 @@ func runResultConsumerLoop(ctx context.Context, consumer *submission.ResultConsu
 	if batchSize <= 0 {
 		batchSize = 16
 	}
+	reader := streamReader{queue: resultQueue, idle: time.Minute}
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		recordQueueStats(ctx, metrics, "result", resultQueue)
 		consumeCtx, consumeSpan := observability.Tracer("SOJ/internal/app").Start(ctx, "worker.result.consume", trace.WithAttributes(attribute.Int("soj.worker.batch_size", batchSize)))
-		messages, err := resultQueue.Consume(consumeCtx, batchSize, block)
+		messages, err := reader.read(consumeCtx, batchSize, block)
 		consumeSpan.SetAttributes(attribute.Int("soj.worker.messages", len(messages)))
 		if err != nil {
 			consumeSpan.SetStatus(codes.Error, "consume_error")
@@ -290,7 +238,15 @@ func runResultConsumerLoop(ctx context.Context, consumer *submission.ResultConsu
 				span.SetStatus(codes.Error, "process_error")
 				span.End()
 				recordResultConsumerProcess(metrics, "error", time.Since(started))
-				return err
+				if !errors.Is(err, submission.ErrInvalidJudgeResult) {
+					return err
+				}
+				// Never trust a malformed result to settle an attempt. A valid
+				// delivery or the normal reconciliation path can still do so.
+				if err := discardInvalidMessage(messageCtx, resultQueue, message, "invalid judge result"); err != nil {
+					return err
+				}
+				continue
 			}
 			span.End()
 			recordResultConsumerProcess(metrics, "success", time.Since(started))
@@ -342,18 +298,8 @@ func runReconcilerLoop(ctx context.Context, reconciler workerReconciler, snapsho
 	defer ticker.Stop()
 	for {
 		loopCtx, span := observability.Tracer("SOJ/internal/app").Start(ctx, "worker.reconciler")
-		if _, err := reconciler.ClaimStaleTasks(loopCtx, 5*time.Minute, 16); err != nil {
-			span.SetStatus(codes.Error, "claim_stale_tasks_error")
-			span.End()
-			return err
-		}
 		if _, err := reconciler.ResetStaleTasks(loopCtx, 30*time.Minute); err != nil {
 			span.SetStatus(codes.Error, "reset_stale_tasks_error")
-			span.End()
-			return err
-		}
-		if _, err := reconciler.MarkStaleRuns(loopCtx, 30*time.Minute); err != nil {
-			span.SetStatus(codes.Error, "mark_stale_runs_error")
 			span.End()
 			return err
 		}
@@ -373,84 +319,9 @@ func runReconcilerLoop(ctx context.Context, reconciler workerReconciler, snapsho
 	}
 }
 
-// runRunRetentionLoop sweeps expired self-runs on its own cadence.
-//
-// It is separate from the reconciler loop on purpose. That loop runs every 30
-// seconds and only ever moves state forward; this one deletes data, so its
-// cadence should be a deliberate choice and it should be switchable off without
-// touching anything else.
-func runRunRetentionLoop(ctx context.Context, retention runRetentionSweeper) error {
-	ticker := time.NewTicker(retention.Interval())
-	defer ticker.Stop()
-	for {
-		loopCtx, span := observability.Tracer("SOJ/internal/app").Start(ctx, "worker.run_retention")
-		result, err := retention.Sweep(loopCtx)
-		if err != nil {
-			span.SetStatus(codes.Error, "run_retention_error")
-			span.End()
-			return err
-		}
-		span.SetAttributes(
-			attribute.Int("soj.run_retention.deleted", result.Deleted),
-			attribute.Int("soj.run_retention.failed", result.Failed),
-		)
-		span.End()
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-func newWorkerObjectStorage(cfg config.StorageConfig) (storage.ObjectStorage, error) {
-	return storage.NewS3Storage(storage.S3Options{
-		Endpoint:        cfg.Endpoint,
-		AccessKeyID:     cfg.AccessKey,
-		SecretAccessKey: cfg.SecretKey,
-		Bucket:          cfg.Bucket,
-		Region:          cfg.Region,
-		PathStyle:       cfg.UsePathStyle,
-	})
-}
-
 func workerConsumerName() string {
 	if hostname, err := os.Hostname(); err == nil && hostname != "" {
 		return hostname
 	}
 	return "worker"
-}
-
-func runWorkerRecoverDeadTask(ctx context.Context, args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("soj-worker recover-dead-task", flag.ContinueOnError)
-	fs.SetOutput(stdout)
-	configFlags := config.RegisterFlags(fs)
-	taskID := fs.Int64("task-id", 0, "dead judge task id to recover")
-	reason := fs.String("reason", "manual dead task recovery", "operator-visible recovery reason")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if *taskID <= 0 {
-		return errors.New("task-id is required")
-	}
-
-	cfg, err := config.Load(config.Options{Role: config.RoleWorker, File: configFlags.File})
-	if err != nil {
-		return err
-	}
-	pool, err := postgres.OpenPool(ctx, postgres.PoolConfig{DSN: cfg.Database.DSN})
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
-
-	repo := submission.NewSQLRepositoryWithTxRunner(db.New(pool), pool)
-	task, err := repo.RecoverDeadJudgeTask(ctx, *taskID, time.Now().UTC(), *reason)
-	if err != nil {
-		return err
-	}
-	if stdout != nil {
-		_, _ = fmt.Fprintf(stdout, "recovered judge task %d for submission %d as %s\n", task.ID, task.SubmissionID, task.Status)
-	}
-	return nil
 }

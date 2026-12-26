@@ -17,8 +17,6 @@ type Metrics struct {
 	httpRequestDuration    *prometheus.HistogramVec
 	judgeDispatches        *prometheus.CounterVec
 	judgeRequestPayload    prometheus.Histogram
-	judgeTasks             *prometheus.CounterVec
-	judgeTaskDuration      *prometheus.HistogramVec
 	resultConsumer         *prometheus.CounterVec
 	resultConsumerTime     *prometheus.HistogramVec
 	queueDepth             *prometheus.GaugeVec
@@ -36,7 +34,6 @@ type Metrics struct {
 	sandboxCleanupTimeouts *prometheus.CounterVec
 	readinessChecks        *prometheus.CounterVec
 	readinessDuration      *prometheus.HistogramVec
-	taskRecovery           *prometheus.CounterVec
 	reconcilerActions      *prometheus.CounterVec
 	rejudgeBatches         *prometheus.CounterVec
 }
@@ -77,21 +74,6 @@ func NewMetrics(service string) *Metrics {
 			ConstLabels: labels,
 			Buckets:     []float64{512, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304},
 		}),
-		judgeTasks: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Namespace:   "soj",
-			Subsystem:   "worker",
-			Name:        "judge_tasks_total",
-			Help:        "Total number of judge tasks processed by workers.",
-			ConstLabels: labels,
-		}, []string{"result"}),
-		judgeTaskDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Namespace:   "soj",
-			Subsystem:   "worker",
-			Name:        "judge_task_duration_seconds",
-			Help:        "Judge task processing duration in seconds.",
-			ConstLabels: labels,
-			Buckets:     []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60},
-		}, []string{"result"}),
 		resultConsumer: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace:   "soj",
 			Subsystem:   "worker",
@@ -210,13 +192,6 @@ func NewMetrics(service string) *Metrics {
 			ConstLabels: labels,
 			Buckets:     []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5},
 		}, []string{"dependency", "result"}),
-		taskRecovery: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Namespace:   "soj",
-			Subsystem:   "worker",
-			Name:        "judge_task_recovery_total",
-			Help:        "Judge task recovery operations by action and result.",
-			ConstLabels: labels,
-		}, []string{"action", "result"}),
 		reconcilerActions: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace:   "soj",
 			Subsystem:   "worker",
@@ -240,8 +215,6 @@ func NewMetrics(service string) *Metrics {
 		metrics.httpRequestDuration,
 		metrics.judgeDispatches,
 		metrics.judgeRequestPayload,
-		metrics.judgeTasks,
-		metrics.judgeTaskDuration,
 		metrics.resultConsumer,
 		metrics.resultConsumerTime,
 		metrics.queueDepth,
@@ -259,7 +232,6 @@ func NewMetrics(service string) *Metrics {
 		metrics.sandboxCleanupTimeouts,
 		metrics.readinessChecks,
 		metrics.readinessDuration,
-		metrics.taskRecovery,
 		metrics.reconcilerActions,
 		metrics.rejudgeBatches,
 	)
@@ -311,11 +283,6 @@ func (m *Metrics) RecordTestcaseCacheEviction() {
 	m.testcaseCacheEvictions.Inc()
 }
 
-func (m *Metrics) RecordJudgeTaskProcess(result string, duration time.Duration) {
-	m.judgeTasks.WithLabelValues(result).Inc()
-	m.judgeTaskDuration.WithLabelValues(result).Observe(duration.Seconds())
-}
-
 func (m *Metrics) RecordResultConsumerProcess(queueName, result string, duration time.Duration) {
 	queueName = logicalQueueLabel(queueName)
 	result = boundedResultLabel(result)
@@ -356,17 +323,13 @@ func (m *Metrics) RecordReadinessCheck(dependency, result string, duration time.
 	m.readinessDuration.WithLabelValues(dependency, result).Observe(duration.Seconds())
 }
 
-func (m *Metrics) RecordJudgeTaskRecovery(action, result string) {
-	m.taskRecovery.WithLabelValues(action, result).Inc()
-}
-
 func (m *Metrics) RecordRejudgeBatch(action, target, result string) {
 	m.rejudgeBatches.WithLabelValues(action, target, boundedResultLabel(result)).Inc()
 }
 
 func (m *Metrics) RecordReconcilerAction(action, result string, count int) {
-	if count <= 0 {
-		count = 1
+	if count < 0 {
+		return
 	}
 	m.reconcilerActions.WithLabelValues(action, result).Add(float64(count))
 }

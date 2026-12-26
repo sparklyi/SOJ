@@ -134,8 +134,8 @@ float_gt() {
 queue_oldest_pending_age_s() {
   psql_scalar "
 select coalesce(round(extract(epoch from (now() - min(created_at)))::numeric, 2), 0)
-from judge_tasks
-where status in ('pending', 'dispatching', 'dispatched', 'running');
+from judge_attempts
+where finished_at is null;
 "
 }
 
@@ -181,7 +181,7 @@ boot_stack_for_slots() {
 }
 
 setup_problem() {
-  LANG_ID="$(psql_scalar "select id from languages where engine = 'soj-agent' and engine_language_id = 'go' and enabled = true order by id limit 1;")"
+  LANG_ID="$(psql_scalar "select id from languages where slug = 'go' and is_enabled;")"
   if [[ -z "$LANG_ID" ]]; then
     echo "go language seed was not found" >&2
     exit 1
@@ -190,7 +190,7 @@ setup_problem() {
   local register_response
   register_response="$(curl -fsS -X POST "$API_URL/api/v1/auth/register" \
     -H "content-type: application/json" \
-    -d "{\"email\":\"$RUN_ID@example.com\",\"username\":\"$RUN_ID\",\"password\":\"Passw0rd!\",\"device_id\":\"capacity\"}")"
+    -d "{\"email\":\"$RUN_ID@example.com\",\"username\":\"$RUN_ID\",\"password\":\"$(openssl rand -hex 16)\"}")"
   TOKEN="$(jq -r '.data.access_token' <<< "$register_response")"
   if [[ -z "$TOKEN" || "$TOKEN" == "null" ]]; then
     echo "failed to get access token" >&2
@@ -200,12 +200,12 @@ setup_problem() {
   user_id="$(jq -r '.data.user.id' <<< "$register_response")"
   # No bootstrap account exists in a fresh stack, so grant root before the
   # authoring workflow; the review gate below still runs end to end.
-  psql_scalar "INSERT INTO user_role_assignments (user_id, role_code) VALUES ($user_id, 'root') ON CONFLICT DO NOTHING;" >/dev/null
+  psql_scalar "INSERT INTO role_assignments (user_id,role_id) SELECT $user_id,id FROM roles WHERE code = 'root' ON CONFLICT DO NOTHING;" >/dev/null
 
   local problem_response tmp_dir
   problem_response="$(api_json POST /api/v1/problems "{\"title\":\"Capacity A+B $RUN_ID\",\"difficulty\":\"easy\",\"visibility\":\"public\",\"time_limit_ms\":$CAPACITY_TIME_LIMIT_MS,\"memory_limit_kb\":$CAPACITY_MEMORY_LIMIT_KB}")"
   PROBLEM_ID="$(jq -r '.data.id' <<< "$problem_response")"
-  api_json POST "/api/v1/problems/$PROBLEM_ID/statement" '{"description":"Add two numbers","input_description":"two integers","output_description":"sum","samples":[{"input":"1 1\n","output":"2\n"}]}' >/dev/null
+  api_json POST "/api/v1/problems/$PROBLEM_ID/statement" '{"content":"Add two numbers. Input two integers and output their sum.","samples":[{"input":"1 1\n","output":"2\n"}]}' >/dev/null
 
   tmp_dir="$TMP_ROOT/cases"
   mkdir -p "$tmp_dir"
@@ -257,9 +257,8 @@ submit_one() {
 dump_submission_statuses() {
   local ids_csv="$1"
   compose exec -T postgres psql -U soj -d soj -c "
-select s.id, s.status as submission_status, jt.status as task_status, ja.status as attempt_status, s.submitted_at, s.judged_at, ja.error_class, ja.error_message
+select s.id, ja.id as attempt_id, ja.status, ja.verdict, s.submitted_at, ja.finished_at, ja.error_message
 from submissions s
-left join judge_tasks jt on jt.submission_id = s.id
 left join judge_attempts ja on ja.submission_id = s.id
 where s.id in ($ids_csv)
 order by s.id;
@@ -277,11 +276,11 @@ wait_for_submissions() {
     local row terminal_count pending_count failed_count queue_age mem
     row="$(psql_fields "
 select
-  count(*) filter (where status in ('accepted', 'wrong_answer', 'compile_error', 'runtime_error', 'time_limit', 'memory_limit', 'output_limit', 'system_error', 'canceled')),
-  count(*) filter (where status not in ('accepted', 'wrong_answer', 'compile_error', 'runtime_error', 'time_limit', 'memory_limit', 'output_limit', 'system_error', 'canceled')),
-  count(*) filter (where status not in ('queued', 'running', 'accepted'))
-from submissions
-where id in ($ids_csv);
+  count(*) filter (where finished_at is not null),
+  count(*) filter (where finished_at is null),
+  count(*) filter (where finished_at is not null and verdict is distinct from 1)
+from judge_attempts
+where submission_id in ($ids_csv) and rejudge_batch_id is null;
 ")"
     IFS=$'\t' read -r terminal_count pending_count failed_count <<< "$row"
     queue_age="$(queue_oldest_pending_age_s)"
@@ -373,19 +372,19 @@ run_slot_benchmark() {
 with selected as (
   select
     s.id,
-    s.status,
+    ja.verdict,
     s.submitted_at,
-    s.judged_at,
-    ja.started_at as attempt_started_at,
+    ja.finished_at as judged_at,
+    coalesce(ja.dispatched_at, ja.created_at) as attempt_started_at,
     ja.finished_at as attempt_finished_at,
-    ja.memory_kb
+    (select max(memory_kb) from test_case_results where judge_attempt_id = ja.id) as memory_kb
   from submissions s
-  join judge_attempts ja on ja.submission_id = s.id
+  join judge_attempts ja on ja.submission_id = s.id and ja.rejudge_batch_id is null
   where s.id in ($ids_csv)
 )
 select
   count(*),
-  count(*) filter (where status = 'accepted'),
+  count(*) filter (where verdict = 1),
   round((60.0 * count(*) / greatest(extract(epoch from (max(judged_at) - min(submitted_at))), 0.001))::numeric, 2),
   round(coalesce(percentile_cont(0.95) within group (order by extract(epoch from (judged_at - submitted_at)) * 1000), 0)::numeric, 2),
   round(coalesce(percentile_cont(0.99) within group (order by extract(epoch from (judged_at - submitted_at)) * 1000), 0)::numeric, 2),

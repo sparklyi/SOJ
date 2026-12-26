@@ -19,6 +19,9 @@ services:
 
   api:
     image: soj-ci-api
+    environment:
+      # Exercise Redis admission and the agent even when using the fake sandbox.
+      SOJ_JUDGE_ENDPOINT: agent://local
     healthcheck:
       interval: 2s
 

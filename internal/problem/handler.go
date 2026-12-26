@@ -1,11 +1,8 @@
 package problem
 
 import (
-	"context"
 	"errors"
-	"io"
 	"net/http"
-	"os"
 	"strconv"
 
 	"SOJ/internal/apperror"
@@ -15,34 +12,16 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-type Handler struct {
-	service     *Service
-	checkRunner problemCheckRunner
-	checkGetter problemCheckGetter
-}
+type Handler struct{ service *Service }
 
 func NewHandler(service *Service) *Handler {
-	handler := &Handler{service: service}
-	if service != nil {
-		// *Service implements both check capabilities. They are held as interfaces so
-		// a caller (or a test) can substitute a stand-in check service.
-		handler.checkRunner = service
-		handler.checkGetter = service
-	}
-	return handler
-}
-
-type problemCheckRunner interface {
-	RunProblemCheck(ctx context.Context, actor auth.Actor, problemID int64) (ProblemCheckResult, error)
-}
-
-type problemCheckGetter interface {
-	GetProblemCheck(ctx context.Context, actor auth.Actor, problemID int64, checkID int64) (ProblemCheckResult, error)
+	return &Handler{service: service}
 }
 
 func (h *Handler) createProblem(c *gin.Context) {
-	var req CreateProblemInput
-	if err := c.ShouldBindJSON(&req); err != nil {
+	// Initialize omitted fields before binding so explicit zero limits are invalid.
+	req := applyProblemDefaults(CreateProblemInput{})
+	if err := c.ShouldBindJSON(&req); err != nil || req.TimeLimitMS == 0 || req.MemoryLimitKB == 0 || req.Difficulty == "" || req.Visibility == "" {
 		httpapi.Error(c, apperror.BadRequest("request.invalid", "invalid request body"))
 		return
 	}
@@ -59,33 +38,44 @@ func (h *Handler) createProblem(c *gin.Context) {
 	httpapi.Created(c, response)
 }
 
+func problemListFilter(c *gin.Context) (ListProblemsFilter, bool) {
+	size, ok := int32Query(c, "page_size", 20)
+	if !ok || size <= 0 || size > 100 {
+		httpapi.Error(c, apperror.BadRequest("request.invalid", "page_size must be between 1 and 100"))
+		return ListProblemsFilter{}, false
+	}
+	mine, ok := boolQuery(c, "mine", false)
+	if !ok {
+		httpapi.Error(c, apperror.BadRequest("request.invalid", "mine must be a boolean"))
+		return ListProblemsFilter{}, false
+	}
+	filter := ListProblemsFilter{
+		Difficulty: c.Query("difficulty"), Status: c.Query("status"), Visibility: c.Query("visibility"),
+		Keyword: c.Query("keyword"), Owner: c.Query("owner"), PageSize: size, Mine: mine,
+	}
+	if raw, set := c.GetQuery("tag_id"); set {
+		id, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || id <= 0 {
+			httpapi.Error(c, apperror.BadRequest("request.invalid", "tag_id must be a positive integer"))
+			return ListProblemsFilter{}, false
+		}
+		filter.TagID = id
+	}
+	return filter, true
+}
+
 func (h *Handler) listProblems(c *gin.Context) {
+	filter, ok := problemListFilter(c)
+	if !ok {
+		return
+	}
 	page, ok := int32Query(c, "page", 1)
 	if !ok || page <= 0 {
 		httpapi.Error(c, apperror.BadRequest("request.invalid", "page must be a positive integer"))
 		return
 	}
-	pageSize, ok := int32Query(c, "page_size", 20)
-	if !ok || pageSize <= 0 || pageSize > 100 {
-		httpapi.Error(c, apperror.BadRequest("request.invalid", "page_size must be between 1 and 100"))
-		return
-	}
-	mine, ok := boolQuery(c, "mine", false)
-	if !ok {
-		httpapi.Error(c, apperror.BadRequest("request.invalid", "mine must be a boolean"))
-		return
-	}
-	list, err := h.service.ListProblems(c.Request.Context(), actorFromContext(c), ListProblemsFilter{
-		Difficulty: c.Query("difficulty"),
-		Status:     c.Query("status"),
-		Visibility: c.Query("visibility"),
-		Tag:        c.Query("tag"),
-		Keyword:    c.Query("keyword"),
-		Owner:      c.Query("owner"),
-		Page:       page,
-		PageSize:   pageSize,
-		Mine:       mine,
-	})
+	filter.Page = page
+	list, err := h.service.ListProblems(c.Request.Context(), actorFromContext(c), filter)
 	if err != nil {
 		httpapi.Error(c, err)
 		return
@@ -94,25 +84,9 @@ func (h *Handler) listProblems(c *gin.Context) {
 }
 
 func (h *Handler) listProblemsByCursor(c *gin.Context) {
-	pageSize, ok := int32Query(c, "page_size", 20)
-	if !ok || pageSize <= 0 || pageSize > 100 {
-		httpapi.Error(c, apperror.BadRequest("request.invalid", "page_size must be between 1 and 100"))
-		return
-	}
-	mine, ok := boolQuery(c, "mine", false)
+	filter, ok := problemListFilter(c)
 	if !ok {
-		httpapi.Error(c, apperror.BadRequest("request.invalid", "mine must be a boolean"))
 		return
-	}
-	filter := ListProblemsFilter{
-		Difficulty: c.Query("difficulty"),
-		Status:     c.Query("status"),
-		Visibility: c.Query("visibility"),
-		Tag:        c.Query("tag"),
-		Keyword:    c.Query("keyword"),
-		Owner:      c.Query("owner"),
-		PageSize:   pageSize,
-		Mine:       mine,
 	}
 	if raw, ok := c.GetQuery("cursor"); ok {
 		var cursor ProblemCursor
@@ -174,11 +148,11 @@ func (h *Handler) getProblemAuthoringState(c *gin.Context) {
 }
 
 func (h *Handler) getProblem(c *gin.Context) {
-	id, ok := problemIDParam(c)
+	id, contestID, ok := problemReadParams(c)
 	if !ok {
 		return
 	}
-	problem, err := h.service.GetProblem(c.Request.Context(), actorFromContext(c), id)
+	problem, err := h.service.GetProblem(c.Request.Context(), actorFromContext(c), id, contestID)
 	if err != nil {
 		httpapi.Error(c, err)
 		return
@@ -308,11 +282,11 @@ func (h *Handler) createStatement(c *gin.Context) {
 }
 
 func (h *Handler) currentStatement(c *gin.Context) {
-	id, ok := problemIDParam(c)
+	id, contestID, ok := problemReadParams(c)
 	if !ok {
 		return
 	}
-	statement, err := h.service.CurrentStatement(c.Request.Context(), actorFromContext(c), id)
+	statement, err := h.service.CurrentStatement(c.Request.Context(), actorFromContext(c), id, contestID)
 	if err != nil {
 		httpapi.Error(c, err)
 		return
@@ -346,45 +320,16 @@ func (h *Handler) uploadTestcasesWithRequestLimit(c *gin.Context, maxRequestByte
 	}
 	defer func() { _ = file.Close() }()
 
-	// The archive is streamed to a temp file so a 128 MiB upload never lives in
-	// memory. The service then validates and stores it from that file.
-	temp, err := os.CreateTemp("", "soj-testcase-*.zip")
-	if err != nil {
-		httpapi.Error(c, apperror.Internal())
-		return
-	}
-	defer func() {
-		_ = temp.Close()
-		_ = os.Remove(temp.Name())
-	}()
-	written, err := io.Copy(temp, io.LimitReader(file, MaxTestcaseArchiveBytes+1))
-	if err != nil {
-		httpapi.Error(c, apperror.BadRequest("testcase.archive_read_failed", "failed to read archive"))
-		return
-	}
-	if written > MaxTestcaseArchiveBytes {
-		httpapi.Error(c, testcaseUploadTooLarge())
-		return
-	}
-	if _, err := temp.Seek(0, io.SeekStart); err != nil {
-		httpapi.Error(c, apperror.Internal())
-		return
-	}
-
-	contentType := header.Header.Get("Content-Type")
-	if contentType == "" {
-		contentType = "application/zip"
-	}
+	// multipart.File already implements ReaderAt. net/http spills large
+	// uploads to disk and removes temporary files at the end of the request.
 	set, warnings, err := h.service.UploadTestcaseArchive(c.Request.Context(), actorFromContext(c), id, UploadTestcaseInput{
-		Source:      temp,
-		Size:        written,
-		ContentType: contentType,
+		Source: file, Size: header.Size,
 	})
 	if err != nil {
 		httpapi.Error(c, err)
 		return
 	}
-	response := testcaseSetResponseFromRecord(set)
+	response := set.TestcaseSetResponse
 	response.Warnings = warnings
 	httpapi.Created(c, response)
 }
@@ -398,47 +343,12 @@ func (h *Handler) runProblemCheck(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if h.checkRunner == nil {
-		httpapi.Error(c, apperror.ServiceUnavailable("problem checks are not available"))
-		return
-	}
-	result, err := h.checkRunner.RunProblemCheck(c.Request.Context(), actorFromContext(c), id)
+	result, err := h.service.RunProblemCheck(c.Request.Context(), actorFromContext(c), id)
 	if err != nil {
 		httpapi.Error(c, err)
 		return
 	}
-	httpapi.Created(c, problemCheckRunResponse(result))
-}
-
-func (h *Handler) getProblemCheck(c *gin.Context) {
-	id, ok := problemIDParam(c)
-	if !ok {
-		return
-	}
-	checkID, ok := problemCheckIDParam(c)
-	if !ok {
-		return
-	}
-	if h.checkGetter == nil {
-		httpapi.Error(c, apperror.ServiceUnavailable("problem checks are not available"))
-		return
-	}
-	result, err := h.checkGetter.GetProblemCheck(c.Request.Context(), actorFromContext(c), id, checkID)
-	if err != nil {
-		httpapi.Error(c, err)
-		return
-	}
-	httpapi.OK(c, problemCheckRunResponse(result))
-}
-
-func problemCheckRunResponse(result ProblemCheckResult) ProblemCheckRun {
-	run := result.Run
-	if result.Findings == nil {
-		run.Findings = []ProblemCheckFinding{}
-	} else {
-		run.Findings = result.Findings
-	}
-	return run
+	httpapi.OK(c, result)
 }
 
 func (h *Handler) stats(c *gin.Context) {
@@ -454,19 +364,27 @@ func (h *Handler) stats(c *gin.Context) {
 	httpapi.OK(c, stats)
 }
 
+func problemReadParams(c *gin.Context) (int64, int64, bool) {
+	id, ok := problemIDParam(c)
+	if !ok {
+		return 0, 0, false
+	}
+	values, set := c.GetQueryArray("contest_id")
+	if !set {
+		return id, 0, true
+	}
+	contestID, err := strconv.ParseInt(values[0], 10, 64)
+	if len(values) != 1 || err != nil || contestID <= 0 {
+		httpapi.Error(c, apperror.BadRequest("request.invalid", "contest_id must be a positive integer"))
+		return 0, 0, false
+	}
+	return id, contestID, true
+}
+
 func problemIDParam(c *gin.Context) (int64, bool) {
 	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
 	if err != nil || id <= 0 {
 		httpapi.Error(c, apperror.BadRequest("problem.id_invalid", "problem id is invalid"))
-		return 0, false
-	}
-	return id, true
-}
-
-func problemCheckIDParam(c *gin.Context) (int64, bool) {
-	id, err := strconv.ParseInt(c.Param("check_id"), 10, 64)
-	if err != nil || id <= 0 {
-		httpapi.Error(c, apperror.BadRequest("problem_check.id_invalid", "problem check id is invalid"))
 		return 0, false
 	}
 	return id, true
@@ -494,31 +412,7 @@ func boolQuery(c *gin.Context, key string, fallback bool) (bool, bool) {
 }
 
 func actorFromContext(c *gin.Context) auth.Actor {
-	for _, key := range []string{"actor", "auth.actor"} {
-		if value, ok := c.Get(key); ok {
-			if actor, ok := value.(auth.Actor); ok {
-				return actor
-			}
-			if actor, ok := value.(*auth.Actor); ok && actor != nil {
-				return *actor
-			}
-		}
-	}
-
-	var actor auth.Actor
-	if userID, err := strconv.ParseInt(c.GetHeader("X-User-ID"), 10, 64); err == nil {
-		actor.UserID = userID
-	}
-	if role, err := auth.ParseRole(c.GetHeader("X-User-Role")); err == nil {
-		actor.Roles = []auth.Role{role}
-	}
-	if requestID, ok := c.Get(httpapi.ContextRequestID); ok {
-		if value, ok := requestID.(string); ok {
-			actor.RequestID = value
-		}
-	}
-	if actor.RequestID == "" {
-		actor.RequestID = c.GetHeader(httpapi.HeaderRequestID)
-	}
+	value, _ := c.Get("actor")
+	actor, _ := value.(auth.Actor)
 	return actor
 }

@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -28,11 +29,17 @@ func TestInsertRejectsMalformedEvents(t *testing.T) {
 		"empty action":       {ActorUserID: 1, ObjectType: ObjectUser, ObjectID: 1},
 		"empty object type":  {ActorUserID: 1, Action: ActionUserDisabled, ObjectID: 1},
 		"negative object id": {ActorUserID: 1, Action: ActionUserDisabled, ObjectType: ObjectUser, ObjectID: -3},
-		"role with object id": {
+		"mismatched action":  {ActorUserID: 1, Action: ActionProblemArchived, ObjectType: ObjectContest, ObjectID: 1},
+		"missing actor":      {Action: ActionUserDeleted, ObjectType: ObjectUser, ObjectID: 1},
+		"unexpected field":   {ActorUserID: 1, Action: ActionUserDisabled, ObjectType: ObjectUser, ObjectID: 1, Metadata: map[string]string{"request": "not allowed"}},
+		"extra field":        {ActorUserID: 1, Action: ActionProblemArchived, ObjectType: ObjectProblem, ObjectID: 1, Metadata: map[string]string{"previous_status": "published", "password": "not allowed"}},
+		"reason too long":    {ActorUserID: 1, Action: ActionUserDisabled, ObjectType: ObjectUser, ObjectID: 1, Reason: strings.Repeat("字", 501)},
+		"invalid role":       {ActorUserID: 1, Action: ActionUserRoleGranted, ObjectType: ObjectUser, ObjectID: 1, Metadata: map[string]string{"role": "A!"}},
+		"role without object id": {
 			ActorUserID: 1,
 			Action:      ActionRolePermissionsUpdated,
 			ObjectType:  ObjectRole,
-			ObjectID:    5,
+			Metadata:    map[string]string{"role": "author"},
 		},
 		"role negative object id": {
 			ActorUserID: 1,
@@ -66,7 +73,7 @@ func TestInsertEncodesEventArguments(t *testing.T) {
 	if len(execer.args) != 6 {
 		t.Fatalf("Insert() args = %d, want 6", len(execer.args))
 	}
-	if execer.args[0] != int64(7) || execer.args[1] != string(ActionProblemArchived) || execer.args[2] != string(ObjectProblem) || execer.args[3] != int64(42) || execer.args[4] != "retired after contest" {
+	if execer.args[0] != int64(7) || execer.args[1] != string(ActionProblemArchived) || execer.args[2] != int16(3) || execer.args[3] != int64(42) || execer.args[4] != "retired after contest" {
 		t.Fatalf("Insert() args = %#v", execer.args)
 	}
 	metadata, ok := execer.args[5].([]byte)
@@ -82,20 +89,26 @@ func TestInsertEncodesEventArguments(t *testing.T) {
 	}
 }
 
-func TestInsertStoresRoleEventsWithoutNumericObjectID(t *testing.T) {
+func TestInsertStoresNumericRoleIDAndPermissionArrays(t *testing.T) {
 	execer := &recordingExecer{}
 	event := Event{
-		ActorUserID: 7,
-		Action:      ActionRolePermissionsUpdated,
-		ObjectType:  ObjectRole,
-		Reason:      "seed author",
-		Metadata:    map[string]string{"role": "author"},
+		ActorUserID:      7,
+		Action:           ActionRolePermissionsUpdated,
+		ObjectType:       ObjectRole,
+		ObjectID:         19,
+		Reason:           strings.Repeat("字", 500),
+		AddedPermissions: []string{"problem.create"},
+		Metadata:         map[string]string{"role": "author"},
 	}
 	if err := Insert(context.Background(), execer, event); err != nil {
 		t.Fatalf("Insert() error = %v", err)
 	}
-	if execer.args[3] != nil {
-		t.Fatalf("object id arg = %#v, want nil for a role event", execer.args[3])
+	if execer.args[3] != int64(19) || execer.args[2] != int16(2) {
+		t.Fatal("wrong role target")
+	}
+	var fields struct{ Added, Removed []string }
+	if err := json.Unmarshal(execer.args[5].([]byte), &fields); err != nil || len(fields.Added) != 1 || fields.Added[0] != "problem.create" || fields.Removed == nil {
+		t.Fatalf("permission delta = %+v, error = %v", fields, err)
 	}
 }
 
@@ -106,6 +119,7 @@ func TestInsertStoresSystemEventsWithoutActor(t *testing.T) {
 		ObjectType: ObjectUser,
 		ObjectID:   3,
 		Reason:     "system registration",
+		Metadata:   map[string]string{"role": "user"},
 	}
 	if err := Insert(context.Background(), execer, event); err != nil {
 		t.Fatalf("Insert() error = %v", err)

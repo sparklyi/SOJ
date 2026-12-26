@@ -2,20 +2,18 @@ package problem
 
 import (
 	"context"
-	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"SOJ/internal/apperror"
 	"SOJ/internal/audit"
 	"SOJ/internal/auth"
 	"SOJ/internal/storage"
 )
-
-const problemSlugAttempts = 3
 
 type problemAuthoringStore interface {
 	GetProblem(ctx context.Context, id int64) (ProblemRecord, error)
@@ -24,20 +22,16 @@ type problemAuthoringStore interface {
 
 type problemAuthoringTx interface {
 	CreateProblem(ctx context.Context, ownerUserID int64, input CreateProblemInput) (ProblemRecord, error)
-	UpdateProblem(ctx context.Context, id int64, input UpdateProblemInput) (ProblemRecord, error)
+	UpdateProblem(ctx context.Context, id int64, input UpdateProblemInput, status string) (ProblemRecord, error)
 	SetProblemStatus(ctx context.Context, id int64, status string) (ProblemRecord, error)
 	ArchiveProblem(ctx context.Context, id int64) (ProblemRecord, error)
 	RestoreProblem(ctx context.Context, id int64) (ProblemRecord, error)
 	RecordAudit(ctx context.Context, event audit.Event) error
 	LockProblemForUpdate(ctx context.Context, id int64) (ProblemRecord, error)
-	NextProblemStatementVersion(ctx context.Context, problemID int64) (int32, error)
-	ClearCurrentProblemStatement(ctx context.Context, problemID int64) error
-	CreateProblemStatement(ctx context.Context, problemID int64, version int32, input CreateStatementInput) (Statement, error)
-	ReplaceProblemTags(ctx context.Context, problemID int64, tags []TagInput) ([]Tag, error)
-	NextTestcaseSetVersion(ctx context.Context, problemID int64) (int32, error)
-	ClearCurrentTestcaseSet(ctx context.Context, problemID int64) error
-	CreateTestcaseSet(ctx context.Context, problemID int64, version int32, storageKey, checksum string, sizeBytes int64, caseCount int32, createdBy int64) (TestcaseSetRecord, error)
-	problemPublishReadStore
+	SaveProblemStatement(ctx context.Context, id int64, input CreateStatementInput, status string) (Statement, error)
+	ReplaceProblemTags(ctx context.Context, id int64, names []string) error
+	ClearCurrentTestcaseSet(ctx context.Context, id int64) error
+	CreateTestcaseSet(ctx context.Context, set TestcaseSetRecord) (TestcaseSetRecord, error)
 }
 
 // ProblemAuthoring owns problem creation and mutation workflows.
@@ -76,39 +70,18 @@ func (a *ProblemAuthoring) CreateProblem(ctx context.Context, actor auth.Actor, 
 	if err := validateCreateProblem(input); err != nil {
 		return ProblemRecord{}, err
 	}
-	tagInputs, err := tagInputsFromNames(input.Tags)
+	tags, err := normalizeTags(input.Tags)
 	if err != nil {
 		return ProblemRecord{}, err
 	}
-	for attempt := 0; attempt < problemSlugAttempts; attempt++ {
-		slug, err := generateProblemSlug(input.Title)
-		if err != nil {
-			return ProblemRecord{}, err
-		}
-		input.Slug = slug
-		created, err := a.createProblemOnce(ctx, actor, input, tagInputs)
-		if err == nil {
-			return created, nil
-		}
-		if !isProblemSlugConflict(err) {
-			return ProblemRecord{}, err
-		}
-	}
-	return ProblemRecord{}, apperror.Conflict("problem.slug_conflict", "problem slug already exists")
-}
-
-func (a *ProblemAuthoring) createProblemOnce(ctx context.Context, actor auth.Actor, input CreateProblemInput, tagInputs []TagInput) (ProblemRecord, error) {
 	var created ProblemRecord
-	err := a.store.WithProblemAuthoringTx(ctx, func(ctx context.Context, tx problemAuthoringTx) error {
+	err = a.store.WithProblemAuthoringTx(ctx, func(ctx context.Context, tx problemAuthoringTx) error {
 		var err error
 		created, err = tx.CreateProblem(ctx, actor.UserID, input)
-		if err != nil {
+		if err != nil || len(tags) == 0 {
 			return err
 		}
-		if len(tagInputs) > 0 {
-			_, err = tx.ReplaceProblemTags(ctx, created.ID, tagInputs)
-		}
-		return err
+		return tx.ReplaceProblemTags(ctx, created.ID, tags)
 	})
 	return created, err
 }
@@ -117,8 +90,16 @@ func (a *ProblemAuthoring) UpdateProblem(ctx context.Context, actor auth.Actor, 
 	if input.Status != nil {
 		return ProblemRecord{}, apperror.Conflict("problem.status_managed_by_review", "problem status changes must use the review workflow")
 	}
+	if err := validateUpdateProblem(input); err != nil {
+		return ProblemRecord{}, err
+	}
+	tags, err := normalizeTags(input.Tags)
+	if err != nil {
+		return ProblemRecord{}, err
+	}
 	var updated ProblemRecord
-	err := a.store.WithProblemAuthoringTx(ctx, func(ctx context.Context, tx problemAuthoringTx) error {
+	var refresh bool
+	err = a.store.WithProblemAuthoringTx(ctx, func(ctx context.Context, tx problemAuthoringTx) error {
 		current, err := tx.LockProblemForUpdate(ctx, id)
 		if err != nil {
 			return err
@@ -126,23 +107,32 @@ func (a *ProblemAuthoring) UpdateProblem(ctx context.Context, actor auth.Actor, 
 		if err := canWriteProblem(actor, current); err != nil {
 			return err
 		}
-		if err := validateUpdateProblem(input); err != nil {
-			return err
+		if input.Title == nil && input.Visibility == nil && input.Difficulty == nil && input.TimeLimitMS == nil && input.MemoryLimitKB == nil && input.Tags == nil {
+			updated = current
+			return nil
 		}
-		tagInputs, err := tagInputsFromNames(input.Tags)
+		status := current.Status
+		if status == StatusInReview {
+			status = StatusDraft
+		}
+		updated, err = tx.UpdateProblem(ctx, id, input, status)
 		if err != nil {
 			return err
 		}
-		updated, err = tx.UpdateProblem(ctx, id, input)
-		if err != nil {
-			return err
-		}
+		refresh = isPublicProblem(current) != isPublicProblem(updated)
 		if input.Tags != nil {
-			_, err = tx.ReplaceProblemTags(ctx, id, tagInputs)
+			return tx.ReplaceProblemTags(ctx, id, tags)
 		}
-		return err
+		return nil
 	})
+	if err == nil && refresh && a.stats != nil {
+		a.stats.Refresh(ctx)
+	}
 	return updated, err
+}
+
+func isPublicProblem(p ProblemRecord) bool {
+	return p.DeletedAt.IsZero() && p.Status == StatusPublished && p.Visibility == VisibilityPublic
 }
 
 func (a *ProblemAuthoring) ArchiveProblem(ctx context.Context, actor auth.Actor, id int64) (ProblemRecord, error) {
@@ -153,10 +143,14 @@ func (a *ProblemAuthoring) ArchiveProblem(ctx context.Context, actor auth.Actor,
 		if err != nil {
 			return err
 		}
-		if err := canWriteProblem(actor, current); err != nil {
+		if err := (RBACProblemPolicy{}).CanEdit(actor, current); err != nil {
 			return err
 		}
-		wasPublicPublished = current.Status == StatusPublished && current.Visibility == VisibilityPublic
+		if !current.DeletedAt.IsZero() {
+			archived = current
+			return nil
+		}
+		wasPublicPublished = isPublicProblem(current)
 		archived, err = tx.ArchiveProblem(ctx, id)
 		if err != nil {
 			return err
@@ -188,7 +182,7 @@ func (a *ProblemAuthoring) RestoreProblem(ctx context.Context, actor auth.Actor,
 		if err != nil {
 			return err
 		}
-		if current.Status != StatusArchived {
+		if current.DeletedAt.IsZero() {
 			return apperror.Conflict("problem.not_archived", "problem is not archived")
 		}
 		restored, err = tx.RestoreProblem(ctx, id)
@@ -202,21 +196,31 @@ func (a *ProblemAuthoring) RestoreProblem(ctx context.Context, actor auth.Actor,
 			ObjectID:    id,
 		})
 	})
-	if err == nil && restored.Status == StatusPublished && restored.Visibility == VisibilityPublic && a.stats != nil {
+	if err == nil && isPublicProblem(restored) && a.stats != nil {
 		a.stats.Refresh(ctx)
 	}
 	return restored, err
 }
 
-func (a *ProblemAuthoring) CreateStatement(ctx context.Context, actor auth.Actor, problemID int64, input CreateStatementInput) (Statement, error) {
-	if !input.MakeCurrent {
-		input.MakeCurrent = true
+// A new statement or package invalidates both a pending and a completed
+// review. Preserve changes_requested so resubmission records its real origin.
+func revisionStatus(status string) string {
+	if status == StatusPublished || status == StatusInReview {
+		return StatusDraft
 	}
+	return status
+}
+
+func (a *ProblemAuthoring) CreateStatement(ctx context.Context, actor auth.Actor, problemID int64, input CreateStatementInput) (Statement, error) {
+	input.Source = strings.TrimSpace(input.Source)
 	if err := validateStatement(input); err != nil {
 		return Statement{}, err
 	}
+	if input.Samples == nil {
+		input.Samples = []SampleInput{}
+	}
 	var statement Statement
-	var demotedPublic bool
+	var refresh bool
 	err := a.store.WithProblemAuthoringTx(ctx, func(ctx context.Context, tx problemAuthoringTx) error {
 		p, err := tx.LockProblemForUpdate(ctx, problemID)
 		if err != nil {
@@ -225,101 +229,66 @@ func (a *ProblemAuthoring) CreateStatement(ctx context.Context, actor auth.Actor
 		if err := canWriteProblem(actor, p); err != nil {
 			return err
 		}
-		// Statements do not carry their own title; they always mirror the
-		// problem title at the time the version is written.
-		input.Title = p.Title
-		version, err := tx.NextProblemStatementVersion(ctx, problemID)
-		if err != nil {
-			return err
-		}
-		if input.MakeCurrent {
-			if err := tx.ClearCurrentProblemStatement(ctx, problemID); err != nil {
-				return err
-			}
-		}
-		statement, err = tx.CreateProblemStatement(ctx, problemID, version, input)
-		if err != nil {
-			return err
-		}
-		demotedPublic, err = demotePublishedProblem(ctx, tx, p)
+		refresh = isPublicProblem(p)
+		statement, err = tx.SaveProblemStatement(ctx, problemID, input, revisionStatus(p.Status))
 		return err
 	})
-	if err == nil && demotedPublic && a.stats != nil {
+	if err == nil && refresh && a.stats != nil {
 		a.stats.Refresh(ctx)
 	}
 	return statement, err
 }
 
-func (a *ProblemAuthoring) AssignTags(ctx context.Context, actor auth.Actor, problemID int64, input AssignTagsInput) ([]Tag, error) {
-	if err := validateTags(input.Tags); err != nil {
-		return nil, err
-	}
-	var tags []Tag
-	err := a.store.WithProblemAuthoringTx(ctx, func(ctx context.Context, tx problemAuthoringTx) error {
-		p, err := tx.LockProblemForUpdate(ctx, problemID)
-		if err != nil {
-			return err
-		}
-		if err := canWriteProblem(actor, p); err != nil {
-			return err
-		}
-		tags, err = tx.ReplaceProblemTags(ctx, problemID, input.Tags)
-		return err
-	})
-	return tags, err
-}
-
-// UploadTestcaseArchive streams an uploaded archive through validation, stores
-// it under a random object key, and records a new testcase set version in one
-// transaction. The archive is validated before anything is written, and the
-// stored object is removed if the transaction fails.
+// UploadTestcaseArchive validates and uploads before taking a row lock. Old
+// objects remain immutable because an earlier attempt can still refer to them.
 func (a *ProblemAuthoring) UploadTestcaseArchive(ctx context.Context, actor auth.Actor, problemID int64, input UploadTestcaseInput) (TestcaseSetRecord, []Finding, error) {
+	current, err := a.store.GetProblem(ctx, problemID)
+	if err != nil {
+		return TestcaseSetRecord{}, nil, err
+	}
+	if err := canWriteProblem(actor, current); err != nil {
+		return TestcaseSetRecord{}, nil, err
+	}
 	if a.archives == nil {
 		return TestcaseSetRecord{}, nil, apperror.ServiceUnavailable("object storage unavailable")
 	}
 	if input.Source == nil || input.Size <= 0 {
 		return TestcaseSetRecord{}, nil, apperror.BadRequest(codeZipInvalid, "testcase archive must be a valid zip file")
 	}
-	manifest, findings := ValidateArchive(io.NewSectionReader(input.Source, 0, input.Size), input.Size)
+	if input.Size > MaxTestcaseArchiveBytes {
+		return TestcaseSetRecord{}, nil, testcaseUploadTooLarge()
+	}
+	source := io.NewSectionReader(input.Source, 0, input.Size)
+	manifest, findings := ValidateArchive(source, input.Size)
 	if HasErrorFindings(findings) {
 		return TestcaseSetRecord{}, findings, apperror.Unprocessable("testcase.archive_invalid", "testcase archive is invalid").
 			WithDetails(map[string]any{"findings": findings})
-	}
-
-	current, err := a.store.GetProblem(ctx, problemID)
-	if err != nil {
-		return TestcaseSetRecord{}, findings, err
-	}
-	if err := canWriteProblem(actor, current); err != nil {
-		return TestcaseSetRecord{}, findings, err
-	}
-
-	contentType := input.ContentType
-	if contentType == "" {
-		contentType = "application/zip"
 	}
 	key, err := testcaseArchiveKey(problemID)
 	if err != nil {
 		return TestcaseSetRecord{}, findings, err
 	}
 	digest := sha256.New()
-	_, err = a.archives.Put(ctx, storage.Object{
-		Key:         key,
-		ContentType: contentType,
-		Size:        input.Size,
-		Metadata: map[string]string{
-			"problem-id": fmt.Sprint(problemID),
-		},
-		Body: io.TeeReader(io.NewSectionReader(input.Source, 0, input.Size), digest),
+	stored, err := a.archives.Put(ctx, storage.Object{
+		Key: key, ContentType: "application/zip", Size: input.Size,
+		Metadata: map[string]string{"problem-id": fmt.Sprint(problemID)}, Body: io.TeeReader(source, digest),
 	})
 	if err != nil {
 		return TestcaseSetRecord{}, findings, err
 	}
-	checksum := hex.EncodeToString(digest.Sum(nil))
-	caseCount := int32(len(manifest.Cases))
-
+	if stored.Size != input.Size {
+		a.removeUpload(ctx, key)
+		return TestcaseSetRecord{}, findings, apperror.ServiceUnavailable("incomplete testcase archive upload")
+	}
+	set := TestcaseSetRecord{
+		StorageKey: key,
+		TestcaseSetResponse: TestcaseSetResponse{
+			ProblemID: problemID, SizeBytes: input.Size, CaseCount: int32(len(manifest.Cases)),
+			ChecksumSHA256: hex.EncodeToString(digest.Sum(nil)), UploadedByUserID: actor.UserID, IsCurrent: true,
+		},
+	}
 	var created TestcaseSetRecord
-	var demotedPublic bool
+	var refresh, committing bool
 	err = a.store.WithProblemAuthoringTx(ctx, func(ctx context.Context, tx problemAuthoringTx) error {
 		p, err := tx.LockProblemForUpdate(ctx, problemID)
 		if err != nil {
@@ -328,35 +297,46 @@ func (a *ProblemAuthoring) UploadTestcaseArchive(ctx context.Context, actor auth
 		if err := canWriteProblem(actor, p); err != nil {
 			return err
 		}
-		version, err := tx.NextTestcaseSetVersion(ctx, problemID)
-		if err != nil {
-			return err
-		}
 		if err := tx.ClearCurrentTestcaseSet(ctx, problemID); err != nil {
 			return err
 		}
-		created, err = tx.CreateTestcaseSet(ctx, problemID, version, key, checksum, input.Size, caseCount, actor.UserID)
+		created, err = tx.CreateTestcaseSet(ctx, set)
 		if err != nil {
 			return err
 		}
-		demotedPublic, err = demotePublishedProblem(ctx, tx, p)
-		return err
+		refresh = isPublicProblem(p)
+		if _, err := tx.SetProblemStatus(ctx, problemID, revisionStatus(p.Status)); err != nil {
+			return err
+		}
+		committing = true
+		return nil
 	})
 	if err != nil {
-		_ = a.archives.Delete(ctx, key)
+		// After COMMIT is sent its outcome can be unknown. Never delete a
+		// package that could already be referenced by a committed attempt.
+		if !committing {
+			a.removeUpload(ctx, key)
+		}
 		return TestcaseSetRecord{}, findings, err
 	}
-	if demotedPublic && a.stats != nil {
+	if refresh && a.stats != nil {
 		a.stats.Refresh(ctx)
 	}
 	return created, findings, nil
 }
 
+func (a *ProblemAuthoring) removeUpload(ctx context.Context, key string) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_ = a.archives.Delete(cleanup, key)
+}
+
 func applyProblemDefaults(input CreateProblemInput) CreateProblemInput {
-	if strings.TrimSpace(input.Difficulty) == "" {
+	input.Title = strings.TrimSpace(input.Title)
+	if input.Difficulty == "" {
 		input.Difficulty = DifficultyMedium
 	}
-	if strings.TrimSpace(input.Visibility) == "" {
+	if input.Visibility == "" {
 		input.Visibility = VisibilityPrivate
 	}
 	if input.TimeLimitMS == 0 {
@@ -369,21 +349,4 @@ func applyProblemDefaults(input CreateProblemInput) CreateProblemInput {
 		input.Tags = []string{}
 	}
 	return input
-}
-
-func generateProblemSlug(title string) (string, error) {
-	base := slugifyTag(title)
-	if base == "" {
-		base = "problem"
-	}
-	var random [3]byte
-	if _, err := crand.Read(random[:]); err != nil {
-		return "", fmt.Errorf("generate problem slug: %w", err)
-	}
-	return base + "-" + hex.EncodeToString(random[:]), nil
-}
-
-func isProblemSlugConflict(err error) bool {
-	appErr, ok := apperror.From(err)
-	return ok && appErr.Code == "problem.slug_conflict"
 }

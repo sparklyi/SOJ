@@ -37,12 +37,12 @@ func TestResultConsumerUsesOnlyResultStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal result event: %v", err)
 	}
-	resultQueue := &messageAckerStub{}
+	resultQueue := &asyncAcker{}
 
 	if err := consumer.ProcessResultMessage(t.Context(), queue.Message{ID: "1-0", Payload: payload}, resultQueue); err != nil {
 		t.Fatalf("ProcessResultMessage() error = %v", err)
 	}
-	if store.input.EventID != "result-1" || len(resultQueue.acked) != 1 {
+	if store.input.AttemptKey != "attempt-1" || len(resultQueue.acked) != 1 {
 		t.Fatalf("persisted input = %+v, acked = %v", store.input, resultQueue.acked)
 	}
 }

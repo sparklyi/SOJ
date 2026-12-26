@@ -3,24 +3,24 @@ package contest
 import (
 	"context"
 	"strings"
+	"time"
 
+	"SOJ/internal/apperror"
 	"SOJ/internal/audit"
 	"SOJ/internal/auth"
 )
 
-type contestAuthoringStore interface {
-	GetContest(context.Context, int64) (ContestRecord, error)
+type contestWriter interface {
 	WithTx(context.Context, func(context.Context, contestTransaction) error) error
 }
 
 // ContestAuthoring owns contest lifecycle writes and their atomic problem updates.
 type ContestAuthoring struct {
-	store  contestAuthoringStore
+	store  contestWriter
 	reader *ContestReader
 }
 
-// NewContestAuthoring builds the contest lifecycle writer.
-func NewContestAuthoring(store contestAuthoringStore, reader *ContestReader) *ContestAuthoring {
+func NewContestAuthoring(store contestWriter, reader *ContestReader) *ContestAuthoring {
 	if store == nil {
 		panic("contest authoring store is required")
 	}
@@ -30,7 +30,11 @@ func NewContestAuthoring(store contestAuthoringStore, reader *ContestReader) *Co
 	return &ContestAuthoring{store: store, reader: reader}
 }
 
-// CreateContest creates a contest and its problem configuration atomically.
+// PostgreSQL stores microseconds. Validate the same boundaries that will be persisted.
+func contestTime(t time.Time) time.Time {
+	return t.UTC().Truncate(time.Microsecond)
+}
+
 func (a *ContestAuthoring) CreateContest(ctx context.Context, actor auth.Actor, input ContestInput) (ContestRecord, error) {
 	if err := requireContestCreator(actor); err != nil {
 		return ContestRecord{}, err
@@ -38,23 +42,20 @@ func (a *ContestAuthoring) CreateContest(ctx context.Context, actor auth.Actor, 
 	if input.Status == "" {
 		input.Status = StatusDraft
 	}
-	if err := validateContestInput(input); err != nil {
+	record := ContestRecord{
+		OwnerUserID: actor.UserID, Title: strings.TrimSpace(input.Title), Description: input.Description,
+		Visibility: input.Visibility, Status: input.Status, StartAt: contestTime(input.StartAt),
+		EndAt: contestTime(input.EndAt), FreezeAt: contestTime(input.FreezeAt),
+	}
+	if record.Visibility == VisibilityPrivate {
+		record.InviteCodeHash = hashInviteCode(input.InviteCode)
+	}
+	if err := validateContest(record); err != nil {
 		return ContestRecord{}, err
 	}
 	problems, err := contestProblems(0, input.Problems)
 	if err != nil {
 		return ContestRecord{}, err
-	}
-	record := ContestRecord{
-		OwnerUserID:    actor.UserID,
-		Title:          strings.TrimSpace(input.Title),
-		Description:    input.Description,
-		Visibility:     input.Visibility,
-		Status:         input.Status,
-		StartAt:        input.StartAt.UTC(),
-		EndAt:          input.EndAt.UTC(),
-		FreezeAt:       input.FreezeAt.UTC(),
-		InviteCodeHash: hashInviteCode(input.InviteCode),
 	}
 
 	var created ContestRecord
@@ -67,35 +68,34 @@ func (a *ContestAuthoring) CreateContest(ctx context.Context, actor auth.Actor, 
 		for i := range problems {
 			problems[i].ContestID = created.ID
 		}
-		if err := tx.ReplaceContestProblems(ctx, created.ID, problems); err != nil {
-			return err
-		}
-		created.Problems = problems
-		return nil
+		return tx.ReplaceContestProblems(ctx, actor, created.ID, problems)
 	})
-	return created, err
-}
-
-// UpdateContest updates a contest and replaces its problem configuration atomically.
-func (a *ContestAuthoring) UpdateContest(ctx context.Context, actor auth.Actor, id int64, input ContestUpdateInput) (ContestRecord, error) {
-	current, err := a.store.GetContest(ctx, id)
 	if err != nil {
 		return ContestRecord{}, err
 	}
-	if err := requireContestWriter(actor, current); err != nil {
-		return ContestRecord{}, err
-	}
-	if err := validateContestUpdate(current, input); err != nil {
-		return ContestRecord{}, err
-	}
-	if input.Title != nil {
-		title := strings.TrimSpace(*input.Title)
-		input.Title = &title
-	}
+	created.Problems = problems
+	created.Status = created.phase(created.CreatedAt)
+	created.CurrentUserRoles = []auth.Role{}
+	created.CurrentUserPermissions = []auth.Permission{}
+	return created, nil
+}
+
+func (a *ContestAuthoring) UpdateContest(ctx context.Context, actor auth.Actor, id int64, input ContestUpdateInput) (ContestRecord, error) {
 	var updated ContestRecord
-	err = a.store.WithTx(ctx, func(ctx context.Context, tx contestTransaction) error {
-		var err error
-		updated, err = tx.UpdateContest(ctx, id, input)
+	var now time.Time
+	err := a.store.WithTx(ctx, func(ctx context.Context, tx contestTransaction) error {
+		current, err := tx.LockContest(ctx, id)
+		if err != nil {
+			return err
+		}
+		if err := requireContestWriter(actor, current); err != nil {
+			return err
+		}
+		now, err = tx.ContestTime(ctx)
+		if err != nil {
+			return err
+		}
+		next, err := applyContestUpdate(current, input, contestTime(now))
 		if err != nil {
 			return err
 		}
@@ -104,42 +104,86 @@ func (a *ContestAuthoring) UpdateContest(ctx context.Context, actor auth.Actor, 
 			if err != nil {
 				return err
 			}
-			if err := tx.ReplaceContestProblems(ctx, id, problems); err != nil {
+			if err := tx.ReplaceContestProblems(ctx, actor, id, problems); err != nil {
 				return err
 			}
-			updated.Problems = problems
-			updated.Registered = a.reader.actorRegisteredForContest(ctx, actor, updated.ID)
-			updated.CurrentUserRoles = a.reader.currentUserRoles(ctx, actor, updated.ID)
-			return nil
 		}
-		updated, err = a.reader.withFrontendContract(ctx, actor, updated)
+		updated, err = tx.UpdateContest(ctx, next)
 		return err
 	})
-	return updated, err
-}
-
-// DeleteContest archives a contest after checking ownership. The archive and
-// its audit record are one transaction.
-func (a *ContestAuthoring) DeleteContest(ctx context.Context, actor auth.Actor, id int64) (ContestRecord, error) {
-	current, err := a.store.GetContest(ctx, id)
 	if err != nil {
 		return ContestRecord{}, err
 	}
-	if err := requireContestWriter(actor, current); err != nil {
-		return ContestRecord{}, err
+	return a.reader.withFrontendContract(ctx, actor, updated, now)
+}
+
+func applyContestUpdate(current ContestRecord, input ContestUpdateInput, now time.Time) (ContestRecord, error) {
+	next := current
+	if input.Title != nil {
+		next.Title = strings.TrimSpace(*input.Title)
 	}
-	var archived ContestRecord
-	err = a.store.WithTx(ctx, func(ctx context.Context, tx contestTransaction) error {
-		archived, err = tx.ArchiveContest(ctx, id)
+	if input.Description != nil {
+		next.Description = input.Description
+	}
+	if input.Visibility != nil {
+		next.Visibility = *input.Visibility
+	}
+	if next.Visibility == VisibilityPublic {
+		next.InviteCodeHash = ""
+	} else if input.InviteCode != nil {
+		next.InviteCodeHash = hashInviteCode(*input.InviteCode)
+	}
+	if input.Status != nil {
+		next.Status = *input.Status
+	}
+	if input.StartAt != nil {
+		next.StartAt = contestTime(*input.StartAt)
+	}
+	if input.EndAt != nil {
+		next.EndAt = contestTime(*input.EndAt)
+	}
+	if input.FreezeAt != nil {
+		next.FreezeAt = contestTime(*input.FreezeAt)
+	}
+	if current.Status == StatusPublished && !now.Before(current.StartAt) {
+		if input.Problems != nil || !next.StartAt.Equal(current.StartAt) || next.Status != current.Status {
+			return ContestRecord{}, apperror.Conflict("contest.started", "contest start, publication and problems are locked after start")
+		}
+		if !now.Before(current.EndAt) && !next.EndAt.Equal(current.EndAt) {
+			return ContestRecord{}, apperror.Conflict("contest.ended", "contest has ended")
+		}
+		if !now.Before(current.FreezeAt) && !next.FreezeAt.Equal(current.FreezeAt) {
+			return ContestRecord{}, apperror.Conflict("contest.frozen", "freeze time is locked")
+		}
+		// Ending a running contest cannot retroactively discard accepted submissions.
+		if next.EndAt.After(current.StartAt) && next.EndAt.Before(current.EndAt) && next.EndAt.Before(now) {
+			next.EndAt = now
+		}
+	}
+	if next.EndAt.Before(current.EndAt) && next.FreezeAt.After(next.EndAt) && input.FreezeAt == nil {
+		next.FreezeAt = next.EndAt
+	}
+	return next, validateContest(next)
+}
+
+// DeleteContest preserves publication state, participants, submissions and standings.
+func (a *ContestAuthoring) DeleteContest(ctx context.Context, actor auth.Actor, id int64) (ContestRecord, error) {
+	var deleted ContestRecord
+	err := a.store.WithTx(ctx, func(ctx context.Context, tx contestTransaction) error {
+		current, err := tx.LockContest(ctx, id)
+		if err != nil {
+			return err
+		}
+		if err := requireContestWriter(actor, current); err != nil {
+			return err
+		}
+		deleted, err = tx.SoftDeleteContest(ctx, id)
 		if err != nil {
 			return err
 		}
 		return tx.RecordAudit(ctx, audit.Event{
-			ActorUserID: actor.UserID,
-			Action:      audit.ActionContestArchived,
-			ObjectType:  audit.ObjectContest,
-			ObjectID:    id,
+			ActorUserID: actor.UserID, Action: audit.ActionContestArchived, ObjectType: audit.ObjectContest, ObjectID: id,
 		})
 	})
-	return archived, err
+	return deleted, err
 }

@@ -24,8 +24,8 @@ func (s actorResolverStub) ResolveActor(context.Context, int64) (user.ActorState
 }
 
 // actorMiddleware resolves the account on every request so a disabled account
-// loses its session immediately instead of when its access token expires.
-func TestActorMiddlewareDropsDisabledSessions(t *testing.T) {
+// loses access immediately even with an unexpired JWT.
+func TestActorMiddlewareResolvesCurrentAccess(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	jwtManager := auth.NewJWTManager("secret", time.Minute)
 	token, err := jwtManager.IssueAccessToken(auth.Actor{UserID: 42})
@@ -38,17 +38,17 @@ func TestActorMiddlewareDropsDisabledSessions(t *testing.T) {
 		wantAuth  bool
 		wantPerms []authz.Permission
 	}{
-		"active account keeps its session": {
+		"active account has access": {
 			resolver: actorResolverStub{state: user.ActorState{
 				Status:      user.StatusActive,
-				Roles:       []auth.Role{auth.RoleAuthor},
+				Roles:       []auth.Role{"author"},
 				Permissions: []authz.Permission{authz.PermissionProblemCreate},
 			}},
 			wantAuth:  true,
 			wantPerms: []authz.Permission{authz.PermissionProblemCreate},
 		},
 		"disabled account becomes anonymous": {
-			resolver: actorResolverStub{state: user.ActorState{Status: user.StatusDisabled, Roles: []auth.Role{auth.RoleAuthor}}},
+			resolver: actorResolverStub{state: user.ActorState{Status: user.StatusDisabled, Roles: []auth.Role{"author"}}},
 		},
 		"unknown account becomes anonymous": {
 			resolver: actorResolverStub{err: user.ErrNotFound},

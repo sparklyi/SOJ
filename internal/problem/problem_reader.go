@@ -1,8 +1,9 @@
 package problem
 
 import (
-	"bytes"
 	"context"
+	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -10,61 +11,98 @@ import (
 	"SOJ/internal/auth"
 )
 
+type problemProjectionStore interface {
+	ListProblemTagsByProblemIDs(context.Context, []int64) (map[int64][]Tag, error)
+	ListProblemSubmissionCounts(context.Context, []int64) (map[int64]ProblemSubmissionCounts, error)
+}
+
 type problemReaderStore interface {
-	GetProblem(ctx context.Context, id int64) (ProblemRecord, error)
-	ListProblems(ctx context.Context, filter ListProblemsFilter) ([]ProblemRecord, error)
-	ListProblemsByCursor(ctx context.Context, filter ListProblemsFilter) ([]ProblemRecord, error)
-	CountProblems(ctx context.Context, filter ListProblemsFilter) (int64, error)
-	GetCurrentProblemStatement(ctx context.Context, problemID int64) (Statement, error)
-	ListProblemTags(ctx context.Context, problemID int64) ([]Tag, error)
-	ListProblemTagsByProblemIDs(ctx context.Context, problemIDs []int64) (map[int64][]Tag, error)
-	GetCurrentTestcaseSet(ctx context.Context, problemID int64) (TestcaseSetRecord, error)
-	GetLatestCompletedProblemCheckRun(ctx context.Context, problemID, statementID, testcaseSetID int64) (ProblemCheckRunRecord, error)
-	ListProblemCheckFindings(ctx context.Context, runID int64) ([]ProblemCheckFindingRecord, error)
-	GetProblemStats(ctx context.Context, problemID int64) (ProblemStats, error)
-	ListProblemSubmissionCounts(ctx context.Context, problemIDs []int64) (map[int64]ProblemSubmissionCounts, error)
+	problemProjectionStore
+	problemCheckStore
+	ListProblems(context.Context, ListProblemsFilter) ([]ProblemRecord, error)
+	ListProblemsByCursor(context.Context, ListProblemsFilter) ([]ProblemRecord, error)
+	CountProblems(context.Context, ListProblemsFilter) (int64, error)
+	GetProblemStats(context.Context, int64) (ProblemStats, error)
+}
+
+// ContestAdmission applies the same roster, problem list, and schedule
+// rules to a contest workspace as to a submission in that contest.
+type ContestAdmission interface {
+	ValidateSubmission(ctx context.Context, actor auth.Actor, problemID, contestID int64) error
 }
 
 // ProblemReader serves all non-mutating problem workflows.
 type ProblemReader struct {
 	store    problemReaderStore
 	archives testcaseArchiveReader
+	contests ContestAdmission
 }
 
 // NewProblemReader builds a reader with its query store and testcase archive source.
 // It panics if store is nil.
-func NewProblemReader(store problemReaderStore, archives testcaseArchiveReader) *ProblemReader {
+func NewProblemReader(store problemReaderStore, archives testcaseArchiveReader, contests ContestAdmission) *ProblemReader {
 	if store == nil {
 		panic("problem reader store is required")
 	}
-	return &ProblemReader{store: store, archives: archives}
+	return &ProblemReader{store: store, archives: archives, contests: contests}
 }
 
-func (r *ProblemReader) GetProblem(ctx context.Context, actor auth.Actor, id int64) (ProblemRecord, error) {
-	// 站点策略：题目是公共资产。`canReadProblem` 已放行 published+public，
-	// 匿名访客因此只读得到公开题；私有/未发布题对非 owner/admin 仍是 404。
+func (r *ProblemReader) GetProblem(ctx context.Context, actor auth.Actor, id, contestID int64) (ProblemRecord, error) {
+	if contestID != 0 {
+		if r.contests == nil {
+			return ProblemRecord{}, problemNotFound()
+		}
+		if err := r.contests.ValidateSubmission(ctx, actor, id, contestID); err != nil {
+			return ProblemRecord{}, err
+		}
+	}
 	p, err := r.store.GetProblem(ctx, id)
 	if err != nil {
 		return ProblemRecord{}, err
 	}
+	if contestID != 0 {
+		// An association must never publish an archived or unfinished problem.
+		if !p.DeletedAt.IsZero() || p.Status != StatusPublished || (p.Visibility != VisibilityPublic && p.Visibility != VisibilityContestOnly) {
+			return ProblemRecord{}, problemNotFound()
+		}
+		return p, nil
+	}
 	if err := canReadProblem(actor, p); err != nil {
 		return ProblemRecord{}, err
 	}
-	records := []ProblemRecord{p}
-	if err := r.fillSubmissionCounts(ctx, records); err != nil {
-		return ProblemRecord{}, err
+	return p, nil
+}
+
+func validateListFilter(actor auth.Actor, filter ListProblemsFilter) error {
+	if filter.Mine {
+		if err := (RBACProblemPolicy{}).CanAccessAuthoring(actor); err != nil {
+			return err
+		}
 	}
-	return records[0], nil
+	if filter.Difficulty != "" && !validDifficulty(filter.Difficulty) {
+		return apperror.BadRequest("problem.difficulty_invalid", "difficulty is invalid")
+	}
+	if filter.Status != "" && !slices.Contains(problemStatuses, filter.Status) {
+		return apperror.BadRequest("problem.status_invalid", "status is invalid")
+	}
+	if filter.Visibility != "" && !validVisibility(filter.Visibility) {
+		return apperror.BadRequest("problem.visibility_invalid", "visibility is invalid")
+	}
+	if filter.TagID < 0 || !validText(filter.Keyword, 0) || !validText(filter.Owner, 0) {
+		return apperror.BadRequest("request.invalid", "invalid problem filter")
+	}
+	return nil
 }
 
 func (r *ProblemReader) ListProblems(ctx context.Context, actor auth.Actor, filter ListProblemsFilter) (ProblemList, error) {
-	if filter.Mine {
-		if err := (RBACProblemPolicy{}).CanAccessAuthoring(actor); err != nil {
-			return ProblemList{}, err
-		}
+	if err := validateListFilter(actor, filter); err != nil {
+		return ProblemList{}, err
 	}
-	// 匿名与普通用户都只看到 published+public；owner/admin 由 normalizeListFilter 扩展。
 	filter = normalizeListFilter(actor, filter)
+	if int64(filter.Page-1)*int64(filter.PageSize) > math.MaxInt32 {
+		return ProblemList{}, apperror.BadRequest("request.invalid", "page is too large for the requested page size")
+	}
+	filter.Offset = (filter.Page - 1) * filter.PageSize
 	items, err := r.store.ListProblems(ctx, filter)
 	if err != nil {
 		return ProblemList{}, err
@@ -73,7 +111,7 @@ func (r *ProblemReader) ListProblems(ctx context.Context, actor auth.Actor, filt
 	if err != nil {
 		return ProblemList{}, err
 	}
-	responses, err := r.problemResponses(ctx, items)
+	responses, err := problemResponses(ctx, r.store, items)
 	if err != nil {
 		return ProblemList{}, err
 	}
@@ -81,10 +119,8 @@ func (r *ProblemReader) ListProblems(ctx context.Context, actor auth.Actor, filt
 }
 
 func (r *ProblemReader) ListProblemsByCursor(ctx context.Context, actor auth.Actor, filter ListProblemsFilter) (ProblemCursorPage, error) {
-	if filter.Mine {
-		if err := (RBACProblemPolicy{}).CanAccessAuthoring(actor); err != nil {
-			return ProblemCursorPage{}, err
-		}
+	if err := validateListFilter(actor, filter); err != nil {
+		return ProblemCursorPage{}, err
 	}
 	filter = normalizeListFilter(actor, filter)
 	limit := filter.PageSize
@@ -109,7 +145,7 @@ func (r *ProblemReader) ListProblemsByCursor(ctx context.Context, actor auth.Act
 	if hasMore {
 		items = items[:limit]
 	}
-	responses, err := r.problemResponses(ctx, items)
+	responses, err := problemResponses(ctx, r.store, items)
 	if err != nil {
 		return ProblemCursorPage{}, err
 	}
@@ -133,207 +169,115 @@ func (r *ProblemReader) GetProblemAuthoringState(ctx context.Context, actor auth
 	if err != nil {
 		return ProblemAuthoringState{}, err
 	}
-	readiness, err := loadProblemAuthoringReadiness(ctx, r.store, id)
+	state, err := loadReadiness(ctx, r.store, p)
 	if err != nil {
 		return ProblemAuthoringState{}, err
 	}
-	var testcaseSet *TestcaseSetResponse
-	if readiness.testcaseSet != nil {
-		projected := testcaseSetResponseFromRecord(*readiness.testcaseSet)
-		testcaseSet = &projected
-	}
-	flowInput := authoringFlowInput{ProblemStatus: p.Status}
-	if readiness.statement != nil {
-		flowInput.StatementID = readiness.statement.ID
-	}
-	if readiness.testcaseSet != nil {
-		flowInput.TestcaseSetID = readiness.testcaseSet.ID
-	}
-	if readiness.latestCheck != nil {
-		flowInput.HasCheck = true
-		flowInput.CheckStatementID = readiness.latestCheck.StatementID
-		flowInput.CheckTestcaseSetID = readiness.latestCheck.TestcaseSetID
-		flowInput.CheckValid = readiness.latestCheck.Summary.Valid
+	var set *TestcaseSetResponse
+	if state.set != nil {
+		set = &state.set.TestcaseSetResponse
 	}
 	return ProblemAuthoringState{
-		Problem:     response,
-		Statement:   readiness.statement,
-		TestcaseSet: testcaseSet,
-		LatestCheck: readiness.latestCheck,
-		Flow:        buildProblemAuthoringFlow(flowInput),
-		Publishable: len(readiness.blockers) == 0,
-		Blockers:    readiness.blockers,
+		Problem: response, Statement: p.Statement, TestcaseSet: set,
+		Flow:        buildProblemAuthoringFlow(p.Status, state.blockers),
+		Publishable: len(state.blockers) == 0, Blockers: state.blockers,
 	}, nil
 }
 
-func (r *ProblemReader) CurrentStatement(ctx context.Context, actor auth.Actor, problemID int64) (Statement, error) {
-	p, err := r.store.GetProblem(ctx, problemID)
+func (r *ProblemReader) CurrentStatement(ctx context.Context, actor auth.Actor, id, contestID int64) (Statement, error) {
+	p, err := r.GetProblem(ctx, actor, id, contestID)
 	if err != nil {
 		return Statement{}, err
 	}
-	if err := canReadProblem(actor, p); err != nil {
-		return Statement{}, err
+	if p.Statement == nil {
+		return Statement{}, apperror.NotFound("statement.not_found", "problem statement not found")
 	}
-	return r.store.GetCurrentProblemStatement(ctx, problemID)
+	return *p.Statement, nil
 }
 
-// fillSubmissionCounts projects submission totals onto a page of problems with a
-// single batched query. It is deliberately not part of the problem row query:
-// the cursor read is keyset paginated and must stay free of aggregates.
-func (r *ProblemReader) fillSubmissionCounts(ctx context.Context, items []ProblemRecord) error {
-	if len(items) == 0 {
-		return nil
-	}
-	ids := make([]int64, 0, len(items))
-	for i := range items {
-		ids = append(ids, items[i].ID)
-	}
-	counts, err := r.store.ListProblemSubmissionCounts(ctx, ids)
-	if err != nil {
-		return err
-	}
-	for i := range items {
-		if count, ok := counts[items[i].ID]; ok {
-			items[i].SubmissionCount = count.SubmissionCount
-			items[i].AcceptedCount = count.AcceptedCount
-		}
-	}
-	return nil
-}
-
-// fillProblemTags batches tag lookups for a page of problems so listing pays
-// for one tags query per page instead of one per problem.
-func (r *ProblemReader) fillProblemTags(ctx context.Context, items []ProblemRecord) (map[int64][]string, error) {
-	names := make(map[int64][]string, len(items))
-	if len(items) == 0 {
-		return names, nil
-	}
-	ids := make([]int64, 0, len(items))
-	for i := range items {
-		ids = append(ids, items[i].ID)
-	}
-	grouped, err := r.store.ListProblemTagsByProblemIDs(ctx, ids)
-	if err != nil {
-		return nil, err
-	}
-	for i := range items {
-		names[items[i].ID] = tagNames(grouped[items[i].ID])
-	}
-	return names, nil
-}
-
-func (r *ProblemReader) problemResponses(ctx context.Context, items []ProblemRecord) ([]ProblemResponse, error) {
-	if err := r.fillSubmissionCounts(ctx, items); err != nil {
-		return nil, err
-	}
-	tags, err := r.fillProblemTags(ctx, items)
-	if err != nil {
-		return nil, err
-	}
+// Tags, counts and first publication use the same batched projection for
+// offset pages, cursor pages, the review queue and single problem responses.
+func problemResponses(ctx context.Context, store problemProjectionStore, items []ProblemRecord) ([]ProblemResponse, error) {
 	responses := make([]ProblemResponse, 0, len(items))
-	for _, item := range items {
-		responses = append(responses, problemResponseFromRecord(item, tags[item.ID]))
+	if len(items) == 0 {
+		return responses, nil
+	}
+	ids := make([]int64, len(items))
+	for i, item := range items {
+		ids[i] = item.ID
+	}
+	counts, err := store.ListProblemSubmissionCounts(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	tags, err := store.ListProblemTagsByProblemIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range items {
+		count := counts[p.ID]
+		itemTags := tags[p.ID]
+		if itemTags == nil {
+			itemTags = []Tag{}
+		}
+		responses = append(responses, ProblemResponse{
+			ID: p.ID, OwnerUserID: p.OwnerUserID, Title: p.Title, Difficulty: p.Difficulty,
+			Status: p.Status, Visibility: p.Visibility, Tags: itemTags,
+			Limits:          ProblemLimits{TimeLimitMS: p.TimeLimitMS, MemoryLimitKB: p.MemoryLimitKB},
+			SubmissionCount: count.SubmissionCount, AcceptedCount: count.AcceptedCount,
+			CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt, PublishedAt: count.PublishedAt, DeletedAt: p.DeletedAt,
+		})
 	}
 	return responses, nil
 }
 
 func (r *ProblemReader) ProblemResponse(ctx context.Context, p ProblemRecord) (ProblemResponse, error) {
-	tags, err := r.store.ListProblemTags(ctx, p.ID)
+	rows, err := problemResponses(ctx, r.store, []ProblemRecord{p})
 	if err != nil {
 		return ProblemResponse{}, err
 	}
-	return problemResponseFromRecord(p, tagNames(tags)), nil
+	return rows[0], nil
 }
 
-func tagNames(tags []Tag) []string {
-	names := make([]string, 0, len(tags))
-	for _, tag := range tags {
-		names = append(names, tag.Name)
-	}
-	return names
-}
-
-func problemResponseFromRecord(p ProblemRecord, tagNames []string) ProblemResponse {
-	if tagNames == nil {
-		tagNames = []string{}
-	}
-	return ProblemResponse{
-		ID:         p.ID,
-		Title:      p.Title,
-		Slug:       p.Slug,
-		Difficulty: p.Difficulty,
-		Visibility: p.Visibility,
-		Status:     p.Status,
-		Tags:       tagNames,
-		Limits: ProblemLimits{
-			TimeLimitMS:   p.TimeLimitMS,
-			MemoryLimitKB: p.MemoryLimitKB,
-		},
-		SubmissionCount: p.SubmissionCount,
-		AcceptedCount:   p.AcceptedCount,
-		OwnerUserID:     p.OwnerUserID,
-		CreatedAt:       p.CreatedAt,
-		UpdatedAt:       p.UpdatedAt,
-		PublishedAt:     p.PublishedAt,
-	}
-}
-
-func (r *ProblemReader) GetCurrentTestcaseSet(ctx context.Context, problemID int64) (TestcaseSet, error) {
-	set, err := r.store.GetCurrentTestcaseSet(ctx, problemID)
+func (r *ProblemReader) GetCurrentTestcaseSet(ctx context.Context, id int64) (TestcaseSet, error) {
+	p, err := r.store.GetProblem(ctx, id)
 	if err != nil {
 		return TestcaseSet{}, err
+	}
+	if !p.DeletedAt.IsZero() {
+		return TestcaseSet{}, problemNotFound()
 	}
 	if r.archives == nil {
 		return TestcaseSet{}, apperror.ServiceUnavailable("testcase object storage unavailable")
 	}
-	if strings.TrimSpace(set.StorageKey) == "" {
-		return TestcaseSet{}, apperror.BadRequest("testcase.archive_missing", "testcase archive storage key is missing")
-	}
-	p, err := r.store.GetProblem(ctx, problemID)
+	set, err := requireReady(ctx, r.store, p)
 	if err != nil {
 		return TestcaseSet{}, err
 	}
-	body, _, err := r.archives.Get(ctx, set.StorageKey)
-	if err != nil {
-		return TestcaseSet{}, err
-	}
-	data, err := readAllAndClose(body, MaxTestcaseArchiveBytes)
-	if err != nil {
-		return TestcaseSet{}, err
-	}
-	cases, findings := LoadArchive(bytes.NewReader(data), int64(len(data)), ArchiveOptions{
-		ExpectedSHA256: set.ChecksumSHA256,
-		TimeLimit:      time.Duration(p.TimeLimitMS) * time.Millisecond,
-		MemoryKB:       int64(p.MemoryLimitKB),
+	archive := verifyStoredArchive(ctx, r.archives, set, ArchiveOptions{
+		KeepContents: true, TimeLimit: time.Duration(p.TimeLimitMS) * time.Millisecond, MemoryKB: int64(p.MemoryLimitKB),
 	})
-	if err := ArchiveFindingsError(findings); err != nil {
+	if err := ArchiveFindingsError(archive.findings); err != nil {
 		return TestcaseSet{}, err
 	}
-	return TestcaseSet{
-		ID:        set.ID,
-		ProblemID: set.ProblemID,
-		Version:   int(set.Version),
-		Cases:     cases,
-	}, nil
+	return TestcaseSet{ID: set.ID, ProblemID: set.ProblemID, Cases: archive.testcases}, nil
 }
 
-func (r *ProblemReader) GetForJudge(ctx context.Context, problemID int64) (Problem, error) {
-	p, err := r.store.GetProblem(ctx, problemID)
+// ValidateRunProblem checks the optional practice context. A self-run only
+// uses the supplied stdin and language limits, never the hidden test archive.
+func (r *ProblemReader) ValidateRunProblem(ctx context.Context, actor auth.Actor, id int64) error {
+	p, err := r.store.GetProblem(ctx, id)
 	if err != nil {
-		return Problem{}, err
+		return err
 	}
-	if p.Status != StatusPublished || p.CurrentStatementID == 0 || p.CurrentTestcaseSetID == 0 {
-		return Problem{}, apperror.NotFound("problem.not_ready", "problem is not ready for judge")
+	if err := canReadProblem(actor, p); err != nil {
+		return err
 	}
-	return Problem{
-		ID:                   p.ID,
-		Slug:                 p.Slug,
-		Title:                p.Title,
-		Visibility:           p.Visibility,
-		OwnerUserID:          p.OwnerUserID,
-		CurrentStatementID:   p.CurrentStatementID,
-		CurrentTestcaseSetID: p.CurrentTestcaseSetID,
-	}, nil
+	if !p.DeletedAt.IsZero() || p.Status != StatusPublished || p.Statement == nil ||
+		strings.TrimSpace(p.Statement.Content) == "" || p.CurrentTestcaseSetID <= 0 || p.TimeLimitMS <= 0 || p.MemoryLimitKB <= 0 {
+		return apperror.NotFound("problem.not_ready", "problem is not ready for judge")
+	}
+	return nil
 }
 
 func (r *ProblemReader) AuthorizeProblemRejudge(ctx context.Context, actor auth.Actor, id int64) error {
@@ -343,6 +287,9 @@ func (r *ProblemReader) AuthorizeProblemRejudge(ctx context.Context, actor auth.
 	}
 	if err := (RBACProblemPolicy{}).CanRejudge(actor); err != nil {
 		return err
+	}
+	if !p.DeletedAt.IsZero() {
+		return problemNotFound()
 	}
 	if p.Status != StatusPublished {
 		return apperror.Conflict("problem.not_published", "only published problems can be rejudged")

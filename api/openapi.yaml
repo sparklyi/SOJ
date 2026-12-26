@@ -2,7 +2,11 @@ openapi: 3.0.3
 info:
   title: Sundial Online Judge API
   version: 0.1.0
-  description: Sundial Online Judge (SOJ) v2 REST contract baseline. All 2xx responses use the response envelope except 204 and explicitly empty 202 responses.
+  description: |
+    SOJ REST API under /api/v1. JSON responses include data, error and request_id.
+    The request_id matches the echoed or generated X-Request-ID header.
+    A 202 response includes the accepted resource. A 204 response has no body.
+    Send a bearer access JWT for protected operations. Permissions are resolved on each request.
   license:
     name: MIT
     url: https://opensource.org/licenses/MIT
@@ -12,7 +16,7 @@ security:
   - bearerAuth: []
 tags:
   - name: Auth
-    description: Authentication, token lifecycle, and current user profile.
+    description: Registration, sign-in and the current user profile.
     x-owner: WP2 Auth/User
   - name: Problems
     description: Problem metadata, statements, testcase sets, and public stats.
@@ -36,14 +40,19 @@ tags:
     description: Role-aware user administration.
     x-owner: WP2 Auth/User
   - name: Admin Languages
-    description: Judge language synchronization and administration.
+    description: Judge language availability and resource limits.
     x-owner: WP4 Submission/Language
+  - name: Admin Audit
+    description: Administrative audit history.
+  - name: Stats
+    description: Public site totals.
 paths:
   /api/v1/auth/register:
     post:
       tags: [Auth]
       operationId: register
       summary: Register a user
+      description: Creates an active account and issues a stateless access JWT. A duplicate email returns 409 user.email_conflict.
       x-owner: WP2 Auth/User
       x-auth: public
       security: []
@@ -62,13 +71,13 @@ paths:
                 $ref: "#/components/schemas/AuthEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
         "409": { $ref: "#/components/responses/Conflict" }
-        "422": { $ref: "#/components/responses/ValidationFailed" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/auth/login:
     post:
       tags: [Auth]
       operationId: login
       summary: Log in
+      description: Issues a new access JWT. Invalid credentials or an inactive account return 401 auth.invalid_credentials.
       x-owner: WP2 Auth/User
       x-auth: public
       security: []
@@ -87,49 +96,13 @@ paths:
                 $ref: "#/components/schemas/AuthEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
-        "422": { $ref: "#/components/responses/ValidationFailed" }
-        "500": { $ref: "#/components/responses/InternalError" }
-  /api/v1/auth/refresh:
-    post:
-      tags: [Auth]
-      operationId: refreshAuthToken
-      summary: Refresh auth tokens
-      x-owner: WP2 Auth/User
-      x-auth: public-refresh-token
-      security: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/RefreshRequest"
-      responses:
-        "200":
-          description: Token refreshed.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/AuthEnvelope"
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
-        "500": { $ref: "#/components/responses/InternalError" }
-  /api/v1/auth/logout:
-    post:
-      tags: [Auth]
-      operationId: logout
-      summary: Log out
-      x-owner: WP2 Auth/User
-      x-auth: user
-      responses:
-        "204":
-          description: Logged out. Empty body.
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/me:
     get:
       tags: [Auth]
       operationId: getMe
       summary: Get current user
+      description: Returns current global roles and permissions. A missing or invalid access JWT returns 401.
       x-owner: WP2 Auth/User
       x-auth: user
       responses:
@@ -147,19 +120,23 @@ paths:
       operationId: listProblems
       summary: List problems
       x-owner: WP3 Problem
-      x-auth: public
-      security: []
+      x-auth: public-conditional
+      security: [{ bearerAuth: [] }, {}]
       parameters:
         - $ref: "#/components/parameters/Page"
         - $ref: "#/components/parameters/PageSize"
         - name: difficulty
           in: query
           schema: { $ref: "#/components/schemas/ProblemDifficulty" }
-        - name: tag
+        - name: tag_id
           in: query
-          schema: { type: string }
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: visibility
+          in: query
+          schema: { $ref: "#/components/schemas/ProblemVisibility" }
         - name: keyword
           in: query
+          description: Match the problem title.
           schema: { type: string }
         - name: owner
           in: query
@@ -167,11 +144,10 @@ paths:
           schema: { type: string }
         - name: status
           in: query
-          description: Admin/root only.
           schema: { $ref: "#/components/schemas/ProblemStatus" }
         - name: mine
           in: query
-          description: When true, requires authentication and returns only problems owned by the current user.
+          description: Requires authoring access when true. Restricts results to problems owned by the caller.
           schema: { type: boolean, default: false }
       responses:
         "200":
@@ -181,13 +157,15 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemPageEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/PermissionDenied" }
         "500": { $ref: "#/components/responses/InternalError" }
     post:
       tags: [Problems]
       operationId: createProblem
       summary: Create a problem
+      description: Requires problem.create. A new problem starts in draft. Defaults are medium difficulty and private visibility.
       x-owner: WP3 Problem
-      x-auth: author-admin-root
+      x-auth: problem.create
       requestBody:
         required: true
         content:
@@ -202,10 +180,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
-        "409": { $ref: "#/components/responses/Conflict" }
-        "422": { $ref: "#/components/responses/ValidationFailed" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/problems/review-queue:
     get:
@@ -213,7 +188,7 @@ paths:
       operationId: listProblemReviewQueue
       summary: List problems awaiting review
       x-owner: WP3 Problem
-      x-auth: reviewer-admin-root
+      x-auth: problem.review or problem.manage_all
       parameters:
         - $ref: "#/components/parameters/Page"
         - $ref: "#/components/parameters/PageSize"
@@ -224,8 +199,9 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemReviewQueueEnvelope"
-        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/problems/{id}:
     parameters:
@@ -236,7 +212,9 @@ paths:
       summary: Get a problem
       x-owner: WP3 Problem
       x-auth: public-conditional
-      security: []
+      security: [{ bearerAuth: [] }, {}]
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceContestID"
       responses:
         "200":
           description: Problem.
@@ -244,6 +222,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemEnvelope"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -252,8 +231,9 @@ paths:
       tags: [Problems]
       operationId: updateProblem
       summary: Update a problem
+      description: Edit metadata or replace tags. Editing a pending review resets it to draft. Supplying status returns 409 problem.status_managed_by_review.
       x-owner: WP3 Problem
-      x-auth: owner-admin-root
+      x-auth: owner with problem.edit_own or problem.manage_all
       requestBody:
         required: true
         content:
@@ -268,33 +248,33 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
-        "422": { $ref: "#/components/responses/ValidationFailed" }
         "500": { $ref: "#/components/responses/InternalError" }
     delete:
       tags: [Problems]
       operationId: deleteProblem
-      summary: Delete a problem
+      summary: Soft-delete a problem
       x-owner: WP3 Problem
-      x-auth: owner-admin-root
+      x-auth: owner with problem.edit_own or problem.manage_all
       responses:
         "204":
-          description: Problem archived/deleted. Empty body.
-        "401": { $ref: "#/components/responses/Unauthenticated" }
+          description: Problem archived with its review status preserved. Empty body.
+        "400": { $ref: "#/components/responses/BadRequest" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "409": { $ref: "#/components/responses/Conflict" }
         "500": { $ref: "#/components/responses/InternalError" }
-    restore:
+  /api/v1/problems/{id}/restore:
+    parameters:
+      - $ref: "#/components/parameters/ID"
+    post:
       tags: [Problems]
       operationId: restoreProblem
       summary: Restore an archived problem
-      description: Requires problem.manage_all. Restores the problem to the status it had before archiving (draft when that is unknown).
+      description: Requires problem.manage_all. Clears deleted_at and preserves the review status. An active problem returns 409 problem.not_archived.
       x-owner: WP3 Problem
-      x-auth: problem-manage-all
+      x-auth: problem.manage_all
       responses:
         "200":
           description: Problem restored.
@@ -302,7 +282,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemEnvelope"
-        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
@@ -312,8 +292,9 @@ paths:
       tags: [Problems]
       operationId: submitProblemReview
       summary: Submit a problem for review
+      description: Move a ready draft or changes_requested problem to in_review. Missing requirements return 422. A conflicting state returns 409.
       x-owner: WP3 Problem
-      x-auth: problem-owner-admin-root
+      x-auth: owner with problem.submit_review or problem.manage_all
       parameters:
         - $ref: "#/components/parameters/ID"
       responses:
@@ -323,18 +304,21 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemEnvelope"
-        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/problems/{id}/review/decision:
     post:
       tags: [Problems]
       operationId: decideProblemReview
       summary: Approve a problem or request changes
+      description: Approval verifies the current archive and publishes the problem. A failed verification returns 422 problem.check_failed. A changed review returns 409.
       x-owner: WP3 Problem
-      x-auth: reviewer-admin-root
+      x-auth: non-owner with problem.review and problem.publish or problem.manage_all
       parameters:
         - $ref: "#/components/parameters/ID"
       requestBody:
@@ -351,18 +335,20 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/problems/{id}/review/events:
     get:
       tags: [Problems]
       operationId: listProblemReviewEvents
       summary: List problem review events
+      description: Returns review events in reverse chronological order, including the resulting status of each decision.
       x-owner: WP3 Problem
-      x-auth: problem-owner-reviewer-admin-root
+      x-auth: owner with problem.edit_own, problem.review or problem.manage_all
       parameters:
         - $ref: "#/components/parameters/ID"
       responses:
@@ -372,9 +358,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemReviewEventPageEnvelope"
-        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/problems/cursor:
     get:
@@ -382,19 +369,23 @@ paths:
       operationId: listProblemsByCursor
       summary: List problems with a cursor
       x-owner: WP3 Problem
-      x-auth: public
-      security: []
+      x-auth: public-conditional
+      security: [{ bearerAuth: [] }, {}]
       parameters:
         - $ref: "#/components/parameters/PageSize"
         - $ref: "#/components/parameters/Cursor"
         - name: difficulty
           in: query
           schema: { $ref: "#/components/schemas/ProblemDifficulty" }
-        - name: tag
+        - name: tag_id
           in: query
-          schema: { type: string }
+          schema: { type: integer, format: int64, minimum: 1 }
+        - name: visibility
+          in: query
+          schema: { $ref: "#/components/schemas/ProblemVisibility" }
         - name: keyword
           in: query
+          description: Match the problem title.
           schema: { type: string }
         - name: owner
           in: query
@@ -402,11 +393,10 @@ paths:
           schema: { type: string }
         - name: status
           in: query
-          description: Admin/root only.
           schema: { $ref: "#/components/schemas/ProblemStatus" }
         - name: mine
           in: query
-          description: When true, requires authentication and returns only problems owned by the current user.
+          description: Requires authoring access when true. Restricts results to problems owned by the caller.
           schema: { type: boolean, default: false }
       responses:
         "200":
@@ -416,7 +406,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ProblemCursorPageEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/PermissionDenied" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/problems/{id}/statement:
     parameters:
@@ -427,33 +417,12 @@ paths:
       summary: Get current problem statement
       x-owner: WP3 Problem
       x-auth: public-conditional
-      security: []
+      security: [{ bearerAuth: [] }, {}]
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceContestID"
       responses:
         "200":
           description: Current statement.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemStatementEnvelope"
-        "401": { $ref: "#/components/responses/Unauthenticated" }
-        "403": { $ref: "#/components/responses/PermissionDenied" }
-        "404": { $ref: "#/components/responses/NotFound" }
-        "500": { $ref: "#/components/responses/InternalError" }
-    post:
-      tags: [Problems]
-      operationId: upsertProblemStatement
-      summary: Create a problem statement version
-      x-owner: WP3 Problem
-      x-auth: owner-admin-root
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/StatementUpsertRequest"
-      responses:
-        "201":
-          description: Statement version created.
           content:
             application/json:
               schema:
@@ -462,7 +431,30 @@ paths:
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "500": { $ref: "#/components/responses/InternalError" }
+    post:
+      tags: [Problems]
+      operationId: upsertProblemStatement
+      summary: Replace the current problem statement
+      description: Replaces content, samples and source together. A published or pending problem returns to draft.
+      x-owner: WP3 Problem
+      x-auth: owner with problem.edit_own or problem.manage_all
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StatementUpsertRequest"
+      responses:
+        "201":
+          description: Current statement saved.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemStatementEnvelope"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/PermissionDenied" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/problems/{id}/authoring:
     parameters:
@@ -472,7 +464,7 @@ paths:
       operationId: getProblemAuthoringState
       summary: Get the owner authoring state for a problem
       x-owner: WP3 Problem
-      x-auth: owner-admin-root
+      x-auth: owner with problem.edit_own or problem.manage_all
       responses:
         "200":
           description: Current authoring state and publish blockers.
@@ -480,17 +472,19 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemAuthoringStateEnvelope"
-        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/problems/{id}/testcase-sets:
     post:
       tags: [Problems]
       operationId: createProblemTestcaseSet
       summary: Upload a testcase set
+      description: Upload a ZIP in the archive field. A replacement resets published or pending problems to draft. Invalid archives return 422 testcase.archive_invalid with error.details.findings.
       x-owner: WP3 Problem
-      x-auth: owner-admin-root
+      x-auth: owner with problem.edit_own or problem.manage_all
       parameters:
         - $ref: "#/components/parameters/ID"
       requestBody:
@@ -507,57 +501,33 @@ paths:
               schema:
                 $ref: "#/components/schemas/TestcaseSetUploadEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "409": { $ref: "#/components/responses/Conflict" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "422": { $ref: "#/components/responses/ValidationFailed" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/problems/{id}/checks:
     post:
       tags: [Problems]
       operationId: runProblemCheck
       summary: Run a synchronous problem data check
+      description: Checks the current statement and testcase archive on demand. The result is returned immediately and is never stored.
       x-owner: WP3 Problem
-      x-auth: owner-admin-root
+      x-auth: owner with problem.edit_own or problem.manage_all
       parameters:
         - $ref: "#/components/parameters/ID"
-      responses:
-        "201":
-          description: Problem check run completed or failed synchronously.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ProblemCheckRunEnvelope"
-        "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
-        "403": { $ref: "#/components/responses/PermissionDenied" }
-        "404": { $ref: "#/components/responses/NotFound" }
-        "503": { $ref: "#/components/responses/ServiceUnavailable" }
-        "500": { $ref: "#/components/responses/InternalError" }
-  /api/v1/problems/{id}/checks/{check_id}:
-    get:
-      tags: [Problems]
-      operationId: getProblemCheck
-      summary: Get a problem check run
-      x-owner: WP3 Problem
-      x-auth: owner-admin-root
-      parameters:
-        - $ref: "#/components/parameters/ID"
-        - $ref: "#/components/parameters/ProblemCheckID"
       responses:
         "200":
-          description: Problem check run and findings.
+          description: Current findings, including any missing inputs or unreadable archive. Inspect summary.valid.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ProblemCheckRunEnvelope"
+                $ref: "#/components/schemas/ProblemCheckResultEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "503": { $ref: "#/components/responses/ServiceUnavailable" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/problems/{id}/stats:
     get:
@@ -566,7 +536,7 @@ paths:
       summary: Get problem stats
       x-owner: WP3 Problem
       x-auth: public-conditional
-      security: []
+      security: [{ bearerAuth: [] }, {}]
       parameters:
         - $ref: "#/components/parameters/ID"
       responses:
@@ -576,15 +546,34 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProblemStatsEnvelope"
-        "401": { $ref: "#/components/responses/Unauthenticated" }
-        "403": { $ref: "#/components/responses/PermissionDenied" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/InternalError" }
+  /api/v1/stats/site:
+    get:
+      tags: [Stats]
+      operationId: getSiteStats
+      summary: Get site totals
+      x-auth: public
+      security: []
+      responses:
+        "200":
+          description: Public published problems, all formal submissions and enabled languages.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SiteStatsEnvelope" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/submissions:
     post:
       tags: [Submissions]
       operationId: createSubmission
       summary: Create a submission
+      description: |
+        Creates a queued submission for a published problem with a current testcase set.
+        Include contest_id for a linked problem during a running contest.
+        Missing or empty source returns 400 source_required. A NUL returns 400 invalid_source.
+        Oversized source returns 422 submission.source_too_large. An unknown language returns
+        404 submission.language_not_found and a disabled language returns 409 submission.language_disabled.
       x-owner: WP4 Submission/Run
       x-auth: user
       requestBody:
@@ -614,21 +603,21 @@ paths:
       x-owner: WP4 Submission/Run
       x-auth: user
       parameters:
-        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/BoundedPage"
         - $ref: "#/components/parameters/PageSize"
         - name: problem_id
           in: query
-          schema: { type: integer, format: int64 }
+          schema: { type: integer, format: int64, minimum: 1 }
         - name: contest_id
           in: query
-          schema: { type: integer, format: int64 }
+          schema: { type: integer, format: int64, minimum: 1 }
         - name: status
           in: query
-          schema: { $ref: "#/components/schemas/JudgeStatus" }
+          schema: { $ref: "#/components/schemas/SubmissionStatus" }
         - name: user_id
           in: query
-          description: Admin/root only.
-          schema: { type: integer, format: int64 }
+          description: Only callers with judge.inspect can select another user. Other callers see their own submissions.
+          schema: { type: integer, format: int64, minimum: 1 }
       responses:
         "200":
           description: Submission page.
@@ -639,20 +628,19 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/submissions/mine:
     get:
       tags: [Submissions]
       operationId: listOwnSubmissionsByCursor
       summary: List the caller's submissions with a cursor
+      description: The caller retains their own submission history after losing private contest access. Normal freeze rules still apply.
       x-owner: WP4 Submission/Run
       x-auth: user
       parameters:
         - $ref: "#/components/parameters/PageSize"
-        - name: cursor
-          in: query
-          description: Opaque cursor returned as next_cursor by the previous response.
-          schema: { type: string }
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: Cursor page of the caller's submissions.
@@ -662,14 +650,17 @@ paths:
                 $ref: "#/components/schemas/SubmissionCursorPageEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/PermissionDenied" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/submissions/{id}:
     get:
       tags: [Submissions]
       operationId: getSubmission
       summary: Get a submission
+      description: Returns the latest execution status and any visible effective result. Only a detail read can include per-case results.
       x-owner: WP4 Submission/Run
-      x-auth: owner-admin-root-contest-rules
+      x-auth: owner or judge.inspect
       parameters:
         - $ref: "#/components/parameters/ID"
       responses:
@@ -679,6 +670,31 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SubmissionEnvelope"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/PermissionDenied" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "500": { $ref: "#/components/responses/InternalError" }
+  /api/v1/submissions/{id}/source:
+    get:
+      tags: [Submissions]
+      operationId: getSubmissionSource
+      summary: Read the source of one submission
+      description: |
+        Available to the submitter and holders of judge.inspect. For a contest submission,
+        the owner and holders of contest.manage_all can also read the source. Scoped
+        contest.manage or contest.judge requires read access to the same contest.
+        Denied reads return 403 submission.source_not_allowed.
+      x-auth: submitter, judge.inspect or authorized contest staff
+      parameters:
+        - $ref: "#/components/parameters/ID"
+      responses:
+        "200":
+          description: Source text and language ID.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubmissionSourceEnvelope" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -695,17 +711,17 @@ paths:
         - $ref: "#/components/parameters/Cursor"
         - name: problem_id
           in: query
-          schema: { type: integer, format: int64 }
+          schema: { type: integer, format: int64, minimum: 1 }
         - name: contest_id
           in: query
-          schema: { type: integer, format: int64 }
+          schema: { type: integer, format: int64, minimum: 1 }
         - name: status
           in: query
-          schema: { $ref: "#/components/schemas/JudgeStatus" }
+          schema: { $ref: "#/components/schemas/SubmissionStatus" }
         - name: user_id
           in: query
-          description: Admin/root only.
-          schema: { type: integer, format: int64 }
+          description: Only callers with judge.inspect can select another user. Other callers see their own submissions.
+          schema: { type: integer, format: int64, minimum: 1 }
       responses:
         "200":
           description: Cursor page of submissions without a total count.
@@ -715,15 +731,21 @@ paths:
                 $ref: "#/components/schemas/SubmissionCursorPageEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/PermissionDenied" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/rejudge-batches:
     post:
       tags: [Rejudge]
       operationId: createRejudgeBatch
       summary: Create a rejudge batch
-      description: Problem targets include non-contest terminal submissions. Contest targets require an ended contest.
+      description: |
+        Choose one target. A published problem requires submission.rejudge and selects
+        eligible practice submissions. An ended contest requires its owner, contest.manage_all
+        or scoped contest.manage or contest.judge. Only terminal submissions are eligible.
+        An empty selection returns 422 rejudge.no_submissions.
       x-owner: WP4 Submission/Run
-      x-auth: operator-contest-judge-owner-admin-root
+      x-auth: submission.rejudge for practice or authorized contest staff for contests
       requestBody:
         required: true
         content:
@@ -749,20 +771,20 @@ paths:
       x-owner: WP4 Submission/Run
       x-auth: user
       parameters:
-        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/BoundedPage"
         - $ref: "#/components/parameters/PageSize"
         - name: problem_id
           in: query
-          schema: { type: integer, format: int64 }
+          schema: { type: integer, format: int64, minimum: 1 }
         - name: contest_id
           in: query
-          schema: { type: integer, format: int64 }
+          schema: { type: integer, format: int64, minimum: 1 }
         - name: status
           in: query
           schema: { $ref: "#/components/schemas/RejudgeBatchStatus" }
       responses:
         "200":
-          description: Rejudge batch page. Non-admin users see batches they requested.
+          description: Only batches with current rejudge access to their target are included. The same permissions apply to totals and items.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RejudgeBatchPageEnvelope" }
@@ -773,9 +795,10 @@ paths:
     get:
       tags: [Rejudge]
       operationId: getRejudgeBatch
-      summary: Get a rejudge batch and immutable item set
+      summary: Get a rejudge batch and its items
+      description: After contest deletion only its owner or a caller with contest.manage_all may read the batch detail.
       x-owner: WP4 Submission/Run
-      x-auth: operator-contest-judge-owner-admin-root
+      x-auth: submission.rejudge for practice or authorized contest staff for contests
       parameters:
         - $ref: "#/components/parameters/ID"
       responses:
@@ -784,18 +807,24 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/RejudgeBatchDetailEnvelope" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/rejudge-batches/{id}/cancel:
     post:
       tags: [Rejudge]
       operationId: cancelRejudgeBatch
       summary: Cancel queued rejudge items
-      description: Already running attempts may finish; cancellation does not roll completed results back.
+      description: |
+        Cancellation stops new dispatches and immediately cancels attempts known
+        to be unsent. Work already dispatched, including a delivery missing its
+        receipt, may still settle. Existing verdicts remain effective.
+        After contest deletion only its owner or a caller with contest.manage_all may cancel an existing batch.
       x-owner: WP4 Submission/Run
-      x-auth: operator-contest-judge-owner-admin-root
+      x-auth: submission.rejudge for practice or authorized contest staff for contests
       parameters:
         - $ref: "#/components/parameters/ID"
       requestBody:
@@ -820,6 +849,12 @@ paths:
       tags: [Runs]
       operationId: createRun
       summary: Create a self-run
+      description: |
+        Runs the supplied source and stdin without creating a formal submission.
+        An unknown language returns 404 submission.language_not_found and a disabled
+        language returns 409 submission.language_disabled. Oversized input returns
+        422 run.source_too_large or 422 run.stdin_too_large. The per-user limit returns
+        429 run.user_limit_exceeded. Capacity or storage failures return 503.
       x-owner: WP4 Submission/Run
       x-auth: user
       requestBody:
@@ -836,29 +871,27 @@ paths:
               schema:
                 $ref: "#/components/schemas/RunEnvelope"
         "202":
-          description: |
-            Run is still executing. Poll `GET /api/v1/runs/{id}` until the status
-            is terminal. With the `agent://` endpoint the run is queued for the
-            judge-agent, so a 202 is the normal answer for anything that has to
-            compile.
+          description: Run queued or running. Poll GET /api/v1/runs/{id} for the result.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RunEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
-        "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "422": { $ref: "#/components/responses/ValidationFailed" }
         "429": { $ref: "#/components/responses/TooManyRequests" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/runs/{id}:
     get:
       tags: [Runs]
       operationId: getRun
       summary: Get a self-run
+      description: The owner or a caller with judge.inspect can read a run. Expired runs return 404 run.not_found. Polling does not extend retention.
       x-owner: WP4 Submission/Run
-      x-auth: owner-admin-root
+      x-auth: owner or judge.inspect
       parameters:
         - $ref: "#/components/parameters/ID"
       responses:
@@ -868,9 +901,11 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/RunEnvelope"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/languages:
     get:
@@ -882,11 +917,8 @@ paths:
       x-auth: public
       security: []
       parameters:
-        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/BoundedPage"
         - $ref: "#/components/parameters/PageSize"
-        - name: engine
-          in: query
-          schema: { type: string }
       responses:
         "200":
           description: Enabled language page.
@@ -902,8 +934,7 @@ paths:
       operationId: listContests
       summary: List contests
       x-owner: WP5 Contest
-      x-auth: public
-      security: []
+      x-auth: user
       parameters:
         - $ref: "#/components/parameters/Page"
         - $ref: "#/components/parameters/PageSize"
@@ -924,13 +955,14 @@ paths:
               schema:
                 $ref: "#/components/schemas/ContestPageEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
         "500": { $ref: "#/components/responses/InternalError" }
     post:
       tags: [Contests]
       operationId: createContest
       summary: Create a contest
       x-owner: WP5 Contest
-      x-auth: user
+      x-auth: contest.create or contest.manage_all
       requestBody:
         required: true
         content:
@@ -947,8 +979,8 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
+        "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
-        "422": { $ref: "#/components/responses/ValidationFailed" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/contests/{id}:
     parameters:
@@ -957,9 +989,9 @@ paths:
       tags: [Contests]
       operationId: getContest
       summary: Get a contest
+      description: Sign-in is required even for a public contest. Private published contests are visible to participants, the owner and authorized readers. Drafts are restricted to the owner and authorized readers.
       x-owner: WP5 Contest
-      x-auth: public-conditional
-      security: []
+      x-auth: user
       responses:
         "200":
           description: Contest.
@@ -967,6 +999,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ContestEnvelope"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -975,8 +1008,9 @@ paths:
       tags: [Contests]
       operationId: updateContest
       summary: Update a contest
+      description: After start, problems, publication state and start_at are locked. Shortening end_at also moves a later freeze_at to the new end when freeze_at is omitted.
       x-owner: WP5 Contest
-      x-auth: owner-admin-root
+      x-auth: contest owner, contest.manage or contest.manage_all
       requestBody:
         required: true
         content:
@@ -995,21 +1029,20 @@ paths:
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
-        "422": { $ref: "#/components/responses/ValidationFailed" }
         "500": { $ref: "#/components/responses/InternalError" }
     delete:
       tags: [Contests]
       operationId: deleteContest
-      summary: Delete a contest
+      summary: Soft-delete a contest
       x-owner: WP5 Contest
-      x-auth: owner-admin-root
+      x-auth: contest owner, contest.manage or contest.manage_all
       responses:
         "204":
-          description: Contest archived/deleted. Empty body.
+          description: Contest removed from the catalog. Empty body.
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "409": { $ref: "#/components/responses/Conflict" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/contests/cursor:
     get:
@@ -1017,8 +1050,7 @@ paths:
       operationId: listContestsByCursor
       summary: List contests with a cursor
       x-owner: WP5 Contest
-      x-auth: public
-      security: []
+      x-auth: user
       parameters:
         - $ref: "#/components/parameters/PageSize"
         - $ref: "#/components/parameters/Cursor"
@@ -1046,6 +1078,7 @@ paths:
       tags: [Contests]
       operationId: registerContest
       summary: Register for a contest
+      description: Register the caller for a published contest before it starts. A closed window returns 409 contest.registration_closed and an incorrect private invite code returns 403.
       x-owner: WP5 Contest
       x-auth: user
       parameters:
@@ -1068,36 +1101,45 @@ paths:
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
-        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "500": { $ref: "#/components/responses/InternalError" }
+    delete:
+      tags: [Contests]
+      operationId: cancelContestRegistration
+      summary: Cancel my registration before the contest starts
+      description: Requires a published contest. Returns 404 for a missing registration or 409 contest.registration_closed outside the registration window.
+      x-auth: user
+      parameters:
+        - $ref: "#/components/parameters/ID"
+      responses:
+        "204":
+          description: Registration canceled. Empty body.
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/contests/{id}/scoreboard:
     get:
       tags: [Contests]
       operationId: getContestScoreboard
       summary: Get contest scoreboard
+      description: |
+        Published public contests allow anonymous scoreboard reads. Before freeze,
+        requesting frozen returns 400. A premature final view or an unauthorized live
+        view after freeze returns 403 contest.scoreboard_hidden. Pending frozen or final
+        standings return 503 contest.scoreboard_not_ready. Restart after 400 invalid_cursor
+        if the live ranking position, view or final publication changed.
       x-owner: WP5 Contest
       x-auth: public-conditional
-      security: []
+      security: [{ bearerAuth: [] }, {}]
       parameters:
         - $ref: "#/components/parameters/ID"
         - name: view
           in: query
-          schema:
-            type: string
-            enum: [live, frozen, final]
-        - name: page_size
-          in: query
-          description: Maximum number of ranking rows to return. Defaults to 20.
-          schema:
-            type: integer
-            minimum: 1
-            maximum: 100
-            default: 20
-        - name: cursor
-          in: query
-          description: Opaque cursor returned by the previous page.
-          schema:
-            type: string
+          description: Defaults to live before freeze, frozen until contest end, then final.
+          schema: { $ref: "#/components/schemas/ScoreboardView" }
+        - $ref: "#/components/parameters/PageSize"
+        - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
           description: Scoreboard.
@@ -1117,16 +1159,17 @@ paths:
       operationId: listContestRoles
       summary: List role assignments within a contest
       x-owner: WP5 Contest
-      x-auth: contest-owner-manager-admin-root
+      x-auth: contest owner, contest.manage or contest.manage_all
       parameters:
         - $ref: "#/components/parameters/ID"
       responses:
         "200":
-          description: Active contest role assignments.
+          description: Active assignments and the available contest roles, including custom roles. No global matrix access is needed.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ContestRoleAssignmentPageEnvelope"
+        "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -1137,7 +1180,7 @@ paths:
       operationId: grantContestRole
       summary: Grant a role within a contest
       x-owner: WP5 Contest
-      x-auth: contest-owner-manager-admin-root
+      x-auth: contest owner, contest.manage or contest.manage_all
       parameters:
         - $ref: "#/components/parameters/ID"
       requestBody:
@@ -1158,6 +1201,7 @@ paths:
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/contests/{id}/roles/{role}/users/{user_id}:
     delete:
@@ -1165,13 +1209,13 @@ paths:
       operationId: revokeContestRole
       summary: Revoke a role within a contest
       x-owner: WP5 Contest
-      x-auth: contest-owner-manager-admin-root
+      x-auth: contest owner, contest.manage or contest.manage_all
       parameters:
         - $ref: "#/components/parameters/ID"
         - name: role
           in: path
           required: true
-          schema: { $ref: "#/components/schemas/ContestRole" }
+          schema: { $ref: "#/components/schemas/RoleCode" }
         - name: user_id
           in: path
           required: true
@@ -1189,15 +1233,15 @@ paths:
         "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "409": { $ref: "#/components/responses/Conflict" }
+        "503": { $ref: "#/components/responses/ServiceUnavailable" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/admin/users:
     get:
       tags: [Admin Users]
       operationId: adminListUsers
-      summary: List users as root
+      summary: List users
       x-owner: WP2 Auth/User
-      x-auth: admin-root
+      x-auth: user.manage
       parameters:
         - $ref: "#/components/parameters/Page"
         - $ref: "#/components/parameters/PageSize"
@@ -1215,16 +1259,16 @@ paths:
               schema:
                 $ref: "#/components/schemas/UserPageEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/admin/users/{id}:
     patch:
       tags: [Admin Users]
       operationId: adminUpdateUser
-      summary: Update a user as root
+      summary: Update a user profile or account status
+      description: Setting a deleted account to active restores the previous active or disabled state. Setting it directly to disabled returns 409 user.deleted.
       x-owner: WP2 Auth/User
-      x-auth: admin-root
+      x-auth: user.manage
       parameters:
         - $ref: "#/components/parameters/ID"
       requestBody:
@@ -1241,10 +1285,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/UserEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "422": { $ref: "#/components/responses/ValidationFailed" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/admin/users/{id}/roles:
     post:
@@ -1252,7 +1295,7 @@ paths:
       operationId: grantUserRole
       summary: Grant a global role to a user
       x-owner: WP2 Auth/User
-      x-auth: admin-root
+      x-auth: role.grant
       parameters:
         - $ref: "#/components/parameters/ID"
       requestBody:
@@ -1269,7 +1312,6 @@ paths:
               schema:
                 $ref: "#/components/schemas/RoleAssignmentEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
@@ -1280,13 +1322,13 @@ paths:
       operationId: revokeUserRole
       summary: Revoke a global role from a user
       x-owner: WP2 Auth/User
-      x-auth: admin-root
+      x-auth: role.revoke
       parameters:
         - $ref: "#/components/parameters/ID"
         - name: role
           in: path
           required: true
-          schema: { $ref: "#/components/schemas/UserRole" }
+          schema: { $ref: "#/components/schemas/RoleCode" }
       requestBody:
         required: true
         content:
@@ -1297,7 +1339,6 @@ paths:
         "204":
           description: Role assignment revoked.
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409": { $ref: "#/components/responses/Conflict" }
@@ -1306,9 +1347,9 @@ paths:
     get:
       tags: [Admin Users]
       operationId: adminListUsersByCursor
-      summary: List users with a cursor as root
+      summary: List users with a cursor
       x-owner: WP2 Auth/User
-      x-auth: admin-root
+      x-auth: user.manage
       parameters:
         - $ref: "#/components/parameters/PageSize"
         - $ref: "#/components/parameters/Cursor"
@@ -1326,8 +1367,53 @@ paths:
               schema:
                 $ref: "#/components/schemas/UserCursorPageEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
+        "500": { $ref: "#/components/responses/InternalError" }
+  /api/v1/admin/roles:
+    get:
+      tags: [Admin Users]
+      operationId: getRolePermissionMatrix
+      summary: List roles and the permission catalog
+      description: Requires role.permission.manage. Includes both global and contest roles.
+      x-auth: role.permission.manage
+      responses:
+        "200":
+          description: Permission catalog and current grants for each role.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PermissionMatrixEnvelope" }
+        "403": { $ref: "#/components/responses/PermissionDenied" }
+        "500": { $ref: "#/components/responses/InternalError" }
+  /api/v1/admin/roles/{role}/permissions:
+    put:
+      tags: [Admin Users]
+      operationId: replaceRolePermissions
+      summary: Replace the complete permission set of a role
+      description: |
+        Requires role.permission.manage. Supply delegable codes of the same scope as the role.
+        An empty array clears the grants. Missing or null permissions return 400.
+        A role holding any non-delegable permission returns 409 role.locked.
+      x-auth: role.permission.manage
+      parameters:
+        - name: role
+          in: path
+          required: true
+          schema: { $ref: "#/components/schemas/RoleCode" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReplaceRolePermissionsRequest" }
+      responses:
+        "200":
+          description: Updated role with sorted, deduplicated permissions.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RolePermissionEnvelope" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/PermissionDenied" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/admin/languages:
     get:
@@ -1337,14 +1423,11 @@ paths:
       x-owner: WP4 Submission/Language
       x-auth: system.manage
       parameters:
-        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/BoundedPage"
         - $ref: "#/components/parameters/PageSize"
         - name: enabled
           in: query
           schema: { type: boolean }
-        - name: engine
-          in: query
-          schema: { type: string }
       responses:
         "200":
           description: Language page.
@@ -1352,7 +1435,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/LanguagePageEnvelope"
-        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "400": { $ref: "#/components/responses/BadRequest" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/admin/languages/{id}:
@@ -1360,6 +1443,7 @@ paths:
       tags: [Admin Languages]
       operationId: adminUpdateLanguage
       summary: Update a judge language
+      description: Requires system.manage. Empty updates return 400 language.empty_update. Nonpositive limits return 400 language.invalid_limits.
       x-owner: WP4 Submission/Language
       x-auth: system.manage
       parameters:
@@ -1378,18 +1462,17 @@ paths:
               schema:
                 $ref: "#/components/schemas/LanguageEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "404": { $ref: "#/components/responses/NotFound" }
-        "422": { $ref: "#/components/responses/ValidationFailed" }
         "500": { $ref: "#/components/responses/InternalError" }
   /api/v1/admin/audit-events:
     get:
       tags: [Admin Audit]
       operationId: listAuditEvents
       summary: List administrative audit events
+      description: Requires audit.read. Filters use string action and object_type codes and positive numeric IDs.
       x-owner: WP1 Data/API Contract
-      x-auth: system.manage
+      x-auth: audit.read
       parameters:
         - $ref: "#/components/parameters/Page"
         - $ref: "#/components/parameters/PageSize"
@@ -1413,7 +1496,6 @@ paths:
               schema:
                 $ref: "#/components/schemas/AuditEventPageEnvelope"
         "400": { $ref: "#/components/responses/BadRequest" }
-        "401": { $ref: "#/components/responses/Unauthenticated" }
         "403": { $ref: "#/components/responses/PermissionDenied" }
         "500": { $ref: "#/components/responses/InternalError" }
 components:
@@ -1432,14 +1514,19 @@ components:
       schema:
         type: integer
         format: int64
-    ProblemCheckID:
-      x-owner: WP3 Problem
-      name: check_id
-      in: path
-      required: true
-      schema:
-        type: integer
-        format: int64
+        minimum: 1
+    WorkspaceContestID:
+      name: contest_id
+      in: query
+      description: |
+        For a contest workspace, supply its ID on both problem reads. Requires
+        authentication and admission to this problem during the contest.
+        Omit for normal catalog access.
+      schema: { type: integer, format: int64, minimum: 1 }
+    BoundedPage:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 1000000, default: 1 }
     Page:
       x-owner: WP1 Data/API Contract
       name: page
@@ -1498,38 +1585,33 @@ components:
       content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } }
     TooManyRequests:
       x-owner: WP1 Data/API Contract
-      description: |
-        The caller exceeded a per-caller limit, such as the number of runs it
-        may have in flight at once. Distinct from ServiceUnavailable, which
-        means the service itself cannot take the work.
+      description: Too many runs in flight for the current user (run.user_limit_exceeded).
       content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } }
     InternalError:
       x-owner: WP1 Data/API Contract
       description: Internal error.
       content: { application/json: { schema: { $ref: "#/components/schemas/ErrorEnvelope" } } }
   schemas:
+    NullValue:
+      type: object
+      nullable: true
+      enum: [null]
     Envelope:
       x-owner: WP1 Data/API Contract
       type: object
       required: [data, error, request_id]
       properties:
-        data: {}
-        error:
-          nullable: true
-          $ref: "#/components/schemas/Error"
-        request_id:
-          type: string
+        data: { type: object }
+        error: { $ref: "#/components/schemas/NullValue" }
+        request_id: { type: string }
     ErrorEnvelope:
       x-owner: WP1 Data/API Contract
-      allOf:
-        - $ref: "#/components/schemas/Envelope"
-        - type: object
-          properties:
-            data:
-              type: object
-              nullable: true
-            error:
-              $ref: "#/components/schemas/Error"
+      type: object
+      required: [data, error, request_id]
+      properties:
+        data: { $ref: "#/components/schemas/NullValue" }
+        error: { $ref: "#/components/schemas/Error" }
+        request_id: { type: string }
     Error:
       x-owner: WP1 Data/API Contract
       type: object
@@ -1537,93 +1619,30 @@ components:
       properties:
         code:
           type: string
-          enum:
-            - invalid_argument
-            - unauthenticated
-            - permission.denied
-            - route.not_found
-            - validation.failed
-            - auth.invalid_credentials
-            - auth.required
-            - auth.token_expired
-            - auth.refresh_token_revoked
-            - user.email_exists
-            - role.invalid_target
-            - role.invalid_role
-            - role.reason_required
-            - role.last_root
-            - role.protected
-            - role.already_assigned
-            - role.not_found
-            - problem.id_invalid
-            - problem.forbidden
-            - problem.not_found
-            - problem.slug_conflict
-            - problem.not_publishable
-            - problem.status_managed_by_review
-            - problem.review_invalid_state
-            - problem.review_decision_invalid
-            - problem.review_comment_required
-            - problem.self_review_forbidden
-            - problem_check.id_invalid
-            - problem_check.not_found
-            - testcase.archive_invalid
-            - testcase.zip_invalid
-            - testcase.file_name_invalid
-            - testcase.entry_empty
-            - testcase.input_missing
-            - testcase.output_missing
-            - testcase.case_duplicate
-            - testcase.archive_empty
-            - testcase.file_count_exceeded
-            - testcase.entry_too_large
-            - testcase.total_size_exceeded
-            - testcase.compression_ratio_exceeded
-            - testcase.archive_too_large
-            - testcase.archive_corrupted
-            - testcase.case_count_mismatch
-            - statement.sample_invalid
-            - statement.sample_too_large
-            - submission.not_found
-            - submission.not_allowed
-            - submission.language_disabled
-            - run.not_found
-            - contest.not_found
-            - contest.not_started
-            - contest.ended
-            - contest.registration_required
-            - contest.scoreboard_hidden
-            - contest.role_target_invalid
-            - contest.role_invalid
-            - contest.role_reason_required
-            - contest.role_not_found
-            - contest.role_target_not_found
-            - contest.role_exists
-            - queue.dispatch_failed
-            - judge.engine_unavailable
-            - service_unavailable
-            - internal_error
-        message:
-          type: string
+          description: Machine-readable code. Clients should handle unrecognized codes using the HTTP status.
+        message: { type: string }
         details:
           type: object
-          nullable: true
-          description: Optional structured details, such as testcase validation findings.
-          additionalProperties: true
+          description: Additional information for this error, such as archive validation findings.
+          properties:
+            findings:
+              type: array
+              items: { $ref: "#/components/schemas/TestcaseArchiveFinding" }
     PageMeta:
       x-owner: WP1 Data/API Contract
       type: object
       required: [page, page_size, total]
       properties:
         page: { type: integer, minimum: 1 }
-        page_size: { type: integer, minimum: 1 }
+        page_size: { type: integer, minimum: 1, maximum: 100 }
         total: { type: integer, format: int64, minimum: 0 }
-    UserRole:
+    RoleCode:
       type: string
-      enum: [user, author, reviewer, operator, admin, root]
-    ContestRole:
+      pattern: "^[a-z][a-z0-9_]{0,63}$"
+      description: A role code from the applicable global or contest catalog. Custom roles are supported.
+    PermissionScope:
       type: string
-      enum: [contest_staff, contest_manager, contest_judge]
+      enum: [global, contest]
     UserStatus:
       type: string
       enum: [active, disabled, deleted]
@@ -1635,26 +1654,30 @@ components:
       enum: [private, public, contest_only]
     ProblemStatus:
       type: string
-      enum: [draft, in_review, changes_requested, published, archived]
-    ProblemCheckStatus:
-      type: string
-      enum: [queued, running, completed, failed, canceled]
+      enum: [draft, in_review, changes_requested, published]
     ProblemCheckSeverity:
       type: string
       enum: [info, warning, error]
     JudgeStatus:
       type: string
-      enum: [queued, running, accepted, wrong_answer, compile_error, runtime_error, time_limit, memory_limit, system_error, canceled]
+      enum: [queued, running, accepted, wrong_answer, compile_error, runtime_error, time_limit, memory_limit, output_limit, system_error, canceled]
+    SubmissionStatus:
+      type: string
+      description: Latest attempt status as seen by the caller, including frozen for hidden contest outcomes.
+      enum: [queued, running, accepted, wrong_answer, compile_error, runtime_error, time_limit, memory_limit, output_limit, system_error, canceled, frozen]
+    SubmissionVerdict:
+      type: string
+      enum: [accepted, wrong_answer, compile_error, runtime_error, time_limit, memory_limit, output_limit]
     ContestVisibility:
       type: string
       enum: [public, private]
     ContestStatus:
       type: string
-      enum: [draft, published, running, ended, archived]
-    ContestScoringMode:
+      description: Published contests appear as published before start_at, running until end_at and ended thereafter.
+      enum: [draft, published, running, ended]
+    ContestWriteStatus:
       type: string
-      description: Contest scoring mode. Current backend support is ACM.
-      enum: [acm]
+      enum: [draft, published]
     ScoreboardView:
       type: string
       enum: [live, frozen, final]
@@ -1665,28 +1688,28 @@ components:
       type: object
       required: [email, password, username]
       properties:
-        email: { type: string, format: email }
-        password: { type: string, minLength: 8 }
+        email: { type: string, format: email, maxLength: 254 }
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 8
+          maxLength: 72
+          description: At least 8 characters and at most 72 UTF-8 bytes.
         username: { type: string, minLength: 1, maxLength: 64 }
     LoginRequest:
       type: object
       required: [email, password]
       properties:
-        email: { type: string, format: email }
-        password: { type: string }
-    RefreshRequest:
-      type: object
-      required: [refresh_token]
-      properties:
-        refresh_token: { type: string }
+        email: { type: string, format: email, maxLength: 254 }
+        password: { type: string, format: password, writeOnly: true, minLength: 1 }
     AuthResponse:
       type: object
-      required: [access_token, refresh_token, expires_in, user]
+      required: [user, access_token, expires_in]
       properties:
-        access_token: { type: string }
-        refresh_token: { type: string }
-        expires_in: { type: integer }
         user: { $ref: "#/components/schemas/UserResponse" }
+        access_token: { type: string, description: Stateless bearer JWT. }
+        expires_in: { type: integer, format: int64, description: Access token lifetime in seconds. }
     UserResponse:
       type: object
       required: [id, email, username, roles, permissions, status, created_at, updated_at]
@@ -1694,13 +1717,14 @@ components:
         id: { type: integer, format: int64 }
         email: { type: string, format: email }
         username: { type: string }
-        avatar_url: { type: string, nullable: true }
-        bio: { type: string, nullable: true }
+        bio: { type: string, maxLength: 500 }
         roles:
           type: array
-          items: { $ref: "#/components/schemas/UserRole" }
+          description: Global assignments only.
+          items: { $ref: "#/components/schemas/RoleCode" }
         permissions:
           type: array
+          description: Effective global permission codes.
           items: { type: string }
         status: { $ref: "#/components/schemas/UserStatus" }
         created_at: { type: string, format: date-time }
@@ -1708,30 +1732,60 @@ components:
     AdminUserUpdateRequest:
       type: object
       properties:
-        username: { type: string }
-        bio: { type: string, nullable: true }
+        username: { type: string, minLength: 1, maxLength: 64 }
+        bio: { type: string, maxLength: 500, description: An empty string clears the bio. }
         status: { $ref: "#/components/schemas/UserStatus" }
+    PermissionSpec:
+      type: object
+      required: [code, scope, delegable, consumer]
+      properties:
+        code: { type: string }
+        scope: { $ref: "#/components/schemas/PermissionScope" }
+        delegable: { type: boolean }
+        consumer: { type: string }
+    RolePermission:
+      type: object
+      required: [id, code, display_name, scope, is_system, locked, permissions]
+      properties:
+        id: { type: integer, format: int64 }
+        code: { $ref: "#/components/schemas/RoleCode" }
+        display_name: { type: string }
+        scope: { $ref: "#/components/schemas/PermissionScope" }
+        is_system: { type: boolean }
+        locked: { type: boolean, description: True when any current permission is non-delegable. }
+        permissions: { type: array, items: { type: string } }
+    PermissionMatrix:
+      type: object
+      required: [permissions, roles]
+      properties:
+        permissions: { type: array, items: { $ref: "#/components/schemas/PermissionSpec" } }
+        roles: { type: array, items: { $ref: "#/components/schemas/RolePermission" } }
+    ReplaceRolePermissionsRequest:
+      type: object
+      required: [permissions, reason]
+      properties:
+        permissions: { type: array, items: { type: string } }
+        reason: { type: string, minLength: 1, maxLength: 500, pattern: '\S' }
     RoleGrantRequest:
       type: object
       required: [role, reason]
       properties:
-        role: { $ref: "#/components/schemas/UserRole" }
-        reason: { type: string, minLength: 1 }
+        role: { $ref: "#/components/schemas/RoleCode" }
+        reason: { type: string, minLength: 1, maxLength: 500, pattern: '\S' }
     RoleRevokeRequest:
       type: object
       required: [reason]
       properties:
-        reason: { type: string, minLength: 1 }
+        reason: { type: string, minLength: 1, maxLength: 500, pattern: '\S' }
     RoleAssignment:
       type: object
       required: [id, user_id, role, granted_at]
       properties:
         id: { type: integer, format: int64 }
         user_id: { type: integer, format: int64 }
-        role: { $ref: "#/components/schemas/UserRole" }
-        granted_by: { type: integer, format: int64, nullable: true }
+        role: { $ref: "#/components/schemas/RoleCode" }
+        granted_by_user_id: { type: integer, format: int64 }
         granted_at: { type: string, format: date-time }
-        revoked_at: { type: string, format: date-time, nullable: true }
     RoleAssignmentEnvelope:
       allOf: [{ $ref: "#/components/schemas/Envelope" }]
       properties: { data: { $ref: "#/components/schemas/RoleAssignment" } }
@@ -1740,13 +1794,13 @@ components:
       required: [user_id, role, reason]
       properties:
         user_id: { type: integer, format: int64, minimum: 1 }
-        role: { $ref: "#/components/schemas/ContestRole" }
-        reason: { type: string, minLength: 1 }
+        role: { $ref: "#/components/schemas/RoleCode" }
+        reason: { type: string, minLength: 1, maxLength: 500, pattern: '\S' }
     ContestRoleRevokeRequest:
       type: object
       required: [reason]
       properties:
-        reason: { type: string, minLength: 1 }
+        reason: { type: string, minLength: 1, maxLength: 500, pattern: '\S' }
     ContestRoleAssignment:
       type: object
       required: [id, contest_id, user_id, role, granted_at]
@@ -1755,92 +1809,113 @@ components:
         contest_id: { type: integer, format: int64 }
         user_id: { type: integer, format: int64 }
         username: { type: string }
-        role: { $ref: "#/components/schemas/ContestRole" }
-        granted_by: { type: integer, format: int64, nullable: true }
+        role: { $ref: "#/components/schemas/RoleCode" }
+        granted_by_user_id: { type: integer, format: int64 }
         granted_at: { type: string, format: date-time }
-        revoked_at: { type: string, format: date-time, nullable: true }
+    AvailableRole:
+      type: object
+      required: [code, display_name]
+      properties:
+        code: { $ref: "#/components/schemas/RoleCode" }
+        display_name: { type: string }
     ContestRoleAssignmentPage:
       type: object
-      required: [items, total]
+      required: [items, total, available_roles]
       properties:
         items: { type: array, items: { $ref: "#/components/schemas/ContestRoleAssignment" } }
         total: { type: integer, format: int64, minimum: 0 }
+        available_roles:
+          type: array
+          description: All contest-scoped roles in code order.
+          items: { $ref: "#/components/schemas/AvailableRole" }
     ProblemLimits:
       type: object
       required: [time_limit_ms, memory_limit_kb]
       properties:
-        time_limit_ms: { type: integer }
-        memory_limit_kb: { type: integer }
+        time_limit_ms: { type: integer, format: int32, minimum: 1 }
+        memory_limit_kb: { type: integer, format: int32, minimum: 1 }
+    TagNames:
+      type: array
+      description: Names are trimmed and must be unique ignoring case. An empty array clears the tags.
+      items: { type: string, minLength: 1, maxLength: 64 }
+    ProblemTag:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: integer, format: int64, minimum: 1 }
+        name: { type: string, minLength: 1, maxLength: 64 }
     ProblemCreateRequest:
       type: object
       required: [title]
       properties:
-        title: { type: string }
-        difficulty: { $ref: "#/components/schemas/ProblemDifficulty" }
-        visibility: { $ref: "#/components/schemas/ProblemVisibility" }
-        time_limit_ms: { type: integer, minimum: 1 }
-        memory_limit_kb: { type: integer, minimum: 1 }
-        tags:
-          type: array
-          items: { type: string }
+        title: { type: string, minLength: 1, maxLength: 255 }
+        difficulty:
+          allOf: [{ $ref: "#/components/schemas/ProblemDifficulty" }]
+          default: medium
+        visibility:
+          allOf: [{ $ref: "#/components/schemas/ProblemVisibility" }]
+          default: private
+        time_limit_ms: { type: integer, format: int32, minimum: 1, default: 1000 }
+        memory_limit_kb: { type: integer, format: int32, minimum: 1, default: 262144 }
+        tags: { $ref: "#/components/schemas/TagNames" }
     ProblemUpdateRequest:
       type: object
       properties:
-        title: { type: string }
+        title: { type: string, minLength: 1, maxLength: 255 }
         difficulty: { $ref: "#/components/schemas/ProblemDifficulty" }
         visibility: { $ref: "#/components/schemas/ProblemVisibility" }
-        time_limit_ms: { type: integer, minimum: 1 }
-        memory_limit_kb: { type: integer, minimum: 1 }
-        tags:
-          type: array
-          items: { type: string }
+        time_limit_ms: { type: integer, format: int32, minimum: 1 }
+        memory_limit_kb: { type: integer, format: int32, minimum: 1 }
+        tags: { $ref: "#/components/schemas/TagNames" }
     ProblemResponse:
       type: object
-      required: [id, title, slug, difficulty, visibility, status, tags, limits, owner_user_id, created_at, updated_at]
+      required: [id, title, difficulty, visibility, status, tags, limits, submission_count, accepted_count, owner_user_id, created_at, updated_at]
       properties:
         id: { type: integer, format: int64 }
         title: { type: string }
-        slug: { type: string }
         difficulty: { $ref: "#/components/schemas/ProblemDifficulty" }
         visibility: { $ref: "#/components/schemas/ProblemVisibility" }
         status: { $ref: "#/components/schemas/ProblemStatus" }
         tags:
           type: array
-          items: { type: string }
+          items: { $ref: "#/components/schemas/ProblemTag" }
         limits: { $ref: "#/components/schemas/ProblemLimits" }
+        submission_count: { type: integer, format: int64, minimum: 0 }
+        accepted_count: { type: integer, format: int64, minimum: 0 }
         owner_user_id: { type: integer, format: int64 }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
-        published_at: { type: string, format: date-time, nullable: true }
+        published_at: { type: string, format: date-time, description: Time of the first approval. }
+        deleted_at: { type: string, format: date-time, description: Present while the problem is archived. }
     Sample:
       type: object
+      description: Each field is limited to 64 KiB of UTF-8 text.
       required: [input, output]
       properties:
-        input: { type: string }
-        output: { type: string }
+        input: { type: string, minLength: 1, pattern: '\S' }
+        output: { type: string, minLength: 1, pattern: '\S' }
         explanation: { type: string }
     StatementUpsertRequest:
       type: object
-      required: [description, samples]
+      required: [content]
       properties:
-        description: { type: string }
-        input_description: { type: string }
-        output_description: { type: string }
+        content: { type: string, minLength: 1, pattern: '\S', description: Nonblank Markdown problem statement. }
         samples:
           type: array
           items: { $ref: "#/components/schemas/Sample" }
-        hint: { type: string }
-        source: { type: string }
+          default: []
+        source: { type: string, maxLength: 255 }
     ProblemStatementResponse:
-      allOf:
-        - $ref: "#/components/schemas/StatementUpsertRequest"
-        - type: object
-          required: [title, problem_id, version, created_at]
-          properties:
-            title: { type: string }
-            problem_id: { type: integer, format: int64 }
-            version: { type: integer }
-            created_at: { type: string, format: date-time }
+      type: object
+      required: [problem_id, title, content, samples]
+      properties:
+        problem_id: { type: integer, format: int64 }
+        title: { type: string }
+        content: { type: string }
+        samples:
+          type: array
+          items: { $ref: "#/components/schemas/Sample" }
+        source: { type: string }
     TestcaseSetCreateRequest:
       type: object
       required: [archive]
@@ -1848,23 +1923,24 @@ components:
         archive:
           type: string
           format: binary
+          description: ZIP with matching .in and .ans or .out files. Maximum 128 MiB in a 129 MiB multipart request.
     TestcaseSetResponse:
       type: object
-      required: [id, problem_id, version, checksum_sha256, size_bytes, case_count, is_current, created_at]
+      required: [id, problem_id, case_count, size_bytes, checksum_sha256, is_current, uploaded_by_user_id, uploaded_at]
       properties:
         id: { type: integer, format: int64 }
         problem_id: { type: integer, format: int64 }
-        version: { type: integer }
-        checksum_sha256: { type: string }
-        size_bytes: { type: integer, format: int64 }
-        case_count: { type: integer }
+        case_count: { type: integer, minimum: 1 }
+        size_bytes: { type: integer, format: int64, minimum: 1, maximum: 134217728 }
+        checksum_sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
         is_current: { type: boolean }
-        created_at: { type: string, format: date-time }
+        uploaded_by_user_id: { type: integer, format: int64 }
+        uploaded_at: { type: string, format: date-time }
     TestcaseArchiveFinding:
       type: object
       required: [severity, code, message]
       properties:
-        severity: { type: string, enum: [warning, error] }
+        severity: { $ref: "#/components/schemas/ProblemCheckSeverity" }
         code: { type: string }
         file: { type: string }
         message: { type: string }
@@ -1880,126 +1956,68 @@ components:
       type: object
       required: [case_count, finding_count, error_count, warning_count, info_count, storage_readable, zip_readable, valid]
       properties:
-        case_count:
-          type: integer
-          description: Number of input/output pairs found in the archive.
-        finding_count:
-          type: integer
-          minimum: 0
-        error_count:
-          type: integer
-          minimum: 0
-        warning_count:
-          type: integer
-          minimum: 0
-        info_count:
-          type: integer
-          minimum: 0
-        storage_readable:
-          type: boolean
-          description: Whether the current testcase archive object was readable.
-        zip_readable:
-          type: boolean
-          description: Whether the current testcase archive was parseable as zip.
-        valid:
-          type: boolean
-          description: True when the completed check produced no error findings.
-    ProblemCheckFinding:
+        case_count: { type: integer, minimum: 0 }
+        finding_count: { type: integer, minimum: 0 }
+        error_count: { type: integer, minimum: 0 }
+        warning_count: { type: integer, minimum: 0 }
+        info_count: { type: integer, minimum: 0 }
+        storage_readable: { type: boolean }
+        zip_readable: { type: boolean }
+        valid: { type: boolean, description: True when the check found no errors. }
+    ProblemCheckResult:
       type: object
-      required: [id, run_id, severity, code, message, details, created_at]
+      required: [problem_id, summary, findings]
       properties:
-        id: { type: integer, format: int64 }
-        run_id: { type: integer, format: int64 }
-        severity: { $ref: "#/components/schemas/ProblemCheckSeverity" }
-        code:
-          type: string
-          description: Stable machine-readable finding code.
-        message:
-          type: string
-          description: Human-readable finding summary.
-        case_index:
-          type: integer
-          nullable: true
-          description: 1-based testcase index when the finding belongs to a specific case.
-        testcase_key:
-          type: string
-          nullable: true
-          description: Testcase archive member or logical key when available.
-        details:
-          type: object
-          additionalProperties: true
-        created_at: { type: string, format: date-time }
-    ProblemCheckRun:
-      type: object
-      required: [id, problem_id, status, summary, findings, created_at, updated_at]
-      properties:
-        id: { type: integer, format: int64 }
         problem_id: { type: integer, format: int64 }
-        statement_id:
-          type: integer
-          format: int64
-          nullable: true
-        testcase_set_id:
-          type: integer
-          format: int64
-          nullable: true
-        requested_by:
-          type: integer
-          format: int64
-          nullable: true
-        status: { $ref: "#/components/schemas/ProblemCheckStatus" }
+        testcase_set_id: { type: integer, format: int64, description: Omitted when there is no current package. }
         summary: { $ref: "#/components/schemas/ProblemCheckSummary" }
-        error_message:
-          type: string
-          nullable: true
         findings:
           type: array
-          items: { $ref: "#/components/schemas/ProblemCheckFinding" }
-        started_at: { type: string, format: date-time, nullable: true }
-        finished_at: { type: string, format: date-time, nullable: true }
-        created_at: { type: string, format: date-time }
-        updated_at: { type: string, format: date-time }
+          items: { $ref: "#/components/schemas/TestcaseArchiveFinding" }
     ProblemAuthoringBlocker:
       type: object
       required: [code, message, step]
       properties:
         code: { type: string }
         message: { type: string }
-        step: { type: string, enum: [create, statement, testcase, check, review] }
+        step: { type: string, enum: [create, statement, testcase] }
     ProblemAuthoringStep:
       type: object
       required: [key, status]
       properties:
-        key: { type: string, enum: [create, statement, testcase, check, review] }
+        key: { type: string, enum: [create, statement, testcase, review] }
         status: { type: string, enum: [done, todo] }
     ProblemAuthoringFlow:
       type: object
       required: [current_step, remaining, steps]
       properties:
-        current_step: { type: string }
-        remaining: { type: integer, minimum: 0 }
+        current_step:
+          type: string
+          enum: [create, statement, testcase, review, ""]
+          description: First incomplete step or an empty string if all steps are done.
+        remaining: { type: integer, minimum: 0, maximum: 4 }
         steps:
           type: array
+          minItems: 4
+          maxItems: 4
           items: { $ref: "#/components/schemas/ProblemAuthoringStep" }
     ProblemAuthoringState:
       type: object
-      required: [problem, flow, publishable, blockers]
+      required: [problem, statement, testcase_set, flow, publishable, blockers]
       properties:
         problem: { $ref: "#/components/schemas/ProblemResponse" }
         statement:
-          type: object
-          allOf: [{ $ref: "#/components/schemas/ProblemStatementResponse" }]
-          nullable: true
+          oneOf:
+            - $ref: "#/components/schemas/ProblemStatementResponse"
+            - $ref: "#/components/schemas/NullValue"
         testcase_set:
-          type: object
-          allOf: [{ $ref: "#/components/schemas/TestcaseSetResponse" }]
-          nullable: true
-        latest_check:
-          type: object
-          allOf: [{ $ref: "#/components/schemas/ProblemCheckRun" }]
-          nullable: true
+          oneOf:
+            - $ref: "#/components/schemas/TestcaseSetResponse"
+            - $ref: "#/components/schemas/NullValue"
         flow: { $ref: "#/components/schemas/ProblemAuthoringFlow" }
-        publishable: { type: boolean }
+        publishable:
+          type: boolean
+          description: True when structural requirements are met. Approval separately verifies the archive.
         blockers:
           type: array
           items: { $ref: "#/components/schemas/ProblemAuthoringBlocker" }
@@ -2007,10 +2025,18 @@ components:
       type: object
       required: [decision]
       properties:
-        decision:
+        decision: { type: string, enum: [approve, request_changes] }
+        comment:
           type: string
-          enum: [approve, request_changes]
-        comment: { type: string }
+          maxLength: 1000
+          description: Trimmed before validation. Required and nonblank for request_changes.
+      oneOf:
+        - properties:
+            decision: { type: string, enum: [approve] }
+        - required: [comment]
+          properties:
+            decision: { type: string, enum: [request_changes] }
+            comment: { type: string, pattern: '\S' }
     ProblemReviewEvent:
       type: object
       required: [id, problem_id, actor_user_id, from_status, to_status, decision, created_at]
@@ -2023,7 +2049,7 @@ components:
         decision:
           type: string
           enum: [submit, approve, request_changes]
-        comment: { type: string }
+        comment: { type: string, maxLength: 1000 }
         created_at: { type: string, format: date-time }
     ProblemReviewQueue:
       allOf:
@@ -2037,14 +2063,26 @@ components:
       required: [items]
       properties:
         items: { type: array, items: { $ref: "#/components/schemas/ProblemReviewEvent" } }
+    SourceCode:
+      type: string
+      minLength: 1
+      pattern: '^[^\x00]*$'
+      maxLength: 1048576
+      description: UTF-8 source text without NUL. The decoded text is limited to 1 MiB measured in bytes.
     SubmissionCreateRequest:
       type: object
       required: [problem_id, language_id, source_code]
       properties:
-        problem_id: { type: integer, format: int64 }
+        problem_id: { type: integer, format: int64, minimum: 1 }
+        language_id: { type: integer, format: int64, minimum: 1 }
+        source_code: { $ref: "#/components/schemas/SourceCode" }
+        contest_id: { type: integer, format: int64, minimum: 1, nullable: true }
+    SubmissionSource:
+      type: object
+      required: [source_code, language_id]
+      properties:
+        source_code: { $ref: "#/components/schemas/SourceCode" }
         language_id: { type: integer, format: int64 }
-        source_code: { type: string }
-        contest_id: { type: integer, format: int64, nullable: true }
     RejudgeBatchStatus:
       type: string
       enum: [queued, running, completed, failed, canceled]
@@ -2055,48 +2093,55 @@ components:
       type: object
       required: [reason]
       properties:
-        problem_id: { type: integer, format: int64, nullable: true }
-        contest_id: { type: integer, format: int64, nullable: true }
-        reason: { type: string, minLength: 1, maxLength: 500 }
-      description: Exactly one of problem_id and contest_id is required.
+        problem_id: { type: integer, format: int64, minimum: 1, nullable: true }
+        contest_id: { type: integer, format: int64, minimum: 1, nullable: true }
+        reason: { type: string, minLength: 1, maxLength: 500, pattern: '\S' }
+      description: Supply exactly one positive target ID.
+      oneOf:
+        - required: [problem_id]
+          properties:
+            problem_id: { type: integer }
+        - required: [contest_id]
+          properties:
+            contest_id: { type: integer }
     RejudgeBatchCancelRequest:
       type: object
       required: [reason]
       properties:
-        reason: { type: string, minLength: 1, maxLength: 500 }
+        reason: { type: string, minLength: 1, maxLength: 500, pattern: '\S' }
     RejudgeBatch:
       type: object
-      required: [id, requested_by, status, reason, total_count, completed_count, failed_count, canceled_count, created_at, updated_at]
+      required: [id, requested_by_user_id, request_reason, requested_at, status, total_count, completed_count, failed_count, canceled_count]
+      oneOf:
+        - required: [problem_id]
+        - required: [contest_id]
       properties:
         id: { type: integer, format: int64 }
-        problem_id: { type: integer, format: int64, nullable: true }
-        contest_id: { type: integer, format: int64, nullable: true }
-        requested_by: { type: integer, format: int64 }
+        problem_id: { type: integer, format: int64 }
+        contest_id: { type: integer, format: int64 }
+        requested_by_user_id: { type: integer, format: int64 }
+        request_reason: { type: string }
+        requested_at: { type: string, format: date-time }
+        canceled_by_user_id: { type: integer, format: int64 }
+        cancel_reason: { type: string }
+        canceled_at: { type: string, format: date-time }
         status: { $ref: "#/components/schemas/RejudgeBatchStatus" }
-        reason: { type: string }
-        total_count: { type: integer }
-        completed_count: { type: integer }
-        failed_count: { type: integer }
-        canceled_count: { type: integer }
-        error_message: { type: string, nullable: true }
-        started_at: { type: string, format: date-time, nullable: true }
-        finished_at: { type: string, format: date-time, nullable: true }
-        created_at: { type: string, format: date-time }
-        updated_at: { type: string, format: date-time }
+        total_count: { type: integer, minimum: 1 }
+        completed_count: { type: integer, minimum: 0 }
+        failed_count: { type: integer, minimum: 0 }
+        canceled_count: { type: integer, minimum: 0 }
+        finished_at: { type: string, format: date-time, description: Present once all attempts have finished. }
     RejudgeBatchItem:
       type: object
-      required: [id, batch_id, submission_id, task_id, status, created_at, updated_at]
+      required: [attempt_id, batch_id, submission_id, status, created_at, updated_at]
       properties:
-        id: { type: integer, format: int64 }
+        attempt_id: { type: integer, format: int64 }
         batch_id: { type: integer, format: int64 }
         submission_id: { type: integer, format: int64 }
-        task_id: { type: integer, format: int64 }
-        attempt_id: { type: integer, format: int64, nullable: true }
         status: { $ref: "#/components/schemas/RejudgeItemStatus" }
-        error_message: { type: string, nullable: true }
-        started_at: { type: string, format: date-time, nullable: true }
-        finished_at: { type: string, format: date-time, nullable: true }
         created_at: { type: string, format: date-time }
+        dispatched_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     RejudgeBatchDetail:
       type: object
@@ -2117,79 +2162,67 @@ components:
               items: { $ref: "#/components/schemas/RejudgeBatch" }
     SubmissionResponse:
       type: object
-      required: [id, user_id, problem_id, language_id, status, score, submitted_at, updated_at]
+      required: [id, user_id, problem_id, language_id, status, submitted_at, updated_at]
       properties:
         id: { type: integer, format: int64 }
         user_id: { type: integer, format: int64 }
         problem_id: { type: integer, format: int64 }
-        contest_id: { type: integer, format: int64, nullable: true }
+        contest_id: { type: integer, format: int64 }
         language_id: { type: integer, format: int64 }
-        status: { $ref: "#/components/schemas/JudgeStatus" }
-        score: { type: integer }
-        time_ms: { type: integer, nullable: true }
-        memory_kb: { type: integer, nullable: true }
-        error_message: { type: string, nullable: true }
+        status: { $ref: "#/components/schemas/SubmissionStatus" }
+        time_ms: { type: integer, minimum: 0 }
+        memory_kb: { type: integer, minimum: 0 }
+        error_message: { type: string, description: Generic message for a system error. }
         submitted_at: { type: string, format: date-time }
-        judged_at: { type: string, format: date-time, nullable: true }
+        judged_at: { type: string, format: date-time, description: When the effective verdict was recorded. }
         updated_at: { type: string, format: date-time }
         visibility:
           type: string
           enum: [visible, frozen]
-          description: Result visibility projection for the requesting actor.
-        result:
-          allOf: [{ $ref: "#/components/schemas/SubmissionResultSummary" }]
+          description: Frozen reads report status frozen and omit judged_at, resource usage, result, cases and diagnostics.
+        result: { $ref: "#/components/schemas/SubmissionResultSummary" }
         cases:
           type: array
+          description: Only included on detail reads when the effective verdict has visible cases.
           items: { $ref: "#/components/schemas/SubmissionCaseSummary" }
-        admin_diagnostics:
-          allOf: [{ $ref: "#/components/schemas/SubmissionAdminDiagnostics" }]
+        admin_diagnostics: { $ref: "#/components/schemas/SubmissionAdminDiagnostics" }
     SubmissionResultSummary:
       type: object
-      required: [attempt_id, status, score, updated_at]
+      description: |
+        The last effective verdict remains available during a rejudge and after a
+        failed or canceled attempt. A completed verdict replaces it. Frozen reads
+        omit this field.
+      required: [attempt_id, status, updated_at]
       properties:
         attempt_id: { type: integer, format: int64 }
-        status: { $ref: "#/components/schemas/JudgeStatus" }
-        score: { type: integer }
-        time_ms: { type: integer, nullable: true }
-        memory_kb: { type: integer, nullable: true }
-        first_failed_case_index: { type: integer, nullable: true }
-        first_failed_group: { type: string, nullable: true }
-        error_class: { type: string, nullable: true }
-        safe_summary:
-          type: object
-          additionalProperties: true
-          nullable: true
+        status: { $ref: "#/components/schemas/SubmissionVerdict" }
+        time_ms: { type: integer, minimum: 0, description: Maximum case time. }
+        memory_kb: { type: integer, minimum: 0, description: Maximum case memory. }
+        first_failed_case_index: { type: integer, minimum: 1 }
+        compile_output: { type: string }
         updated_at: { type: string, format: date-time }
     SubmissionCaseSummary:
       type: object
-      required: [case_index, status, score]
+      required: [case_index, status, time_ms]
       properties:
-        case_index: { type: integer }
-        group_name: { type: string, nullable: true }
-        status: { $ref: "#/components/schemas/JudgeStatus" }
-        score: { type: integer }
-        time_ms: { type: integer, nullable: true }
-        memory_kb: { type: integer, nullable: true }
-        checker_message: { type: string, nullable: true }
-        output_diff_summary: { type: string, nullable: true }
+        case_index: { type: integer, minimum: 1 }
+        status: { type: string, enum: [accepted, wrong_answer, runtime_error, time_limit, memory_limit, output_limit] }
+        time_ms: { type: integer, minimum: 0 }
+        memory_kb: { type: integer, minimum: 0 }
+        checker_message: { type: string, description: Generated from the case verdict. }
     SubmissionAdminDiagnostics:
       type: object
-      required: [attempt_id, attempt_no, protocol_version, judge_core_version, judge_engine]
+      description: Latest attempt for authorized readers. May differ from the attempt in result.
+      required: [attempt_id, status]
       properties:
         attempt_id: { type: integer, format: int64 }
-        attempt_no: { type: integer }
-        protocol_version: { type: string }
-        judge_core_version: { type: string }
-        judge_engine: { type: string }
-        judge_agent_id: { type: string, nullable: true }
-        language_runtime: { type: string, nullable: true }
-        sandbox_backend: { type: string, nullable: true }
-        sandbox_profile: { type: string, nullable: true }
-        trace_id: { type: string, nullable: true }
-        compile_output_summary: { type: string, nullable: true }
-        stderr_summary: { type: string, nullable: true }
-        error_class: { type: string, nullable: true }
-        error_message: { type: string, nullable: true }
+        status: { $ref: "#/components/schemas/JudgeStatus" }
+        trace_id: { type: string, maxLength: 64 }
+        language_runtime: { type: string, maxLength: 128 }
+        compile_output: { type: string }
+        error_message: { type: string, maxLength: 500 }
+        dispatched_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
     RunCreateRequest:
       type: object
       required: [language_id, source_code]
@@ -2197,130 +2230,139 @@ components:
         problem_id:
           type: integer
           format: int64
+          minimum: 1
           nullable: true
-          description: |
-            Optional. Omit for a playground run: the source is compiled and
-            executed with the supplied stdin, and no problem is validated.
-            Supply it to attribute the run to a problem, which requires that
-            problem to be ready for judging.
-        language_id: { type: integer, format: int64 }
-        source_code: { type: string }
+          description: Omit for a playground run. A supplied ID must identify a readable practice problem ready for judging.
+        language_id: { type: integer, format: int64, minimum: 1 }
+        source_code: { $ref: "#/components/schemas/SourceCode" }
         stdin:
           type: string
-          maxLength: 65536
-          description: |
-            Input passed to the program on stdin. Bounded by
-            `SOJ_JUDGE_RUN_STDIN_MAX_BYTES`; larger input is rejected with
-            `422 run.stdin_too_large`.
+          description: Standard input. The default limit is 64 KiB. Larger inputs return 422 run.stdin_too_large.
     RunResponse:
       type: object
+      description: Temporary result. Completed runs expire after 10 minutes by default. Standard output and standard error share a 1 MiB limit.
       required: [id, user_id, problem_id, language_id, status, created_at, updated_at]
       properties:
-        id: { type: integer, format: int64 }
+        id: { type: integer, format: int64, minimum: 1, maximum: 9007199254740991 }
         user_id: { type: integer, format: int64 }
         problem_id:
           type: integer
           format: int64
           nullable: true
-          description: Null when the run is not attached to a problem.
+          description: Null for a playground run.
         language_id: { type: integer, format: int64 }
         status: { $ref: "#/components/schemas/JudgeStatus" }
-        stdout: { type: string, nullable: true }
-        stderr: { type: string, nullable: true }
-        compile_output: { type: string, nullable: true }
-        time_ms: { type: integer, nullable: true }
-        memory_kb: { type: integer, nullable: true }
-        error_message: { type: string, nullable: true }
+        stdout: { type: string }
+        stderr: { type: string }
+        compile_output: { type: string, description: Up to 4096 bytes. }
+        time_ms: { type: integer, minimum: 0 }
+        memory_kb: { type: integer, minimum: 0 }
+        error_message: { type: string, description: Up to 500 bytes. }
         created_at: { type: string, format: date-time }
-        finished_at: { type: string, format: date-time, nullable: true }
+        finished_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     ContestProblemInput:
+      description: |
+        Use a published public problem. Newly linking a published contest-only
+        problem requires ownership of the problem or problem.manage_all.
+        Existing linked contest problems can be relabeled and reordered.
       type: object
-      required: [problem_id, alias]
+      required: [problem_id, label]
       properties:
-        problem_id: { type: integer, format: int64 }
-        alias: { type: string }
+        problem_id: { type: integer, format: int64, minimum: 1 }
+        label: { type: string, minLength: 1, maxLength: 16 }
     ContestProblem:
       type: object
-      required: [problem_id, alias, sort_order]
+      required: [contest_id, problem_id, label, display_order]
       properties:
+        contest_id: { type: integer, format: int64 }
         problem_id: { type: integer, format: int64 }
-        alias: { type: string }
-        sort_order: { type: integer }
-        title:
-          type: string
-          description: Problem title enriched from the linked problem when available.
+        label: { type: string }
+        display_order: { type: integer, minimum: 1, description: One-based position in the submitted array. }
+        title: { type: string, description: Linked problem title when available. }
     ContestCreateRequest:
       type: object
-      required: [title, visibility, start_at, end_at, freeze_at, problems]
+      description: Start must precede end. Freeze time must fall within the interval including either endpoint. Labels and problem IDs must each be unique.
+      required: [title, visibility, start_at, end_at, freeze_at]
       properties:
-        title: { type: string }
+        title: { type: string, minLength: 1, maxLength: 255 }
         description: { type: string }
         visibility: { $ref: "#/components/schemas/ContestVisibility" }
+        status:
+          allOf: [{ $ref: "#/components/schemas/ContestWriteStatus" }]
+          default: draft
         start_at: { type: string, format: date-time }
         end_at: { type: string, format: date-time }
         freeze_at: { type: string, format: date-time }
-        invite_code: { type: string, description: Required when visibility is private. }
+        invite_code: { type: string, writeOnly: true, description: Required for a private contest. }
         problems:
           type: array
           items: { $ref: "#/components/schemas/ContestProblemInput" }
+      oneOf:
+        - properties:
+            visibility: { type: string, enum: [public] }
+        - required: [invite_code]
+          properties:
+            visibility: { type: string, enum: [private] }
+            invite_code: { type: string, pattern: '\S' }
     ContestUpdateRequest:
       type: object
       properties:
-        title: { type: string }
+        title: { type: string, minLength: 1, maxLength: 255 }
         description: { type: string }
         visibility: { $ref: "#/components/schemas/ContestVisibility" }
+        status: { $ref: "#/components/schemas/ContestWriteStatus" }
         start_at: { type: string, format: date-time }
         end_at: { type: string, format: date-time }
         freeze_at: { type: string, format: date-time }
-        invite_code: { type: string, description: Required when changing visibility to private without an existing invite code. }
+        invite_code: { type: string, writeOnly: true, description: Required when switching from public to private. }
         problems:
           type: array
+          description: Replaces the full ordered problem list.
           items: { $ref: "#/components/schemas/ContestProblemInput" }
-        status: { $ref: "#/components/schemas/ContestStatus" }
     ContestResponse:
       type: object
-      required: [id, owner_user_id, title, visibility, status, scoring_mode, registered, current_user_roles, start_at, end_at, freeze_at, problems, created_at, updated_at]
+      required: [id, owner_user_id, title, visibility, status, registered, current_user_roles, current_user_permissions, start_at, end_at, freeze_at, created_at, updated_at]
       properties:
         id: { type: integer, format: int64 }
         owner_user_id: { type: integer, format: int64 }
         title: { type: string }
-        description: { type: string, nullable: true }
+        description: { type: string }
         visibility: { $ref: "#/components/schemas/ContestVisibility" }
         status: { $ref: "#/components/schemas/ContestStatus" }
-        scoring_mode: { $ref: "#/components/schemas/ContestScoringMode" }
-        registered:
-          type: boolean
-          description: Whether the current authenticated user has an active registration for this contest. Anonymous users receive false.
+        registered: { type: boolean, description: Whether the caller is a participant. }
         current_user_roles:
           type: array
-          description: Contest-scoped roles held by the current authenticated user. Always present, empty for anonymous users.
-          items: { $ref: "#/components/schemas/ContestRole" }
+          uniqueItems: true
+          description: Sorted role codes assigned to the caller in this contest. Empty for a caller with no assignments.
+          items: { $ref: "#/components/schemas/RoleCode" }
+        current_user_permissions:
+          type: array
+          uniqueItems: true
+          description: Sorted permission codes from those assignments only. Ownership and global grants are excluded.
+          items: { type: string }
         start_at: { type: string, format: date-time }
         end_at: { type: string, format: date-time }
         freeze_at: { type: string, format: date-time }
         problems:
           type: array
+          description: Omitted when the contest has no problems.
           items: { $ref: "#/components/schemas/ContestProblem" }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     ContestRegistrationRequest:
       type: object
-      required: [display_name, email]
+      required: [display_name]
       properties:
-        display_name: { type: string }
-        email: { type: string, format: email }
-        invite_code: { type: string }
+        display_name: { type: string, minLength: 1, maxLength: 64 }
+        invite_code: { type: string, writeOnly: true, description: Required for private contests. }
     ContestRegistrationResponse:
       type: object
-      required: [id, contest_id, user_id, display_name, email, status, registered_at]
+      required: [contest_id, user_id, display_name, registered_at]
       properties:
-        id: { type: integer, format: int64 }
         contest_id: { type: integer, format: int64 }
         user_id: { type: integer, format: int64 }
         display_name: { type: string }
-        email: { type: string, format: email }
-        status: { type: string, enum: [active, canceled] }
         registered_at: { type: string, format: date-time }
     ScoreboardResponse:
       type: object
@@ -2340,70 +2382,85 @@ components:
           description: Opaque cursor for the next page. Omitted when no more rows remain.
     ScoreboardRow:
       type: object
-      required: [rank, user_id, display_name, accepted_count, penalty_minutes, cells]
+      required: [rank, user_id, display_name, solved_count, penalty_minutes, cells]
       properties:
         rank: { type: integer }
         user_id: { type: integer, format: int64 }
         display_name: { type: string }
-        accepted_count: { type: integer }
+        solved_count: { type: integer, minimum: 0 }
         penalty_minutes: { type: integer }
         cells:
           type: array
           items: { $ref: "#/components/schemas/ScoreboardCell" }
     ScoreboardCell:
       type: object
-      required: [problem_id, alias, status, attempts, penalty_minutes]
+      required: [problem_id, status, attempts, penalty_minutes]
       properties:
         problem_id: { type: integer, format: int64 }
-        alias: { type: string }
+        alias: { type: string, description: The contest problem label. }
         status: { $ref: "#/components/schemas/ScoreboardCellStatus" }
         attempts: { type: integer }
         penalty_minutes: { type: integer }
-        accepted_at: { type: string, format: date-time, nullable: true }
-        last_submission_id: { type: integer, format: int64, nullable: true }
-        frozen_attempts: { type: integer, nullable: true }
+        accepted_at: { type: string, format: date-time }
+        last_submission_id: { type: integer, format: int64 }
+        frozen_attempts: { type: integer, minimum: 1, description: Hidden attempts for this cell on the frozen page. }
     ProblemStatsResponse:
       type: object
-      required: [problem_id, total_submissions, accepted_submissions, status_counts]
+      required: [problem_id, total_submissions, accepted_submissions, status_counts, acceptance_rate]
       properties:
         problem_id: { type: integer, format: int64 }
-        total_submissions: { type: integer, format: int64 }
-        accepted_submissions: { type: integer, format: int64 }
+        total_submissions: { type: integer, format: int64, minimum: 0 }
+        accepted_submissions: { type: integer, format: int64, minimum: 0 }
         status_counts:
           type: object
-          additionalProperties: { type: integer, format: int64 }
+          description: Counts by effective verdict or latest execution state when there is no verdict.
+          additionalProperties: { type: integer, format: int64, minimum: 0 }
+        acceptance_rate: { type: number, format: double, minimum: 0, maximum: 1, description: Zero when there are no submissions. }
+    SiteStatsResponse:
+      type: object
+      required: [problems, submissions, languages]
+      properties:
+        problems: { type: integer, format: int64, minimum: 0 }
+        submissions: { type: integer, format: int64, minimum: 0 }
+        languages: { type: integer, format: int64, minimum: 0 }
     LanguageResponse:
       type: object
-      required: [id, engine, engine_language_id, name, default_time_limit_ms, default_memory_limit_kb, enabled]
+      required: [id, slug, name, enabled, time_limit_ms, memory_limit_kb]
       properties:
         id: { type: integer, format: int64 }
-        engine:
-          type: string
-          description: Judge engine namespace. `soj-agent` identifies language profiles owned by the SOJ judge-agent protocol.
-          example: soj-agent
-        engine_language_id: { type: string }
+        slug: { type: string, pattern: "^[a-z0-9][a-z0-9_-]{0,31}$" }
         name: { type: string }
-        default_time_limit_ms: { type: integer }
-        default_memory_limit_kb: { type: integer }
         enabled: { type: boolean }
+        time_limit_ms: { type: integer, minimum: 1 }
+        memory_limit_kb: { type: integer, minimum: 1 }
     LanguageUpdateRequest:
       type: object
+      anyOf:
+        - required: [enabled]
+        - required: [time_limit_ms]
+        - required: [memory_limit_kb]
       properties:
         enabled: { type: boolean }
-        default_time_limit_ms: { type: integer, minimum: 1 }
-        default_memory_limit_kb: { type: integer, minimum: 1 }
+        time_limit_ms: { type: integer, format: int32, minimum: 1 }
+        memory_limit_kb: { type: integer, format: int32, minimum: 1 }
+    AvailableGlobalRoles:
+      type: array
+      description: Global role codes and display names in code order for callers with role.grant. Otherwise empty.
+      items: { $ref: "#/components/schemas/AvailableRole" }
     UserPage:
       allOf:
         - $ref: "#/components/schemas/PageMeta"
         - type: object
-          required: [items]
+          required: [items, available_roles]
           properties:
             items: { type: array, items: { $ref: "#/components/schemas/UserResponse" } }
+            available_roles: { $ref: "#/components/schemas/AvailableGlobalRoles" }
     UserCursorPage:
       type: object
-      required: [items]
+      required: [items, available_roles]
       properties:
         items: { type: array, items: { $ref: "#/components/schemas/UserResponse" } }
+        available_roles: { $ref: "#/components/schemas/AvailableGlobalRoles" }
         next_cursor:
           type: string
           description: Opaque cursor for the next page. Omitted when no more items remain.
@@ -2465,6 +2522,12 @@ components:
     UserEnvelope:
       allOf: [{ $ref: "#/components/schemas/Envelope" }]
       properties: { data: { $ref: "#/components/schemas/UserResponse" } }
+    PermissionMatrixEnvelope:
+      allOf: [{ $ref: "#/components/schemas/Envelope" }]
+      properties: { data: { $ref: "#/components/schemas/PermissionMatrix" } }
+    RolePermissionEnvelope:
+      allOf: [{ $ref: "#/components/schemas/Envelope" }]
+      properties: { data: { $ref: "#/components/schemas/RolePermission" } }
     UserPageEnvelope:
       allOf: [{ $ref: "#/components/schemas/Envelope" }]
       properties: { data: { $ref: "#/components/schemas/UserPage" } }
@@ -2483,18 +2546,18 @@ components:
     ProblemStatementEnvelope:
       allOf: [{ $ref: "#/components/schemas/Envelope" }]
       properties: { data: { $ref: "#/components/schemas/ProblemStatementResponse" } }
-    TestcaseSetEnvelope:
-      allOf: [{ $ref: "#/components/schemas/Envelope" }]
-      properties: { data: { $ref: "#/components/schemas/TestcaseSetResponse" } }
     TestcaseSetUploadEnvelope:
       allOf: [{ $ref: "#/components/schemas/Envelope" }]
       properties: { data: { $ref: "#/components/schemas/TestcaseSetUploadResponse" } }
-    ProblemCheckRunEnvelope:
+    ProblemCheckResultEnvelope:
       allOf: [{ $ref: "#/components/schemas/Envelope" }]
-      properties: { data: { $ref: "#/components/schemas/ProblemCheckRun" } }
+      properties: { data: { $ref: "#/components/schemas/ProblemCheckResult" } }
     ProblemAuthoringStateEnvelope:
       allOf: [{ $ref: "#/components/schemas/Envelope" }]
       properties: { data: { $ref: "#/components/schemas/ProblemAuthoringState" } }
+    SiteStatsEnvelope:
+      allOf: [{ $ref: "#/components/schemas/Envelope" }]
+      properties: { data: { $ref: "#/components/schemas/SiteStatsResponse" } }
     ProblemStatsEnvelope:
       allOf: [{ $ref: "#/components/schemas/Envelope" }]
       properties: { data: { $ref: "#/components/schemas/ProblemStatsResponse" } }
@@ -2507,6 +2570,9 @@ components:
     SubmissionEnvelope:
       allOf: [{ $ref: "#/components/schemas/Envelope" }]
       properties: { data: { $ref: "#/components/schemas/SubmissionResponse" } }
+    SubmissionSourceEnvelope:
+      allOf: [{ $ref: "#/components/schemas/Envelope" }]
+      properties: { data: { $ref: "#/components/schemas/SubmissionSource" } }
     SubmissionPageEnvelope:
       allOf: [{ $ref: "#/components/schemas/Envelope" }]
       properties: { data: { $ref: "#/components/schemas/SubmissionPage" } }
@@ -2561,6 +2627,8 @@ components:
         - user.disabled
         - user.enabled
         - user.deleted
+        - user.restored
+        - user.updated
         - language.enabled
         - language.disabled
         - problem.archived
@@ -2576,16 +2644,24 @@ components:
     AuditEvent:
       x-owner: WP1 Data/API Contract
       type: object
-      required: [id, action, object_type, created_at]
+      required: [id, action, object_type, object_id, created_at]
       properties:
         id: { type: integer, format: int64 }
         actor_user_id: { type: integer, format: int64 }
         actor_username: { type: string }
         action: { $ref: "#/components/schemas/AuditAction" }
         object_type: { $ref: "#/components/schemas/AuditObjectType" }
-        object_id: { type: integer, format: int64 }
+        object_id: { type: integer, format: int64, minimum: 1 }
         reason: { type: string }
-        metadata: { type: object, additionalProperties: true }
+        metadata:
+          type: object
+          description: Permission updates include role and the added and removed arrays. Contest grants and revocations include a decimal user_id string.
+          properties:
+            role: { $ref: "#/components/schemas/RoleCode" }
+            user_id: { type: string, pattern: "^[1-9][0-9]*$" }
+            previous_status: { $ref: "#/components/schemas/ProblemStatus" }
+            added: { type: array, items: { type: string } }
+            removed: { type: array, items: { type: string } }
         created_at: { type: string, format: date-time }
     AuditEventPage:
       x-owner: WP1 Data/API Contract

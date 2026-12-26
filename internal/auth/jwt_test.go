@@ -3,37 +3,79 @@ package auth
 import (
 	"testing"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 func TestJWTManagerIssueAndParseAccessToken(t *testing.T) {
-	manager := NewJWTManager("test-secret", time.Hour)
-	actor := Actor{UserID: 42, Roles: []Role{RoleAdmin, RoleReviewer}, DeviceID: "device-1"}
-
-	token, err := manager.IssueAccessToken(actor)
+	manager := NewJWTManager(t.Name(), time.Hour)
+	actor := Actor{UserID: 42, Roles: []Role{"admin", "reviewer"}, Permissions: []Permission{"audit.read"}, RequestID: "request"}
+	raw, err := manager.IssueAccessToken(actor)
 	if err != nil {
-		t.Fatalf("IssueAccessToken() error = %v", err)
+		t.Fatalf("IssueAccessToken: %v", err)
 	}
-
-	parsed, err := manager.ParseAccessToken(token)
+	parsed, err := manager.ParseAccessToken(raw)
 	if err != nil {
-		t.Fatalf("ParseAccessToken() error = %v", err)
+		t.Fatalf("ParseAccessToken: %v", err)
 	}
-	if parsed.UserID != actor.UserID || parsed.DeviceID != actor.DeviceID {
-		t.Fatalf("parsed identity = %+v, want user_id=%d device_id=%q", parsed, actor.UserID, actor.DeviceID)
+	if parsed.UserID != actor.UserID || len(parsed.Roles) != 0 || len(parsed.Permissions) != 0 || parsed.RequestID != "" {
+		t.Fatalf("unexpected parsed identity: %+v", parsed)
 	}
-	if parsed.Role != "" || len(parsed.Roles) != 0 {
-		t.Fatalf("parsed token unexpectedly contains roles: %+v", parsed)
+	claims := jwt.MapClaims{}
+	_, err = jwt.ParseWithClaims(raw, claims, func(*jwt.Token) (any, error) { return manager.secret, nil }, jwt.WithValidMethods([]string{"HS256"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuedAt, err := claims.GetIssuedAt()
+	if err != nil || issuedAt == nil {
+		t.Fatal("missing issue time")
+	}
+	expiresAt, err := claims.GetExpirationTime()
+	if err != nil || expiresAt == nil || expiresAt.Sub(issuedAt.Time) != time.Hour || manager.ExpiresIn() != 3600 {
+		t.Fatal("unexpected expiry")
+	}
+	if len(claims) != 3 || claims["user_id"] != float64(actor.UserID) {
+		t.Fatal("access token must contain only user_id, iat and exp")
+	}
+	if _, err := NewJWTManager(t.Name()+"-other", time.Hour).ParseAccessToken(raw); err == nil {
+		t.Fatal("accepted token signed with another key")
 	}
 }
 
-func TestJWTManagerRejectsExpiredToken(t *testing.T) {
-	manager := NewJWTManager("test-secret", -time.Second)
-	token, err := manager.IssueAccessToken(Actor{UserID: 42, Role: RoleUser, DeviceID: "device-1"})
-	if err != nil {
-		t.Fatalf("IssueAccessToken() error = %v", err)
+func TestJWTManagerRejectsInvalidTokens(t *testing.T) {
+	manager := NewJWTManager(t.Name(), time.Minute)
+	now := time.Now().Unix()
+	for _, tc := range []struct {
+		name   string
+		method jwt.SigningMethod
+		claims jwt.MapClaims
+	}{
+		{"expired", jwt.SigningMethodHS256, jwt.MapClaims{"user_id": 1, "iat": now - 60, "exp": now - 1}},
+		{"no expiry", jwt.SigningMethodHS256, jwt.MapClaims{"user_id": 1, "iat": now}},
+		{"no issue time", jwt.SigningMethodHS256, jwt.MapClaims{"user_id": 1, "exp": now + 60}},
+		{"future issue time", jwt.SigningMethodHS256, jwt.MapClaims{"user_id": 1, "iat": now + 30, "exp": now + 60}},
+		{"nonpositive id", jwt.SigningMethodHS256, jwt.MapClaims{"user_id": 0, "iat": now, "exp": now + 60}},
+		{"wrong algorithm", jwt.SigningMethodHS384, jwt.MapClaims{"user_id": 1, "iat": now, "exp": now + 60}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := jwt.NewWithClaims(tc.method, tc.claims).SignedString(manager.secret)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.ParseAccessToken(raw); err == nil {
+				t.Fatal("invalid token accepted")
+			}
+		})
 	}
+}
 
-	if _, err := manager.ParseAccessToken(token); err == nil {
-		t.Fatal("ParseAccessToken(expired) error = nil, want error")
+func TestJWTManagerRejectsInvalidInputs(t *testing.T) {
+	for _, manager := range []*JWTManager{nil, NewJWTManager("", time.Minute), NewJWTManager(t.Name(), 0)} {
+		if _, err := manager.IssueAccessToken(Actor{UserID: 1}); err == nil {
+			t.Fatal("issued token with invalid configuration")
+		}
+	}
+	if _, err := NewJWTManager(t.Name(), time.Minute).IssueAccessToken(Actor{}); err == nil {
+		t.Fatal("issued token to anonymous actor")
 	}
 }

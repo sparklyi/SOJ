@@ -19,6 +19,7 @@ func (m *Module) RegisterRoutes(group *gin.RouterGroup) {
 	contests.PATCH("/:id", m.handler.updateContest)
 	contests.DELETE("/:id", m.handler.deleteContest)
 	contests.POST("/:id/registrations", m.handler.register)
+	contests.DELETE("/:id/registrations", m.handler.cancelRegistration)
 	contests.GET("/:id/scoreboard", m.handler.scoreboard)
 	contests.GET("/:id/roles", m.handler.listRoles)
 	contests.POST("/:id/roles", m.handler.grantRole)

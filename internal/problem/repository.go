@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"sort"
+	"fmt"
+	"slices"
 	"strings"
-	"time"
 
 	"SOJ/internal/apperror"
 	"SOJ/internal/audit"
@@ -14,62 +14,9 @@ import (
 	"SOJ/internal/postgres/db"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-type CreateProblemCheckRunInput struct {
-	ProblemID     int64
-	StatementID   int64
-	TestcaseSetID int64
-	RequestedBy   int64
-	Status        string
-	Summary       json.RawMessage
-}
-
-type CompleteProblemCheckRunInput struct {
-	ID         int64
-	Summary    json.RawMessage
-	FinishedAt time.Time
-}
-
-type CreateProblemCheckFindingInput struct {
-	RunID       int64
-	Severity    string
-	Code        string
-	Message     string
-	CaseIndex   int32
-	TestcaseKey string
-	Details     json.RawMessage
-}
-
-type ProblemCheckRunRecord struct {
-	ID            int64           `json:"id"`
-	ProblemID     int64           `json:"problem_id"`
-	StatementID   int64           `json:"statement_id,omitempty"`
-	TestcaseSetID int64           `json:"testcase_set_id,omitempty"`
-	RequestedBy   int64           `json:"requested_by,omitempty"`
-	Status        string          `json:"status"`
-	Summary       json.RawMessage `json:"summary"`
-	ErrorMessage  string          `json:"error_message,omitempty"`
-	StartedAt     time.Time       `json:"started_at,omitempty"`
-	FinishedAt    time.Time       `json:"finished_at,omitempty"`
-	CreatedAt     time.Time       `json:"created_at,omitempty"`
-	UpdatedAt     time.Time       `json:"updated_at,omitempty"`
-}
-
-type ProblemCheckFindingRecord struct {
-	ID          int64           `json:"id"`
-	RunID       int64           `json:"run_id"`
-	Severity    string          `json:"severity"`
-	Code        string          `json:"code"`
-	Message     string          `json:"message"`
-	CaseIndex   int32           `json:"case_index,omitempty"`
-	TestcaseKey string          `json:"testcase_key,omitempty"`
-	Details     json.RawMessage `json:"details"`
-	CreatedAt   time.Time       `json:"created_at,omitempty"`
-}
 
 type PostgresRepository struct {
 	pool    *pgxpool.Pool
@@ -80,6 +27,11 @@ func NewPostgresRepository(pool *pgxpool.Pool) *PostgresRepository {
 	return &PostgresRepository{pool: pool, queries: db.New(pool)}
 }
 
+type txRepository struct {
+	tx      pgx.Tx
+	queries *db.Queries
+}
+
 func (r *PostgresRepository) withTx(ctx context.Context, fn func(*txRepository) error) error {
 	return postgres.WithPoolTx(ctx, r.pool, func(tx pgx.Tx) error {
 		return fn(&txRepository{tx: tx, queries: r.queries.WithTx(tx)})
@@ -87,956 +39,346 @@ func (r *PostgresRepository) withTx(ctx context.Context, fn func(*txRepository) 
 }
 
 func (r *PostgresRepository) WithProblemAuthoringTx(ctx context.Context, fn func(context.Context, problemAuthoringTx) error) error {
-	return r.withTx(ctx, func(tx *txRepository) error {
-		return fn(ctx, tx)
-	})
-}
-
-func (r *PostgresRepository) WithProblemCheckTx(ctx context.Context, fn func(context.Context, problemCheckTx) error) error {
-	return r.withTx(ctx, func(tx *txRepository) error {
-		return fn(ctx, tx)
-	})
+	return r.withTx(ctx, func(tx *txRepository) error { return fn(ctx, tx) })
 }
 
 func (r *PostgresRepository) WithProblemReviewTx(ctx context.Context, fn func(context.Context, problemReviewTx) error) error {
-	return r.withTx(ctx, func(tx *txRepository) error {
-		return fn(ctx, tx)
-	})
-}
-
-func (r *PostgresRepository) CreateProblem(ctx context.Context, ownerUserID int64, input CreateProblemInput) (ProblemRecord, error) {
-	p, err := r.queries.CreateProblem(ctx, db.CreateProblemParams{
-		OwnerUserID:   ownerUserID,
-		Title:         input.Title,
-		Slug:          input.Slug,
-		Difficulty:    input.Difficulty,
-		Visibility:    input.Visibility,
-		Status:        StatusDraft,
-		TimeLimitMs:   input.TimeLimitMS,
-		MemoryLimitKb: input.MemoryLimitKB,
-	})
-	return problemFromDB(p), mapDBErr(err)
-}
-
-func (r *PostgresRepository) GetProblem(ctx context.Context, id int64) (ProblemRecord, error) {
-	p, err := r.queries.GetProblemByID(ctx, id)
-	return problemFromGetRow(p), mapDBErr(err)
-}
-
-func (r *PostgresRepository) ListProblems(ctx context.Context, filter ListProblemsFilter) ([]ProblemRecord, error) {
-	rows, err := r.queries.ListProblems(ctx, db.ListProblemsParams{
-		Difficulty:   textArg(filter.Difficulty),
-		Status:       textArg(filter.Status),
-		Visibility:   textArg(filter.Visibility),
-		Tag:          textArg(filter.Tag),
-		Keyword:      textArg(filter.Keyword),
-		Owner:        textArg(filter.Owner),
-		OwnerUserID:  filter.OwnerUserID,
-		IncludeAll:   filter.IncludeAll,
-		ViewerUserID: filter.ViewerUserID,
-		Offset:       filter.Offset,
-		Limit:        filter.Limit,
-	})
-	if err != nil {
-		return nil, mapDBErr(err)
-	}
-	items := make([]ProblemRecord, 0, len(rows))
-	for _, row := range rows {
-		items = append(items, problemFromListRow(row))
-	}
-	return items, nil
-}
-
-func (r *PostgresRepository) ListProblemsByCursor(ctx context.Context, filter ListProblemsFilter) ([]ProblemRecord, error) {
-	return listProblemsByCursor(ctx, r.queries, filter)
-}
-
-func (r *PostgresRepository) CountProblems(ctx context.Context, filter ListProblemsFilter) (int64, error) {
-	count, err := r.queries.CountProblems(ctx, db.CountProblemsParams{
-		Difficulty:   textArg(filter.Difficulty),
-		Status:       textArg(filter.Status),
-		Visibility:   textArg(filter.Visibility),
-		Tag:          textArg(filter.Tag),
-		Keyword:      textArg(filter.Keyword),
-		Owner:        textArg(filter.Owner),
-		OwnerUserID:  filter.OwnerUserID,
-		IncludeAll:   filter.IncludeAll,
-		ViewerUserID: filter.ViewerUserID,
-	})
-	return count, mapDBErr(err)
-}
-
-func (r *PostgresRepository) UpdateProblem(ctx context.Context, id int64, input UpdateProblemInput) (ProblemRecord, error) {
-	return updateProblem(ctx, r.queries, id, input)
-}
-
-func (r *PostgresRepository) ArchiveProblem(ctx context.Context, id int64) (ProblemRecord, error) {
-	p, err := r.queries.ArchiveProblem(ctx, id)
-	return problemFromDB(p), mapDBErr(err)
-}
-
-func (r *PostgresRepository) RestoreProblem(ctx context.Context, id int64) (ProblemRecord, error) {
-	p, err := r.queries.RestoreProblem(ctx, id)
-	return problemFromDB(p), mapDBErr(err)
-}
-
-func (r *PostgresRepository) LockProblemForUpdate(ctx context.Context, id int64) (ProblemRecord, error) {
-	p, err := r.queries.LockProblemForUpdate(ctx, id)
-	return problemFromLockRow(p), mapDBErr(err)
-}
-
-func (r *PostgresRepository) NextProblemStatementVersion(ctx context.Context, problemID int64) (int32, error) {
-	version, err := r.queries.NextProblemStatementVersion(ctx, problemID)
-	return version, mapDBErr(err)
-}
-
-func (r *PostgresRepository) ClearCurrentProblemStatement(ctx context.Context, problemID int64) error {
-	return mapDBErr(r.queries.ClearCurrentProblemStatement(ctx, problemID))
-}
-
-func (r *PostgresRepository) CreateProblemStatement(ctx context.Context, problemID int64, version int32, input CreateStatementInput) (Statement, error) {
-	return createProblemStatement(ctx, r.queries, problemID, version, input)
-}
-
-func (r *PostgresRepository) GetCurrentProblemStatement(ctx context.Context, problemID int64) (Statement, error) {
-	statement, err := r.queries.GetCurrentProblemStatement(ctx, problemID)
-	return statementFromDB(statement), mapDBErr(err)
-}
-
-func (r *PostgresRepository) ReplaceProblemTags(ctx context.Context, problemID int64, tags []TagInput) ([]Tag, error) {
-	return replaceProblemTags(ctx, r.queries, problemID, tags)
-}
-
-func (r *PostgresRepository) ListProblemTags(ctx context.Context, problemID int64) ([]Tag, error) {
-	return listProblemTags(ctx, r.queries, problemID)
-}
-
-func (r *PostgresRepository) NextTestcaseSetVersion(ctx context.Context, problemID int64) (int32, error) {
-	version, err := r.queries.NextTestcaseSetVersion(ctx, problemID)
-	return version, mapDBErr(err)
-}
-
-func (r *PostgresRepository) ClearCurrentTestcaseSet(ctx context.Context, problemID int64) error {
-	return mapDBErr(r.queries.ClearCurrentTestcaseSet(ctx, problemID))
-}
-
-func (r *PostgresRepository) CreateTestcaseSet(ctx context.Context, problemID int64, version int32, storageKey, checksum string, sizeBytes int64, caseCount int32, createdBy int64) (TestcaseSetRecord, error) {
-	return createTestcaseSet(ctx, r.queries, problemID, version, storageKey, checksum, sizeBytes, caseCount, createdBy)
-}
-
-func (r *PostgresRepository) GetCurrentTestcaseSet(ctx context.Context, problemID int64) (TestcaseSetRecord, error) {
-	set, err := r.queries.GetCurrentTestcaseSet(ctx, problemID)
-	return testcaseSetFromDB(set), mapDBErr(err)
-}
-
-func (r *PostgresRepository) CreateProblemCheckRun(ctx context.Context, input CreateProblemCheckRunInput) (ProblemCheckRunRecord, error) {
-	return createProblemCheckRun(ctx, r.queries, input)
-}
-
-func (r *PostgresRepository) GetProblemCheckRun(ctx context.Context, id int64) (ProblemCheckRunRecord, error) {
-	run, err := r.queries.GetProblemCheckRunByID(ctx, id)
-	return problemCheckRunFromDB(run), mapDBErr(err)
-}
-
-func (r *PostgresRepository) GetLatestCompletedProblemCheckRun(ctx context.Context, problemID, statementID, testcaseSetID int64) (ProblemCheckRunRecord, error) {
-	run, err := r.queries.GetLatestCompletedProblemCheckRun(ctx, db.GetLatestCompletedProblemCheckRunParams{ProblemID: problemID, StatementID: int8Value(statementID), TestcaseSetID: int8Value(testcaseSetID)})
-	return problemCheckRunFromDB(run), mapDBErr(err)
-}
-
-func (r *PostgresRepository) CompleteProblemCheckRun(ctx context.Context, input CompleteProblemCheckRunInput) (ProblemCheckRunRecord, error) {
-	return completeProblemCheckRun(ctx, r.queries, input)
-}
-
-func (r *PostgresRepository) CreateProblemCheckFindings(ctx context.Context, inputs []CreateProblemCheckFindingInput) ([]ProblemCheckFindingRecord, error) {
-	return createProblemCheckFindings(ctx, r.queries, inputs)
-}
-
-func (r *PostgresRepository) ListProblemCheckFindings(ctx context.Context, runID int64) ([]ProblemCheckFindingRecord, error) {
-	return listProblemCheckFindings(ctx, r.queries, runID)
-}
-
-func (r *PostgresRepository) GetProblemStats(ctx context.Context, problemID int64) (ProblemStats, error) {
-	stats, err := r.queries.GetProblemStats(ctx, problemID)
-	return statsFromDB(stats), mapDBErr(err)
-}
-
-func (r *PostgresRepository) ListProblemSubmissionCounts(ctx context.Context, problemIDs []int64) (map[int64]ProblemSubmissionCounts, error) {
-	if len(problemIDs) == 0 {
-		return map[int64]ProblemSubmissionCounts{}, nil
-	}
-	rows, err := r.queries.ListProblemSubmissionCounts(ctx, problemIDs)
-	if err != nil {
-		return nil, mapDBErr(err)
-	}
-	counts := make(map[int64]ProblemSubmissionCounts, len(rows))
-	for _, row := range rows {
-		counts[row.ProblemID] = ProblemSubmissionCounts{
-			ProblemID:       row.ProblemID,
-			SubmissionCount: row.SubmissionCount,
-			AcceptedCount:   row.AcceptedCount,
-		}
-	}
-	return counts, nil
-}
-
-// ListProblemTagsByProblemIDs batches tag lookups for a page of problems.
-func (r *PostgresRepository) ListProblemTagsByProblemIDs(ctx context.Context, problemIDs []int64) (map[int64][]Tag, error) {
-	if len(problemIDs) == 0 {
-		return map[int64][]Tag{}, nil
-	}
-	rows, err := r.queries.ListProblemTagsByProblemIDs(ctx, problemIDs)
-	if err != nil {
-		return nil, mapDBErr(err)
-	}
-	grouped := make(map[int64][]Tag, len(problemIDs))
-	for _, row := range rows {
-		grouped[row.ProblemID] = append(grouped[row.ProblemID], Tag{ID: row.ID, Name: row.Name, Slug: row.Slug})
-	}
-	return grouped, nil
-}
-
-func (r *PostgresRepository) ListProblemsForReview(ctx context.Context, filter ProblemReviewQueueFilter) ([]ProblemRecord, int64, error) {
-	limit := filter.PageSize
-	if limit <= 0 {
-		limit = 20
-	}
-	page := filter.Page
-	if page <= 0 {
-		page = 1
-	}
-	offset := (page - 1) * limit
-	rows, err := r.queries.ListProblemsForReview(ctx, db.ListProblemsForReviewParams{Limit: limit, Offset: offset})
-	if err != nil {
-		return nil, 0, mapDBErr(err)
-	}
-	total, err := r.queries.CountProblemsForReview(ctx)
-	if err != nil {
-		return nil, 0, mapDBErr(err)
-	}
-	items := make([]ProblemRecord, 0, len(rows))
-	for _, row := range rows {
-		items = append(items, problemFromDB(row))
-	}
-	return items, total, nil
-}
-
-func (r *PostgresRepository) ListProblemReviewEvents(ctx context.Context, problemID int64) ([]ProblemReviewEvent, error) {
-	rows, err := r.queries.ListProblemReviewEvents(ctx, problemID)
-	if err != nil {
-		return nil, mapDBErr(err)
-	}
-	items := make([]ProblemReviewEvent, 0, len(rows))
-	for _, row := range rows {
-		items = append(items, problemReviewEventFromDB(row))
-	}
-	return items, nil
-}
-
-type txRepository struct {
-	tx      pgx.Tx
-	queries *db.Queries
+	return r.withTx(ctx, func(tx *txRepository) error { return fn(ctx, tx) })
 }
 
 func (r *txRepository) RecordAudit(ctx context.Context, event audit.Event) error {
 	return audit.Insert(ctx, r.tx, event)
 }
 
-func (r *txRepository) CreateProblem(ctx context.Context, ownerUserID int64, input CreateProblemInput) (ProblemRecord, error) {
-	p, err := r.queries.CreateProblem(ctx, db.CreateProblemParams{
-		OwnerUserID:   ownerUserID,
-		Title:         input.Title,
-		Slug:          input.Slug,
-		Difficulty:    input.Difficulty,
-		Visibility:    input.Visibility,
-		Status:        StatusDraft,
-		TimeLimitMs:   input.TimeLimitMS,
-		MemoryLimitKb: input.MemoryLimitKB,
-	})
-	return problemFromDB(p), mapDBErr(err)
+func (r *PostgresRepository) GetProblem(ctx context.Context, id int64) (ProblemRecord, error) {
+	return getProblem(ctx, r.queries, id)
 }
 
-func (r *txRepository) GetProblem(ctx context.Context, id int64) (ProblemRecord, error) {
-	p, err := r.queries.GetProblemByID(ctx, id)
-	return problemFromGetRow(p), mapDBErr(err)
-}
-
-func (r *txRepository) CreateProblemReviewEvent(ctx context.Context, event ProblemReviewEvent) (ProblemReviewEvent, error) {
-	created, err := r.queries.CreateProblemReviewEvent(ctx, db.CreateProblemReviewEventParams{
-		ProblemID:   event.ProblemID,
-		ActorUserID: event.ActorUserID,
-		FromStatus:  event.FromStatus,
-		ToStatus:    event.ToStatus,
-		Decision:    event.Decision,
-		Comment:     event.Comment,
-	})
-	return problemReviewEventFromDB(created), mapDBErr(err)
-}
-
-func (r *txRepository) ListProblems(ctx context.Context, filter ListProblemsFilter) ([]ProblemRecord, error) {
-	rows, err := r.queries.ListProblems(ctx, db.ListProblemsParams{
-		Difficulty:   textArg(filter.Difficulty),
-		Status:       textArg(filter.Status),
-		Visibility:   textArg(filter.Visibility),
-		Tag:          textArg(filter.Tag),
-		Keyword:      textArg(filter.Keyword),
-		OwnerUserID:  filter.OwnerUserID,
-		IncludeAll:   filter.IncludeAll,
-		ViewerUserID: filter.ViewerUserID,
-		Offset:       filter.Offset,
-		Limit:        filter.Limit,
-	})
+func getProblem(ctx context.Context, q *db.Queries, id int64) (ProblemRecord, error) {
+	row, err := q.GetProblemByID(ctx, id)
+	p, err := problemFromDB(row.Problem, err)
 	if err != nil {
-		return nil, mapDBErr(err)
+		return ProblemRecord{}, err
 	}
-	items := make([]ProblemRecord, 0, len(rows))
-	for _, row := range rows {
-		items = append(items, problemFromListRow(row))
-	}
-	return items, nil
-}
-
-func (r *txRepository) ListProblemsByCursor(ctx context.Context, filter ListProblemsFilter) ([]ProblemRecord, error) {
-	return listProblemsByCursor(ctx, r.queries, filter)
-}
-
-func (r *txRepository) CountProblems(ctx context.Context, filter ListProblemsFilter) (int64, error) {
-	count, err := r.queries.CountProblems(ctx, db.CountProblemsParams{
-		Difficulty:   textArg(filter.Difficulty),
-		Status:       textArg(filter.Status),
-		Visibility:   textArg(filter.Visibility),
-		Tag:          textArg(filter.Tag),
-		Keyword:      textArg(filter.Keyword),
-		Owner:        textArg(filter.Owner),
-		OwnerUserID:  filter.OwnerUserID,
-		IncludeAll:   filter.IncludeAll,
-		ViewerUserID: filter.ViewerUserID,
-	})
-	return count, mapDBErr(err)
-}
-
-func listProblemsByCursor(ctx context.Context, q *db.Queries, filter ListProblemsFilter) ([]ProblemRecord, error) {
-	cursor := filter.Cursor
-	if cursor == nil {
-		cursor = &ProblemCursor{CreatedAt: time.Date(9999, time.December, 31, 23, 59, 59, 999999999, time.UTC), ID: 1<<63 - 1}
-	}
-	rows, err := q.ListProblemsByCursor(ctx, db.ListProblemsByCursorParams{
-		Difficulty:      textArg(filter.Difficulty),
-		Status:          textArg(filter.Status),
-		Visibility:      textArg(filter.Visibility),
-		Tag:             textArg(filter.Tag),
-		Keyword:         textArg(filter.Keyword),
-		Owner:           textArg(filter.Owner),
-		OwnerUserID:     filter.OwnerUserID,
-		IncludeAll:      filter.IncludeAll,
-		ViewerUserID:    filter.ViewerUserID,
-		BeforeCreatedAt: pgtype.Timestamptz{Time: cursor.CreatedAt.UTC(), Valid: true},
-		BeforeID:        cursor.ID,
-		Limit:           filter.Limit,
-	})
-	if err != nil {
-		return nil, mapDBErr(err)
-	}
-	items := make([]ProblemRecord, 0, len(rows))
-	for _, row := range rows {
-		items = append(items, problemFromListCursorRow(row))
-	}
-	return items, nil
-}
-
-func (r *txRepository) UpdateProblem(ctx context.Context, id int64, input UpdateProblemInput) (ProblemRecord, error) {
-	return updateProblem(ctx, r.queries, id, input)
-}
-
-func (r *txRepository) SetProblemStatus(ctx context.Context, id int64, status string) (ProblemRecord, error) {
-	return updateProblem(ctx, r.queries, id, UpdateProblemInput{Status: &status})
-}
-
-func (r *txRepository) ArchiveProblem(ctx context.Context, id int64) (ProblemRecord, error) {
-	p, err := r.queries.ArchiveProblem(ctx, id)
-	return problemFromDB(p), mapDBErr(err)
-}
-
-func (r *txRepository) RestoreProblem(ctx context.Context, id int64) (ProblemRecord, error) {
-	p, err := r.queries.RestoreProblem(ctx, id)
-	return problemFromDB(p), mapDBErr(err)
+	p.CurrentTestcaseSetID = row.CurrentTestcaseSetID
+	p.PendingReviewID = row.PendingReviewID
+	return p, nil
 }
 
 func (r *txRepository) LockProblemForUpdate(ctx context.Context, id int64) (ProblemRecord, error) {
-	p, err := r.queries.LockProblemForUpdate(ctx, id)
-	return problemFromLockRow(p), mapDBErr(err)
+	return problemFromDB(r.queries.LockProblemForUpdate(ctx, id))
 }
 
-func (r *txRepository) NextProblemStatementVersion(ctx context.Context, problemID int64) (int32, error) {
-	version, err := r.queries.NextProblemStatementVersion(ctx, problemID)
-	return version, mapDBErr(err)
-}
-
-func (r *txRepository) ClearCurrentProblemStatement(ctx context.Context, problemID int64) error {
-	return mapDBErr(r.queries.ClearCurrentProblemStatement(ctx, problemID))
-}
-
-func (r *txRepository) CreateProblemStatement(ctx context.Context, problemID int64, version int32, input CreateStatementInput) (Statement, error) {
-	return createProblemStatement(ctx, r.queries, problemID, version, input)
-}
-
-func (r *txRepository) GetCurrentProblemStatement(ctx context.Context, problemID int64) (Statement, error) {
-	statement, err := r.queries.GetCurrentProblemStatement(ctx, problemID)
-	return statementFromDB(statement), mapDBErr(err)
-}
-
-func (r *txRepository) ReplaceProblemTags(ctx context.Context, problemID int64, tags []TagInput) ([]Tag, error) {
-	return replaceProblemTags(ctx, r.queries, problemID, tags)
-}
-
-func (r *txRepository) ListProblemTags(ctx context.Context, problemID int64) ([]Tag, error) {
-	return listProblemTags(ctx, r.queries, problemID)
-}
-
-func (r *txRepository) NextTestcaseSetVersion(ctx context.Context, problemID int64) (int32, error) {
-	version, err := r.queries.NextTestcaseSetVersion(ctx, problemID)
-	return version, mapDBErr(err)
-}
-
-func (r *txRepository) ClearCurrentTestcaseSet(ctx context.Context, problemID int64) error {
-	return mapDBErr(r.queries.ClearCurrentTestcaseSet(ctx, problemID))
-}
-
-func (r *txRepository) CreateTestcaseSet(ctx context.Context, problemID int64, version int32, storageKey, checksum string, sizeBytes int64, caseCount int32, createdBy int64) (TestcaseSetRecord, error) {
-	return createTestcaseSet(ctx, r.queries, problemID, version, storageKey, checksum, sizeBytes, caseCount, createdBy)
-}
-
-func (r *txRepository) GetCurrentTestcaseSet(ctx context.Context, problemID int64) (TestcaseSetRecord, error) {
-	set, err := r.queries.GetCurrentTestcaseSet(ctx, problemID)
-	return testcaseSetFromDB(set), mapDBErr(err)
-}
-
-func (r *txRepository) CreateProblemCheckRun(ctx context.Context, input CreateProblemCheckRunInput) (ProblemCheckRunRecord, error) {
-	return createProblemCheckRun(ctx, r.queries, input)
-}
-
-func (r *txRepository) GetProblemCheckRun(ctx context.Context, id int64) (ProblemCheckRunRecord, error) {
-	run, err := r.queries.GetProblemCheckRunByID(ctx, id)
-	return problemCheckRunFromDB(run), mapDBErr(err)
-}
-
-func (r *txRepository) GetLatestCompletedProblemCheckRun(ctx context.Context, problemID, statementID, testcaseSetID int64) (ProblemCheckRunRecord, error) {
-	run, err := r.queries.GetLatestCompletedProblemCheckRun(ctx, db.GetLatestCompletedProblemCheckRunParams{ProblemID: problemID, StatementID: int8Value(statementID), TestcaseSetID: int8Value(testcaseSetID)})
-	return problemCheckRunFromDB(run), mapDBErr(err)
-}
-
-func (r *txRepository) CompleteProblemCheckRun(ctx context.Context, input CompleteProblemCheckRunInput) (ProblemCheckRunRecord, error) {
-	return completeProblemCheckRun(ctx, r.queries, input)
-}
-
-func (r *txRepository) CreateProblemCheckFindings(ctx context.Context, inputs []CreateProblemCheckFindingInput) ([]ProblemCheckFindingRecord, error) {
-	return createProblemCheckFindings(ctx, r.queries, inputs)
-}
-
-func (r *txRepository) ListProblemCheckFindings(ctx context.Context, runID int64) ([]ProblemCheckFindingRecord, error) {
-	return listProblemCheckFindings(ctx, r.queries, runID)
-}
-
-func (r *txRepository) GetProblemStats(ctx context.Context, problemID int64) (ProblemStats, error) {
-	stats, err := r.queries.GetProblemStats(ctx, problemID)
-	return statsFromDB(stats), mapDBErr(err)
-}
-
-func updateProblem(ctx context.Context, q *db.Queries, id int64, input UpdateProblemInput) (ProblemRecord, error) {
-	p, err := q.UpdateProblem(ctx, db.UpdateProblemParams{
-		Title:         textPtr(input.Title),
-		Difficulty:    textPtr(input.Difficulty),
-		Visibility:    textPtr(input.Visibility),
-		Status:        textPtr(input.Status),
-		TimeLimitMs:   int4Ptr(input.TimeLimitMS),
-		MemoryLimitKb: int4Ptr(input.MemoryLimitKB),
-		ID:            id,
-	})
-	return problemFromDB(p), mapDBErr(err)
-}
-
-func createProblemStatement(ctx context.Context, q *db.Queries, problemID int64, version int32, input CreateStatementInput) (Statement, error) {
-	samples := []byte("[]")
-	if len(input.Samples) > 0 {
-		marshaled, err := json.Marshal(input.Samples)
-		if err != nil {
-			return Statement{}, err
-		}
-		samples = marshaled
+func (r *txRepository) LockProblemForReview(ctx context.Context, id int64) (ProblemRecord, error) {
+	if _, err := r.queries.LockProblemForUpdate(ctx, id); err != nil {
+		return ProblemRecord{}, mapDBErr(err)
 	}
-	statement, err := q.CreateProblemStatement(ctx, db.CreateProblemStatementParams{
-		ProblemID:         problemID,
-		Version:           version,
-		Title:             input.Title,
-		Description:       input.Description,
-		InputDescription:  textValue(input.InputDescription),
-		OutputDescription: textValue(input.OutputDescription),
-		Samples:           samples,
-		Hint:              textValue(input.Hint),
-		Source:            textValue(input.Source),
-		IsCurrent:         input.MakeCurrent,
-	})
-	return statementFromDB(statement), mapDBErr(err)
+	// A locking SELECT can wait for another author. A separate statement
+	// sees that transaction's committed package switch and review event.
+	return getProblem(ctx, r.queries, id)
 }
 
-func replaceProblemTags(ctx context.Context, q *db.Queries, problemID int64, inputs []TagInput) ([]Tag, error) {
-	if err := q.ClearProblemTags(ctx, problemID); err != nil {
-		return nil, mapDBErr(err)
-	}
-	tags := make([]Tag, 0, len(inputs))
-	for _, input := range inputs {
-		tag, err := q.CreateProblemTag(ctx, db.CreateProblemTagParams{Name: input.Name, Slug: input.Slug})
-		if err != nil {
-			return nil, mapDBErr(err)
-		}
-		if err := q.LinkProblemTag(ctx, db.LinkProblemTagParams{ProblemID: problemID, TagID: tag.ID}); err != nil {
-			return nil, mapDBErr(err)
-		}
-		tags = append(tags, Tag{ID: tag.ID, Name: tag.Name, Slug: tag.Slug})
-	}
-	return tags, nil
+func (r *txRepository) CreateProblem(ctx context.Context, ownerUserID int64, input CreateProblemInput) (ProblemRecord, error) {
+	return problemFromDB(r.queries.CreateProblem(ctx, db.CreateProblemParams{
+		OwnerUserID:   ownerUserID,
+		Title:         input.Title,
+		Difficulty:    enumCode(difficulties, input.Difficulty),
+		Visibility:    enumCode(visibilities, input.Visibility),
+		TimeLimitMs:   input.TimeLimitMS,
+		MemoryLimitKb: input.MemoryLimitKB,
+	}))
 }
 
-func listProblemTags(ctx context.Context, q *db.Queries, problemID int64) ([]Tag, error) {
-	rows, err := q.ListProblemTags(ctx, problemID)
+func (r *txRepository) UpdateProblem(ctx context.Context, id int64, input UpdateProblemInput, status string) (ProblemRecord, error) {
+	params := db.UpdateProblemParams{ID: id, Status: enumCode(problemStatuses, status)}
+	if input.Title != nil {
+		params.Title = textArg(*input.Title)
+	}
+	if input.Difficulty != nil {
+		params.Difficulty = enumArg(difficulties, *input.Difficulty)
+	}
+	if input.Visibility != nil {
+		params.Visibility = enumArg(visibilities, *input.Visibility)
+	}
+	if input.TimeLimitMS != nil {
+		params.TimeLimitMs = pgtype.Int4{Int32: *input.TimeLimitMS, Valid: true}
+	}
+	if input.MemoryLimitKB != nil {
+		params.MemoryLimitKb = pgtype.Int4{Int32: *input.MemoryLimitKB, Valid: true}
+	}
+	return problemFromDB(r.queries.UpdateProblem(ctx, params))
+}
+
+func (r *txRepository) SetProblemStatus(ctx context.Context, id int64, status string) (ProblemRecord, error) {
+	return problemFromDB(r.queries.SetProblemStatus(ctx, db.SetProblemStatusParams{ID: id, Status: enumCode(problemStatuses, status)}))
+}
+
+func (r *txRepository) ArchiveProblem(ctx context.Context, id int64) (ProblemRecord, error) {
+	return problemFromDB(r.queries.ArchiveProblem(ctx, id))
+}
+
+func (r *txRepository) RestoreProblem(ctx context.Context, id int64) (ProblemRecord, error) {
+	return problemFromDB(r.queries.RestoreProblem(ctx, id))
+}
+
+func (r *txRepository) SaveProblemStatement(ctx context.Context, id int64, input CreateStatementInput, status string) (Statement, error) {
+	samples, err := json.Marshal(input.Samples)
 	if err != nil {
-		return nil, mapDBErr(err)
+		return Statement{}, err
 	}
-	tags := make([]Tag, 0, len(rows))
-	for _, row := range rows {
-		tags = append(tags, Tag{ID: row.ID, Name: row.Name, Slug: row.Slug})
-	}
-	return tags, nil
-}
-
-func createTestcaseSet(ctx context.Context, q *db.Queries, problemID int64, version int32, storageKey, checksum string, sizeBytes int64, caseCount int32, createdBy int64) (TestcaseSetRecord, error) {
-	set, err := q.CreateTestcaseSet(ctx, db.CreateTestcaseSetParams{
-		ProblemID:      problemID,
-		Version:        version,
-		StorageKey:     storageKey,
-		ChecksumSha256: checksum,
-		SizeBytes:      sizeBytes,
-		CaseCount:      caseCount,
-		IsCurrent:      true,
-		CreatedBy:      createdBy,
+	row, err := r.queries.SaveProblemStatement(ctx, db.SaveProblemStatementParams{
+		ID: id, Content: pgtype.Text{String: input.Content, Valid: true}, Samples: samples,
+		Source: textArg(input.Source), Status: enumCode(problemStatuses, status),
 	})
-	return testcaseSetFromDB(set), mapDBErr(err)
-}
-
-func createProblemCheckRun(ctx context.Context, q *db.Queries, input CreateProblemCheckRunInput) (ProblemCheckRunRecord, error) {
-	status := input.Status
-	if status == "" {
-		status = ProblemCheckStatusQueued
+	if err != nil {
+		return Statement{}, mapDBErr(err)
 	}
-	run, err := q.CreateProblemCheckRun(ctx, db.CreateProblemCheckRunParams{
-		ProblemID:     input.ProblemID,
-		StatementID:   int8Value(input.StatementID),
-		TestcaseSetID: int8Value(input.TestcaseSetID),
-		RequestedBy:   int8Value(input.RequestedBy),
-		Status:        status,
-		Summary:       jsonbArg(input.Summary),
-	})
-	return problemCheckRunFromDB(run), mapDBErr(err)
+	return Statement{ProblemID: row.ID, Title: row.Title, CreateStatementInput: input}, nil
 }
 
-func completeProblemCheckRun(ctx context.Context, q *db.Queries, input CompleteProblemCheckRunInput) (ProblemCheckRunRecord, error) {
-	run, err := q.CompleteProblemCheckRun(ctx, db.CompleteProblemCheckRunParams{
-		ID:         input.ID,
-		Summary:    jsonbArg(input.Summary),
-		FinishedAt: timeArg(input.FinishedAt),
-	})
-	return problemCheckRunFromDB(run), mapDBErr(err)
-}
-
-func createProblemCheckFindings(ctx context.Context, q *db.Queries, inputs []CreateProblemCheckFindingInput) ([]ProblemCheckFindingRecord, error) {
-	if len(inputs) == 0 {
-		return []ProblemCheckFindingRecord{}, nil
+func (r *txRepository) ReplaceProblemTags(ctx context.Context, id int64, names []string) error {
+	if err := r.queries.ClearProblemTags(ctx, id); err != nil {
+		return err
 	}
-	payload, err := json.Marshal(toProblemCheckFindingJSON(inputs))
+	if len(names) == 0 {
+		return nil
+	}
+	if err := r.queries.EnsureProblemTags(ctx, names); err != nil {
+		return err
+	}
+	return r.queries.LinkProblemTags(ctx, db.LinkProblemTagsParams{ProblemID: id, Names: names})
+}
+
+func (r *txRepository) ClearCurrentTestcaseSet(ctx context.Context, id int64) error {
+	return r.queries.ClearCurrentTestcaseSet(ctx, id)
+}
+
+func (r *txRepository) CreateTestcaseSet(ctx context.Context, set TestcaseSetRecord) (TestcaseSetRecord, error) {
+	return testcaseSetFromDB(r.queries.CreateTestcaseSet(ctx, db.CreateTestcaseSetParams{
+		ProblemID: set.ProblemID, StorageKey: set.StorageKey, ChecksumSha256: set.ChecksumSHA256,
+		SizeBytes: set.SizeBytes, CaseCount: set.CaseCount, UploadedByUserID: set.UploadedByUserID,
+	}))
+}
+
+func (r *PostgresRepository) GetCurrentTestcaseSet(ctx context.Context, id int64) (TestcaseSetRecord, error) {
+	return testcaseSetFromDB(r.queries.GetCurrentTestcaseSet(ctx, id))
+}
+
+func (r *txRepository) GetCurrentTestcaseSet(ctx context.Context, id int64) (TestcaseSetRecord, error) {
+	return testcaseSetFromDB(r.queries.GetCurrentTestcaseSet(ctx, id))
+}
+
+func testcaseSetFromDB(row db.TestCaseSet, err error) (TestcaseSetRecord, error) {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return TestcaseSetRecord{}, apperror.NotFound("testcase.not_found", "testcase set not found")
+	}
+	if err != nil {
+		return TestcaseSetRecord{}, err
+	}
+	return TestcaseSetRecord{
+		StorageKey: row.StorageKey,
+		TestcaseSetResponse: TestcaseSetResponse{
+			ID: row.ID, ProblemID: row.ProblemID, CaseCount: row.CaseCount, SizeBytes: row.SizeBytes,
+			ChecksumSHA256: row.ChecksumSha256, IsCurrent: row.IsCurrent,
+			UploadedByUserID: row.UploadedByUserID, UploadedAt: row.UploadedAt.Time,
+		},
+	}, nil
+}
+
+func (r *txRepository) CreateProblemReviewEvent(ctx context.Context, event ProblemReviewEvent) error {
+	_, err := r.queries.CreateProblemReviewEvent(ctx, db.CreateProblemReviewEventParams{
+		ProblemID: event.ProblemID, ActorUserID: event.ActorUserID,
+		Action: enumCode(reviewActions, event.Decision), FromStatus: enumCode(problemStatuses, event.FromStatus),
+		Comment: textArg(event.Comment),
+	})
+	return err
+}
+
+func (r *PostgresRepository) ListProblemReviewEvents(ctx context.Context, id int64) ([]ProblemReviewEvent, error) {
+	rows, err := r.queries.ListProblemReviewEvents(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	rows, err := q.CreateProblemCheckFindings(ctx, payload)
-	if err != nil {
-		return nil, mapDBErr(err)
-	}
-	findings := make([]ProblemCheckFindingRecord, 0, len(rows))
+	events := make([]ProblemReviewEvent, 0, len(rows))
 	for _, row := range rows {
-		findings = append(findings, problemCheckFindingFromDB(row))
+		action := enumName(reviewActions, row.Action)
+		from := enumName(problemStatuses, row.FromStatus)
+		to := reviewTarget(action)
+		if from == "" || to == "" {
+			return nil, fmt.Errorf("invalid problem review event %d", row.ID)
+		}
+		events = append(events, ProblemReviewEvent{
+			ID: row.ID, ProblemID: row.ProblemID, ActorUserID: row.ActorUserID,
+			FromStatus: from, ToStatus: to, Decision: action, Comment: row.Comment.String, CreatedAt: row.CreatedAt.Time,
+		})
 	}
-	sort.Slice(findings, func(i, j int) bool { return findings[i].ID < findings[j].ID })
-	return findings, nil
+	return events, nil
 }
 
-// problemCheckFindingJSON is the wire shape handed to the batched JSONB insert.
-type problemCheckFindingJSON struct {
-	RunID       int64           `json:"run_id"`
-	Severity    string          `json:"severity"`
-	Code        string          `json:"code"`
-	Message     string          `json:"message"`
-	CaseIndex   *int32          `json:"case_index,omitempty"`
-	TestcaseKey *string         `json:"testcase_key,omitempty"`
-	Details     json.RawMessage `json:"details"`
-}
-
-func toProblemCheckFindingJSON(inputs []CreateProblemCheckFindingInput) []problemCheckFindingJSON {
-	rows := make([]problemCheckFindingJSON, 0, len(inputs))
-	for _, input := range inputs {
-		row := problemCheckFindingJSON{
-			RunID:    input.RunID,
-			Severity: input.Severity,
-			Code:     input.Code,
-			Message:  input.Message,
-			Details:  jsonbArg(input.Details),
-		}
-		if input.CaseIndex > 0 {
-			caseIndex := input.CaseIndex
-			row.CaseIndex = &caseIndex
-		}
-		if input.TestcaseKey != "" {
-			testcaseKey := input.TestcaseKey
-			row.TestcaseKey = &testcaseKey
-		}
-		rows = append(rows, row)
+func problemFilters(f ListProblemsFilter) db.CountProblemsParams {
+	return db.CountProblemsParams{
+		Difficulty: enumArg(difficulties, f.Difficulty), Status: enumArg(problemStatuses, f.Status),
+		Visibility: enumArg(visibilities, f.Visibility), TagID: pgtype.Int8{Int64: f.TagID, Valid: f.TagID > 0},
+		Keyword: textArg(f.Keyword), Owner: textArg(f.Owner), OwnerUserID: f.OwnerUserID,
+		ViewerUserID: f.ViewerUserID, IncludeAll: f.IncludeAll,
 	}
-	return rows
 }
 
-func listProblemCheckFindings(ctx context.Context, q *db.Queries, runID int64) ([]ProblemCheckFindingRecord, error) {
-	rows, err := q.ListProblemCheckFindingsByRunID(ctx, runID)
+func (r *PostgresRepository) CountProblems(ctx context.Context, f ListProblemsFilter) (int64, error) {
+	return r.queries.CountProblems(ctx, problemFilters(f))
+}
+
+func (r *PostgresRepository) ListProblems(ctx context.Context, f ListProblemsFilter) ([]ProblemRecord, error) {
+	a := problemFilters(f)
+	return problemSummaries(r.queries.ListProblems(ctx, db.ListProblemsParams{
+		Difficulty: a.Difficulty, Status: a.Status, Visibility: a.Visibility, TagID: a.TagID,
+		Keyword: a.Keyword, Owner: a.Owner, OwnerUserID: a.OwnerUserID, IncludeAll: a.IncludeAll, ViewerUserID: a.ViewerUserID,
+		Limit: f.Limit, Offset: f.Offset,
+	}))
+}
+
+func (r *PostgresRepository) ListProblemsByCursor(ctx context.Context, f ListProblemsFilter) ([]ProblemRecord, error) {
+	a := problemFilters(f)
+	return problemSummaries(r.queries.ListProblemsByCursor(ctx, db.ListProblemsByCursorParams{
+		Difficulty: a.Difficulty, Status: a.Status, Visibility: a.Visibility, TagID: a.TagID,
+		Keyword: a.Keyword, Owner: a.Owner, OwnerUserID: a.OwnerUserID, IncludeAll: a.IncludeAll, ViewerUserID: a.ViewerUserID,
+		BeforeCreatedAt: pgtype.Timestamptz{Time: f.Cursor.CreatedAt.UTC(), Valid: true}, BeforeID: f.Cursor.ID, Limit: f.Limit,
+	}))
+}
+
+func (r *PostgresRepository) ListProblemsForReview(ctx context.Context, f ProblemReviewQueueFilter) ([]ProblemRecord, int64, error) {
+	rows, err := r.queries.ListProblemsForReview(ctx, db.ListProblemsForReviewParams{Limit: f.PageSize, Offset: (f.Page - 1) * f.PageSize})
 	if err != nil {
-		return nil, mapDBErr(err)
+		return nil, 0, err
 	}
-	findings := make([]ProblemCheckFindingRecord, 0, len(rows))
+	items := make([]ProblemRecord, 0, len(rows))
 	for _, row := range rows {
-		findings = append(findings, problemCheckFindingFromDB(row))
+		p, err := problemSummary(db.ListProblemsRow(row))
+		if err != nil {
+			return nil, 0, err
+		}
+		items = append(items, p)
 	}
-	return findings, nil
+	total, err := r.queries.CountProblemsForReview(ctx)
+	return items, total, err
 }
 
-func problemFromDB(p db.Problem) ProblemRecord {
-	return ProblemRecord{
-		ID:            p.ID,
-		OwnerUserID:   p.OwnerUserID,
-		Title:         p.Title,
-		Slug:          p.Slug,
-		Difficulty:    p.Difficulty,
-		Visibility:    p.Visibility,
-		Status:        p.Status,
-		TimeLimitMS:   p.TimeLimitMs,
-		MemoryLimitKB: p.MemoryLimitKb,
-		CreatedAt:     p.CreatedAt.Time,
-		UpdatedAt:     p.UpdatedAt.Time,
-		PublishedAt:   p.PublishedAt.Time,
+func problemSummaries(rows []db.ListProblemsRow, err error) ([]ProblemRecord, error) {
+	if err != nil {
+		return nil, err
 	}
+	items := make([]ProblemRecord, 0, len(rows))
+	for _, row := range rows {
+		p, err := problemSummary(row)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, p)
+	}
+	return items, nil
 }
 
-func problemReviewEventFromDB(event db.ProblemReviewEvent) ProblemReviewEvent {
-	return ProblemReviewEvent{
-		ID:          event.ID,
-		ProblemID:   event.ProblemID,
-		ActorUserID: event.ActorUserID,
-		FromStatus:  event.FromStatus,
-		ToStatus:    event.ToStatus,
-		Decision:    event.Decision,
-		Comment:     event.Comment,
-		CreatedAt:   event.CreatedAt.Time,
+func problemSummary(row db.ListProblemsRow) (ProblemRecord, error) {
+	p := ProblemRecord{
+		ID: row.ID, OwnerUserID: row.OwnerUserID, Title: row.Title,
+		Difficulty: enumName(difficulties, row.Difficulty), Visibility: enumName(visibilities, row.Visibility),
+		Status: enumName(problemStatuses, row.Status), TimeLimitMS: row.TimeLimitMs, MemoryLimitKB: row.MemoryLimitKb,
+		CreatedAt: row.CreatedAt.Time, UpdatedAt: row.UpdatedAt.Time, DeletedAt: row.DeletedAt.Time,
 	}
+	if p.Difficulty == "" || p.Visibility == "" || p.Status == "" {
+		return ProblemRecord{}, fmt.Errorf("invalid problem enum for problem %d", row.ID)
+	}
+	return p, nil
 }
 
-func problemFromGetRow(p db.GetProblemByIDRow) ProblemRecord {
-	return ProblemRecord{
-		ID:                   p.ID,
-		OwnerUserID:          p.OwnerUserID,
-		Title:                p.Title,
-		Slug:                 p.Slug,
-		Difficulty:           p.Difficulty,
-		Visibility:           p.Visibility,
-		Status:               p.Status,
-		TimeLimitMS:          p.TimeLimitMs,
-		MemoryLimitKB:        p.MemoryLimitKb,
-		CurrentStatementID:   p.CurrentStatementID,
-		CurrentTestcaseSetID: p.CurrentTestcaseSetID,
-		CreatedAt:            p.CreatedAt.Time,
-		UpdatedAt:            p.UpdatedAt.Time,
-		PublishedAt:          p.PublishedAt.Time,
+func problemFromDB(row db.Problem, err error) (ProblemRecord, error) {
+	if err != nil {
+		return ProblemRecord{}, mapDBErr(err)
 	}
+	p, err := problemSummary(db.ListProblemsRow{
+		ID: row.ID, OwnerUserID: row.OwnerUserID, Title: row.Title, Difficulty: row.Difficulty,
+		Visibility: row.Visibility, Status: row.Status, TimeLimitMs: row.TimeLimitMs, MemoryLimitKb: row.MemoryLimitKb,
+		CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt, DeletedAt: row.DeletedAt,
+	})
+	if err != nil {
+		return ProblemRecord{}, err
+	}
+	if row.Content.Valid {
+		var samples []SampleInput
+		if err := json.Unmarshal(row.Samples, &samples); err != nil || samples == nil {
+			return ProblemRecord{}, apperror.Unprocessable("statement.samples_invalid", "samples must be an array of input and output pairs")
+		}
+		p.Statement = &Statement{ProblemID: p.ID, Title: p.Title, CreateStatementInput: CreateStatementInput{
+			Content: row.Content.String, Source: row.Source.String, Samples: samples,
+		}}
+	}
+	return p, nil
 }
 
-func problemFromListRow(p db.ListProblemsRow) ProblemRecord {
-	return ProblemRecord{
-		ID:                   p.ID,
-		OwnerUserID:          p.OwnerUserID,
-		Title:                p.Title,
-		Slug:                 p.Slug,
-		Difficulty:           p.Difficulty,
-		Visibility:           p.Visibility,
-		Status:               p.Status,
-		TimeLimitMS:          p.TimeLimitMs,
-		MemoryLimitKB:        p.MemoryLimitKb,
-		CurrentStatementID:   p.CurrentStatementID,
-		CurrentTestcaseSetID: p.CurrentTestcaseSetID,
-		CreatedAt:            p.CreatedAt.Time,
-		UpdatedAt:            p.UpdatedAt.Time,
-		PublishedAt:          p.PublishedAt.Time,
+func (r *PostgresRepository) GetProblemStats(ctx context.Context, problemID int64) (ProblemStats, error) {
+	row, err := r.queries.GetProblemStats(ctx, problemID)
+	if err != nil {
+		return ProblemStats{}, mapDBErr(err)
 	}
-}
-
-func problemFromListCursorRow(p db.ListProblemsByCursorRow) ProblemRecord {
-	return ProblemRecord{
-		ID:                   p.ID,
-		OwnerUserID:          p.OwnerUserID,
-		Title:                p.Title,
-		Slug:                 p.Slug,
-		Difficulty:           p.Difficulty,
-		Visibility:           p.Visibility,
-		Status:               p.Status,
-		TimeLimitMS:          p.TimeLimitMs,
-		MemoryLimitKB:        p.MemoryLimitKb,
-		CurrentStatementID:   p.CurrentStatementID,
-		CurrentTestcaseSetID: p.CurrentTestcaseSetID,
-		CreatedAt:            p.CreatedAt.Time,
-		UpdatedAt:            p.UpdatedAt.Time,
-		PublishedAt:          p.PublishedAt.Time,
-	}
-}
-
-func problemFromLockRow(p db.LockProblemForUpdateRow) ProblemRecord {
-	return ProblemRecord{
-		ID:                   p.ID,
-		OwnerUserID:          p.OwnerUserID,
-		Title:                p.Title,
-		Slug:                 p.Slug,
-		Difficulty:           p.Difficulty,
-		Visibility:           p.Visibility,
-		Status:               p.Status,
-		TimeLimitMS:          p.TimeLimitMs,
-		MemoryLimitKB:        p.MemoryLimitKb,
-		CurrentStatementID:   p.CurrentStatementID,
-		CurrentTestcaseSetID: p.CurrentTestcaseSetID,
-		CreatedAt:            p.CreatedAt.Time,
-		UpdatedAt:            p.UpdatedAt.Time,
-		PublishedAt:          p.PublishedAt.Time,
-	}
-}
-
-func statementFromDB(s db.ProblemStatement) Statement {
-	return Statement{
-		ID:                s.ID,
-		ProblemID:         s.ProblemID,
-		Version:           s.Version,
-		Title:             s.Title,
-		Description:       s.Description,
-		InputDescription:  s.InputDescription.String,
-		OutputDescription: s.OutputDescription.String,
-		Samples:           json.RawMessage(s.Samples),
-		Hint:              s.Hint.String,
-		Source:            s.Source.String,
-		IsCurrent:         s.IsCurrent,
-		CreatedAt:         s.CreatedAt.Time,
-	}
-}
-
-func testcaseSetFromDB(set db.TestcaseSet) TestcaseSetRecord {
-	return TestcaseSetRecord{
-		ID:             set.ID,
-		ProblemID:      set.ProblemID,
-		Version:        set.Version,
-		StorageKey:     set.StorageKey,
-		ChecksumSHA256: set.ChecksumSha256,
-		SizeBytes:      set.SizeBytes,
-		CaseCount:      set.CaseCount,
-		IsCurrent:      set.IsCurrent,
-		CreatedBy:      set.CreatedBy,
-		CreatedAt:      set.CreatedAt.Time,
-	}
-}
-
-func problemCheckRunFromDB(run db.ProblemCheckRun) ProblemCheckRunRecord {
-	return ProblemCheckRunRecord{
-		ID:            run.ID,
-		ProblemID:     run.ProblemID,
-		StatementID:   int8FromDB(run.StatementID),
-		TestcaseSetID: int8FromDB(run.TestcaseSetID),
-		RequestedBy:   int8FromDB(run.RequestedBy),
-		Status:        run.Status,
-		Summary:       jsonRawFromDB(run.Summary),
-		ErrorMessage:  textFromDB(run.ErrorMessage),
-		StartedAt:     timeFromDB(run.StartedAt),
-		FinishedAt:    timeFromDB(run.FinishedAt),
-		CreatedAt:     timeFromDB(run.CreatedAt),
-		UpdatedAt:     timeFromDB(run.UpdatedAt),
-	}
-}
-
-func problemCheckFindingFromDB(finding db.ProblemCheckFinding) ProblemCheckFindingRecord {
-	return ProblemCheckFindingRecord{
-		ID:          finding.ID,
-		RunID:       finding.RunID,
-		Severity:    finding.Severity,
-		Code:        finding.Code,
-		Message:     finding.Message,
-		CaseIndex:   int4FromDB(finding.CaseIndex),
-		TestcaseKey: textFromDB(finding.TestcaseKey),
-		Details:     jsonRawFromDB(finding.Details),
-		CreatedAt:   timeFromDB(finding.CreatedAt),
-	}
-}
-
-func problemCheckRunFromRecord(record ProblemCheckRunRecord) ProblemCheckRun {
-	summary := ProblemCheckSummary{}
-	if len(record.Summary) > 0 {
-		_ = json.Unmarshal(record.Summary, &summary)
-	}
-	return ProblemCheckRun{
-		ID:            record.ID,
-		ProblemID:     record.ProblemID,
-		StatementID:   record.StatementID,
-		TestcaseSetID: record.TestcaseSetID,
-		RequestedBy:   record.RequestedBy,
-		Status:        record.Status,
-		Summary:       summary,
-		ErrorMessage:  record.ErrorMessage,
-		StartedAt:     record.StartedAt,
-		FinishedAt:    record.FinishedAt,
-		CreatedAt:     record.CreatedAt,
-		UpdatedAt:     record.UpdatedAt,
-	}
-}
-
-func problemCheckFindingFromRecord(record ProblemCheckFindingRecord) ProblemCheckFinding {
-	return ProblemCheckFinding{
-		ID:          record.ID,
-		RunID:       record.RunID,
-		Severity:    record.Severity,
-		Code:        record.Code,
-		Message:     record.Message,
-		CaseIndex:   record.CaseIndex,
-		TestcaseKey: record.TestcaseKey,
-		Details:     jsonRawFromDB(record.Details),
-		CreatedAt:   record.CreatedAt,
-	}
-}
-
-func statsFromDB(row db.GetProblemStatsRow) ProblemStats {
 	stats := ProblemStats{
-		ProblemID:           row.ProblemID,
-		TotalSubmissions:    row.TotalSubmissions,
-		AcceptedSubmissions: row.AcceptedSubmissions,
-		StatusCounts:        map[string]int64{},
+		ProblemID: row.ProblemID, TotalSubmissions: row.TotalSubmissions, AcceptedSubmissions: row.AcceptedSubmissions,
 	}
-	switch counts := row.StatusCounts.(type) {
-	case []byte:
-		_ = json.Unmarshal(counts, &stats.StatusCounts)
-	case string:
-		_ = json.Unmarshal([]byte(counts), &stats.StatusCounts)
-	case map[string]any:
-		for key, value := range counts {
-			if n, ok := value.(float64); ok {
-				stats.StatusCounts[key] = int64(n)
-			}
+	if err := json.Unmarshal(row.StatusCounts, &stats.StatusCounts); err != nil {
+		return ProblemStats{}, err
+	}
+	return stats, nil
+}
+
+func (r *PostgresRepository) ListProblemSubmissionCounts(ctx context.Context, ids []int64) (map[int64]ProblemSubmissionCounts, error) {
+	rows, err := r.queries.ListProblemSubmissionCounts(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	counts := make(map[int64]ProblemSubmissionCounts, len(rows))
+	for _, row := range rows {
+		counts[row.ProblemID] = ProblemSubmissionCounts{
+			ProblemID: row.ProblemID, PublishedAt: row.PublishedAt.Time,
+			SubmissionCount: row.SubmissionCount, AcceptedCount: row.AcceptedCount,
 		}
 	}
-	return stats
+	return counts, nil
+}
+
+func (r *PostgresRepository) ListProblemTagsByProblemIDs(ctx context.Context, ids []int64) (map[int64][]Tag, error) {
+	rows, err := r.queries.ListProblemTagsByProblemIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	grouped := make(map[int64][]Tag, len(ids))
+	for _, row := range rows {
+		grouped[row.ProblemID] = append(grouped[row.ProblemID], Tag{ID: row.ID, Name: row.Name})
+	}
+	return grouped, nil
+}
+
+func enumCode(names []string, value string) int16 {
+	return int16(slices.Index(names, value))
+}
+
+func enumArg(names []string, value string) pgtype.Int2 {
+	return pgtype.Int2{Int16: enumCode(names, value), Valid: value != ""}
+}
+
+func enumName(names []string, code int16) string {
+	if code < 0 || int(code) >= len(names) {
+		return ""
+	}
+	return names[code]
 }
 
 func textArg(value string) pgtype.Text {
-	if strings := stringsTrim(value); strings != "" {
-		return pgtype.Text{String: strings, Valid: true}
-	}
-	return pgtype.Text{}
-}
-
-func textPtr(value *string) pgtype.Text {
-	if value == nil {
-		return pgtype.Text{}
-	}
-	return textValue(*value)
-}
-
-func textValue(value string) pgtype.Text {
-	if trimmed := stringsTrim(value); trimmed != "" {
-		return pgtype.Text{String: trimmed, Valid: true}
-	}
-	return pgtype.Text{}
-}
-
-func int4Ptr(value *int32) pgtype.Int4 {
-	if value == nil {
-		return pgtype.Int4{}
-	}
-	return pgtype.Int4{Int32: *value, Valid: true}
-}
-
-func int4FromDB(value pgtype.Int4) int32 {
-	if !value.Valid {
-		return 0
-	}
-	return value.Int32
-}
-
-func int8Value(value int64) pgtype.Int8 {
-	if value <= 0 {
-		return pgtype.Int8{}
-	}
-	return pgtype.Int8{Int64: value, Valid: true}
-}
-
-func int8FromDB(value pgtype.Int8) int64 {
-	if !value.Valid {
-		return 0
-	}
-	return value.Int64
-}
-
-func timeArg(value time.Time) pgtype.Timestamptz {
-	if value.IsZero() {
-		return pgtype.Timestamptz{}
-	}
-	return pgtype.Timestamptz{Time: value.UTC(), Valid: true}
-}
-
-func timeFromDB(value pgtype.Timestamptz) time.Time {
-	if !value.Valid {
-		return time.Time{}
-	}
-	return value.Time
-}
-
-func textFromDB(value pgtype.Text) string {
-	if !value.Valid {
-		return ""
-	}
-	return value.String
-}
-
-func jsonbArg(value json.RawMessage) []byte {
-	if len(value) == 0 {
-		return []byte("{}")
-	}
-	return append([]byte(nil), value...)
-}
-
-func jsonRawFromDB(value []byte) json.RawMessage {
-	if len(value) == 0 {
-		return json.RawMessage("{}")
-	}
-	return append(json.RawMessage(nil), value...)
-}
-
-func stringsTrim(value string) string {
-	return strings.TrimSpace(value)
+	value = strings.TrimSpace(value)
+	return pgtype.Text{String: value, Valid: value != ""}
 }
 
 func mapDBErr(err error) error {
-	if err == nil {
-		return nil
-	}
 	if errors.Is(err, pgx.ErrNoRows) {
-		return apperror.NotFound("problem.not_found", "problem not found")
-	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-		return apperror.Conflict("problem.slug_conflict", "problem slug already exists")
+		return problemNotFound()
 	}
 	return err
 }

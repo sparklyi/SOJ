@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"testing"
-	"time"
 
 	"SOJ/internal/audit"
 	"SOJ/internal/auth"
@@ -45,28 +44,12 @@ func (problemReaderStoreStub) CountProblems(context.Context, ListProblemsFilter)
 	return 0, nil
 }
 
-func (problemReaderStoreStub) GetCurrentProblemStatement(context.Context, int64) (Statement, error) {
-	return Statement{}, nil
-}
-
-func (problemReaderStoreStub) ListProblemTags(context.Context, int64) ([]Tag, error) {
-	return nil, nil
-}
-
 func (problemReaderStoreStub) GetCurrentTestcaseSet(context.Context, int64) (TestcaseSetRecord, error) {
 	return TestcaseSetRecord{}, nil
 }
 
 func (problemReaderStoreStub) ListProblemTagsByProblemIDs(context.Context, []int64) (map[int64][]Tag, error) {
 	return map[int64][]Tag{}, nil
-}
-
-func (problemReaderStoreStub) GetLatestCompletedProblemCheckRun(context.Context, int64, int64, int64) (ProblemCheckRunRecord, error) {
-	return ProblemCheckRunRecord{}, nil
-}
-
-func (problemReaderStoreStub) ListProblemCheckFindings(context.Context, int64) ([]ProblemCheckFindingRecord, error) {
-	return nil, nil
 }
 
 func (problemReaderStoreStub) GetProblemStats(context.Context, int64) (ProblemStats, error) {
@@ -78,9 +61,9 @@ func (problemReaderStoreStub) ListProblemSubmissionCounts(context.Context, []int
 }
 
 func TestProblemReaderUsesOnlyReadStore(t *testing.T) {
-	reader := NewProblemReader(problemReaderStoreStub{}, testcaseArchiveReaderStub{})
+	reader := NewProblemReader(problemReaderStoreStub{}, testcaseArchiveReaderStub{}, nil)
 
-	got, err := reader.GetProblem(t.Context(), auth.Actor{UserID: 8, Role: auth.RoleUser}, 7)
+	got, err := reader.GetProblem(t.Context(), auth.Actor{UserID: 8, Roles: []auth.Role{auth.RoleUser}}, 7, 0)
 	if err != nil {
 		t.Fatalf("GetProblem() error = %v", err)
 	}
@@ -114,7 +97,7 @@ func (*problemAuthoringTxStub) LockProblemForUpdate(context.Context, int64) (Pro
 	return ProblemRecord{ID: 7, OwnerUserID: 3, Status: StatusDraft}, nil
 }
 
-func (*problemAuthoringTxStub) UpdateProblem(_ context.Context, id int64, _ UpdateProblemInput) (ProblemRecord, error) {
+func (*problemAuthoringTxStub) UpdateProblem(_ context.Context, id int64, _ UpdateProblemInput, _ string) (ProblemRecord, error) {
 	return ProblemRecord{ID: id, OwnerUserID: 3, Status: StatusDraft}, nil
 }
 
@@ -123,7 +106,7 @@ func (*problemAuthoringTxStub) SetProblemStatus(_ context.Context, id int64, sta
 }
 
 func (*problemAuthoringTxStub) ArchiveProblem(_ context.Context, id int64) (ProblemRecord, error) {
-	return ProblemRecord{ID: id, OwnerUserID: 3, Status: StatusArchived}, nil
+	return ProblemRecord{ID: id, OwnerUserID: 3, Status: StatusDraft}, nil
 }
 
 func (*problemAuthoringTxStub) RestoreProblem(_ context.Context, id int64) (ProblemRecord, error) {
@@ -134,57 +117,22 @@ func (*problemAuthoringTxStub) RecordAudit(context.Context, audit.Event) error {
 	return nil
 }
 
-func (*problemAuthoringTxStub) NextProblemStatementVersion(context.Context, int64) (int32, error) {
-	return 1, nil
+func (*problemAuthoringTxStub) SaveProblemStatement(_ context.Context, id int64, input CreateStatementInput, _ string) (Statement, error) {
+	return Statement{ProblemID: id, CreateStatementInput: input}, nil
 }
 
-func (*problemAuthoringTxStub) ClearCurrentProblemStatement(context.Context, int64) error {
-	return nil
-}
-
-func (*problemAuthoringTxStub) CreateProblemStatement(_ context.Context, problemID int64, version int32, input CreateStatementInput) (Statement, error) {
-	return Statement{ID: 1, ProblemID: problemID, Version: version, Title: input.Title}, nil
-}
-
-func (*problemAuthoringTxStub) ReplaceProblemTags(context.Context, int64, []TagInput) ([]Tag, error) {
-	return nil, nil
-}
-
-func (*problemAuthoringTxStub) NextTestcaseSetVersion(context.Context, int64) (int32, error) {
-	return 1, nil
-}
-
-func (*problemAuthoringTxStub) ClearCurrentTestcaseSet(context.Context, int64) error {
-	return nil
-}
-
-func (*problemAuthoringTxStub) CreateTestcaseSet(_ context.Context, problemID int64, version int32, storageKey, checksum string, sizeBytes int64, caseCount int32, createdBy int64) (TestcaseSetRecord, error) {
-	return TestcaseSetRecord{ID: 1, ProblemID: problemID, Version: version, StorageKey: storageKey, ChecksumSHA256: checksum, SizeBytes: sizeBytes, CaseCount: caseCount, CreatedBy: createdBy}, nil
-}
-
-func (*problemAuthoringTxStub) GetCurrentProblemStatement(context.Context, int64) (Statement, error) {
-	return Statement{}, nil
-}
-
-func (*problemAuthoringTxStub) GetCurrentTestcaseSet(context.Context, int64) (TestcaseSetRecord, error) {
-	return TestcaseSetRecord{}, nil
-}
-
-func (*problemAuthoringTxStub) GetLatestCompletedProblemCheckRun(context.Context, int64, int64, int64) (ProblemCheckRunRecord, error) {
-	return ProblemCheckRunRecord{}, nil
-}
-
-func (*problemAuthoringTxStub) ListProblemCheckFindings(context.Context, int64) ([]ProblemCheckFindingRecord, error) {
-	return nil, nil
+func (*problemAuthoringTxStub) ReplaceProblemTags(context.Context, int64, []string) error { return nil }
+func (*problemAuthoringTxStub) ClearCurrentTestcaseSet(context.Context, int64) error      { return nil }
+func (*problemAuthoringTxStub) CreateTestcaseSet(_ context.Context, set TestcaseSetRecord) (TestcaseSetRecord, error) {
+	return set, nil
 }
 
 func TestProblemAuthoringUsesOnlyAuthoringTransaction(t *testing.T) {
 	store := &problemAuthoringStoreStub{}
 	authoring := NewProblemAuthoring(store, testcaseArchiveWriterStub{})
 
-	created, err := authoring.CreateProblem(t.Context(), auth.Actor{UserID: 3, Roles: []auth.Role{auth.RoleAuthor}, Permissions: seededPermissions(auth.RoleAuthor)}, CreateProblemInput{
+	created, err := authoring.CreateProblem(t.Context(), auth.Actor{UserID: 3, Roles: []auth.Role{"author"}, Permissions: seededPermissions("author")}, CreateProblemInput{
 		Title:         "Sum",
-		Slug:          "sum",
 		Difficulty:    DifficultyEasy,
 		Visibility:    VisibilityPrivate,
 		TimeLimitMS:   1000,
@@ -201,71 +149,34 @@ func TestProblemAuthoringUsesOnlyAuthoringTransaction(t *testing.T) {
 type problemCheckStoreStub struct{}
 
 func (problemCheckStoreStub) GetProblem(context.Context, int64) (ProblemRecord, error) {
-	return ProblemRecord{ID: 7, OwnerUserID: 3, Status: StatusDraft}, nil
-}
-
-func (problemCheckStoreStub) GetCurrentProblemStatement(context.Context, int64) (Statement, error) {
-	return Statement{}, nil
+	return ProblemRecord{ID: 7, OwnerUserID: 3, Status: StatusDraft, TimeLimitMS: 1000, MemoryLimitKB: 262144}, nil
 }
 
 func (problemCheckStoreStub) GetCurrentTestcaseSet(context.Context, int64) (TestcaseSetRecord, error) {
-	return TestcaseSetRecord{}, nil
+	panic("a problem with no package should not try to load one")
 }
 
-func (problemCheckStoreStub) GetProblemCheckRun(_ context.Context, id int64) (ProblemCheckRunRecord, error) {
-	return ProblemCheckRunRecord{ID: id, ProblemID: 7, Status: ProblemCheckStatusCompleted}, nil
-}
-
-func (problemCheckStoreStub) ListProblemCheckFindings(context.Context, int64) ([]ProblemCheckFindingRecord, error) {
-	return nil, nil
-}
-
-func (problemCheckStoreStub) WithProblemCheckTx(ctx context.Context, fn func(context.Context, problemCheckTx) error) error {
-	return fn(ctx, problemCheckTxStub{})
-}
-
-type problemCheckTxStub struct{}
-
-func (problemCheckTxStub) CreateProblemCheckRun(_ context.Context, input CreateProblemCheckRunInput) (ProblemCheckRunRecord, error) {
-	return ProblemCheckRunRecord{ID: 1, ProblemID: input.ProblemID}, nil
-}
-
-func (problemCheckTxStub) CreateProblemCheckFindings(_ context.Context, inputs []CreateProblemCheckFindingInput) ([]ProblemCheckFindingRecord, error) {
-	records := make([]ProblemCheckFindingRecord, 0, len(inputs))
-	for index, input := range inputs {
-		records = append(records, ProblemCheckFindingRecord{ID: int64(index + 1), RunID: input.RunID, Code: input.Code})
+func TestProblemCheckServiceUsesOnlyReadPorts(t *testing.T) {
+	checks := NewProblemCheckService(problemCheckStoreStub{}, testcaseArchiveReaderStub{})
+	result, err := checks.RunProblemCheck(t.Context(), testActor(3, "author"), 7)
+	if err != nil || result.ProblemID != 7 || result.Summary.Valid {
+		t.Fatalf("check=%+v err=%v", result, err)
 	}
-	return records, nil
-}
-
-func (problemCheckTxStub) CompleteProblemCheckRun(_ context.Context, input CompleteProblemCheckRunInput) (ProblemCheckRunRecord, error) {
-	return ProblemCheckRunRecord{ID: input.ID, ProblemID: 7, Status: ProblemCheckStatusCompleted, FinishedAt: input.FinishedAt}, nil
-}
-
-func TestProblemCheckServiceUsesOnlyCheckStore(t *testing.T) {
-	checks := NewProblemCheckService(problemCheckStoreStub{}, testcaseArchiveReaderStub{}, func() time.Time { return time.Unix(10, 0).UTC() })
-
-	got, err := checks.GetProblemCheck(t.Context(), auth.Actor{UserID: 3, Roles: []auth.Role{auth.RoleAuthor}, Permissions: seededPermissions(auth.RoleAuthor)}, 7, 9)
-	if err != nil {
-		t.Fatalf("GetProblemCheck() error = %v", err)
-	}
-	if got.Run.ID != 9 || got.Run.ProblemID != 7 {
-		t.Fatalf("GetProblemCheck() = %+v", got)
-	}
+	assertFindingCodes(t, result.Findings, []string{"problem.statement_required", "problem.testcase_required"})
 }
 
 func TestProblemConstructorsRejectMissingRequiredDependencies(t *testing.T) {
-	reader := NewProblemReader(problemReaderStoreStub{}, testcaseArchiveReaderStub{})
+	reader := NewProblemReader(problemReaderStoreStub{}, testcaseArchiveReaderStub{}, nil)
 	authoring := NewProblemAuthoring(&problemAuthoringStoreStub{}, testcaseArchiveWriterStub{})
-	checks := NewProblemCheckService(problemCheckStoreStub{}, testcaseArchiveReaderStub{}, nil)
+	checks := NewProblemCheckService(problemCheckStoreStub{}, testcaseArchiveReaderStub{})
 
 	tests := []struct {
 		name string
 		new  func()
 	}{
-		{name: "reader store", new: func() { NewProblemReader(nil, testcaseArchiveReaderStub{}) }},
+		{name: "reader store", new: func() { NewProblemReader(nil, testcaseArchiveReaderStub{}, nil) }},
 		{name: "authoring store", new: func() { NewProblemAuthoring(nil, testcaseArchiveWriterStub{}) }},
-		{name: "check store", new: func() { NewProblemCheckService(nil, testcaseArchiveReaderStub{}, nil) }},
+		{name: "check store", new: func() { NewProblemCheckService(nil, testcaseArchiveReaderStub{}) }},
 		{name: "service reader", new: func() { NewService(nil, authoring, checks) }},
 		{name: "service authoring", new: func() { NewService(reader, nil, checks) }},
 		{name: "service checks", new: func() { NewService(reader, authoring, nil) }},

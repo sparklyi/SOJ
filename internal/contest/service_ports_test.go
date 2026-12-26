@@ -15,6 +15,10 @@ func (contestReaderStoreStub) GetContest(context.Context, int64) (ContestRecord,
 	return ContestRecord{ID: 1, OwnerUserID: 7, Visibility: VisibilityPublic, Status: StatusPublished}, nil
 }
 
+func (s contestReaderStoreStub) GetContestForResultVisibility(ctx context.Context, id int64) (ContestRecord, error) {
+	return s.GetContest(ctx, id)
+}
+
 func (contestReaderStoreStub) ListContests(context.Context, ListContestFilter) ([]ContestRecord, int64, error) {
 	return nil, 0, nil
 }
@@ -23,83 +27,65 @@ func (contestReaderStoreStub) ListContestsByCursor(context.Context, ListContestF
 	return nil, nil
 }
 
+func (contestReaderStoreStub) HasContestProblem(_ context.Context, _ int64, problemID int64) (bool, error) {
+	return problemID == 101, nil
+}
+
 func (contestReaderStoreStub) ListContestProblems(context.Context, int64) ([]ContestProblem, error) {
-	return []ContestProblem{{ProblemID: 101, Alias: "A"}}, nil
+	return []ContestProblem{{ProblemID: 101, Label: "A"}}, nil
 }
 
 func (contestReaderStoreStub) GetRegistration(context.Context, int64, int64) (ContestRegistration, error) {
 	return ContestRegistration{}, nil
 }
 
-func (contestReaderStoreStub) ListRegistrations(context.Context, int64) ([]ContestRegistration, error) {
-	return nil, nil
-}
-
 type contestAuthoringStoreStub struct{}
-
-func (contestAuthoringStoreStub) GetContest(context.Context, int64) (ContestRecord, error) {
-	return ContestRecord{ID: 1, OwnerUserID: 7, Visibility: VisibilityPublic, Status: StatusDraft}, nil
-}
-
-func (contestAuthoringStoreStub) ArchiveContest(_ context.Context, id int64) (ContestRecord, error) {
-	return ContestRecord{ID: id, Status: StatusArchived}, nil
-}
 
 func (contestAuthoringStoreStub) WithTx(ctx context.Context, fn func(context.Context, contestTransaction) error) error {
 	return fn(ctx, contestTransactionStub{})
 }
 
-type contestRegistrationWriterStub struct{}
-
-func (contestRegistrationWriterStub) CreateRegistration(_ context.Context, registration ContestRegistration) (ContestRegistration, error) {
-	return registration, nil
-}
-
 type scoreboardStoreStub struct{}
 
-func (scoreboardStoreStub) ListProblemResults(context.Context, int64) ([]ContestProblemResult, error) {
+func (scoreboardStoreStub) ReadScoreboard(_ context.Context, fn func(scoreboardReader) error) error {
+	return fn(newMemoryRepository())
+}
+
+func (scoreboardStoreStub) WriteStandings(_ context.Context, fn func(standingsWriter) error) error {
+	return fn(newMemoryRepository())
+}
+
+func (scoreboardStoreStub) ListContestsDueForStandings(context.Context, time.Time, int32) ([]int64, error) {
 	return nil, nil
-}
-
-func (scoreboardStoreStub) ListScoreboardRegistrations(context.Context, int64, scoreboardRowsQuery) ([]ContestRegistration, error) {
-	return nil, nil
-}
-
-func (scoreboardStoreStub) ListProblemResultsForUsers(context.Context, int64, []int64) ([]ContestProblemResult, error) {
-	return nil, nil
-}
-
-func (scoreboardStoreStub) ListTerminalSubmissions(context.Context, int64) ([]ContestSubmissionResult, error) {
-	return nil, nil
-}
-
-func (scoreboardStoreStub) ListScoreSnapshotCandidates(context.Context, time.Time, int32) ([]ScoreSnapshotCandidate, error) {
-	return nil, nil
-}
-
-func (scoreboardStoreStub) CreateScoreSnapshot(context.Context, ScoreboardSnapshot) (ScoreboardSnapshot, error) {
-	return ScoreboardSnapshot{}, nil
-}
-
-func (scoreboardStoreStub) LatestScoreSnapshot(context.Context, int64, ScoreboardView) (ScoreboardSnapshot, error) {
-	return ScoreboardSnapshot{}, nil
-}
-
-func (scoreboardStoreStub) ScoreSnapshotPage(context.Context, int64, ScoreboardView, int32, int32) (scoreSnapshotPageResult, error) {
-	return scoreSnapshotPageResult{}, nil
 }
 
 type contestTransactionStub struct{}
+
+func (contestTransactionStub) ContestTime(context.Context) (time.Time, error) {
+	return time.Now(), nil
+}
+
+func (contestTransactionStub) LockContest(_ context.Context, id int64) (ContestRecord, error) {
+	return ContestRecord{ID: id, OwnerUserID: 7, Status: StatusPublished, Visibility: VisibilityPublic, StartAt: time.Now().Add(time.Hour)}, nil
+}
+
+func (contestTransactionStub) CreateRegistration(_ context.Context, registration ContestRegistration) (ContestRegistration, error) {
+	return registration, nil
+}
+
+func (contestTransactionStub) DeleteRegistration(context.Context, int64, int64) error {
+	return nil
+}
 
 func (contestTransactionStub) CreateContest(context.Context, ContestRecord) (ContestRecord, error) {
 	return ContestRecord{ID: 1}, nil
 }
 
-func (contestTransactionStub) UpdateContest(context.Context, int64, ContestUpdateInput) (ContestRecord, error) {
+func (contestTransactionStub) UpdateContest(context.Context, ContestRecord) (ContestRecord, error) {
 	return ContestRecord{ID: 1}, nil
 }
 
-func (contestTransactionStub) ArchiveContest(context.Context, int64) (ContestRecord, error) {
+func (contestTransactionStub) SoftDeleteContest(context.Context, int64) (ContestRecord, error) {
 	return ContestRecord{ID: 1}, nil
 }
 
@@ -107,23 +93,23 @@ func (contestTransactionStub) RecordAudit(context.Context, audit.Event) error {
 	return nil
 }
 
-func (contestTransactionStub) ReplaceContestProblems(context.Context, int64, []ContestProblem) error {
+func (contestTransactionStub) ReplaceContestProblems(context.Context, auth.Actor, int64, []ContestProblem) error {
 	return nil
 }
 
 func TestContestComponentsUseFocusedPorts(t *testing.T) {
 	reader := NewContestReader(contestReaderStoreStub{}, nil)
 	authoring := NewContestAuthoring(contestAuthoringStoreStub{}, reader)
-	policy := NewContestPolicy(reader, contestRegistrationWriterStub{})
+	policy := NewContestPolicy(reader, contestAuthoringStoreStub{})
 	scoreboard := NewScoreboardService(reader, scoreboardStoreStub{})
 
-	if _, err := reader.GetContest(t.Context(), auth.Actor{UserID: 8, Role: auth.RoleUser}, 1); err != nil {
+	if _, err := reader.GetContest(t.Context(), auth.Actor{UserID: 8, Roles: []auth.Role{auth.RoleUser}}, 1); err != nil {
 		t.Fatalf("ContestReader.GetContest() error = %v", err)
 	}
-	if _, err := authoring.DeleteContest(t.Context(), auth.Actor{UserID: 99, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}, 1); err != nil {
+	if _, err := authoring.DeleteContest(t.Context(), auth.Actor{UserID: 99, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}, 1); err != nil {
 		t.Fatalf("ContestAuthoring.DeleteContest() error = %v", err)
 	}
-	if _, err := policy.Register(t.Context(), auth.Actor{UserID: 8, Role: auth.RoleUser}, 1, RegistrationInput{DisplayName: "alice", Email: "alice@example.com"}); err != nil {
+	if _, err := policy.Register(t.Context(), auth.Actor{UserID: 8, Roles: []auth.Role{auth.RoleUser}}, 1, RegistrationInput{DisplayName: "alice"}); err != nil {
 		t.Fatalf("ContestPolicy.Register() error = %v", err)
 	}
 	if _, err := scoreboard.GenerateDueScoreSnapshots(t.Context(), 1); err != nil {
@@ -136,11 +122,11 @@ func TestServiceAuthorizeContestRejudgeUsesReaderComponent(t *testing.T) {
 	service := NewService(
 		reader,
 		NewContestAuthoring(contestAuthoringStoreStub{}, reader),
-		NewContestPolicy(reader, contestRegistrationWriterStub{}),
+		NewContestPolicy(reader, contestAuthoringStoreStub{}),
 		NewScoreboardService(reader, scoreboardStoreStub{}),
 	)
 
-	if err := service.AuthorizeContestRejudge(t.Context(), auth.Actor{UserID: 99, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}, 1); err != nil {
+	if err := service.AuthorizeContestRejudge(t.Context(), auth.Actor{UserID: 99, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}, 1); err != nil {
 		t.Fatalf("AuthorizeContestRejudge() error = %v", err)
 	}
 }
@@ -154,12 +140,12 @@ func TestContestConstructorsRejectMissingDependencies(t *testing.T) {
 		{name: "reader store", new: func() { NewContestReader(nil, nil) }},
 		{name: "authoring store", new: func() { NewContestAuthoring(nil, reader) }},
 		{name: "authoring reader", new: func() { NewContestAuthoring(contestAuthoringStoreStub{}, nil) }},
-		{name: "policy reader", new: func() { NewContestPolicy(nil, contestRegistrationWriterStub{}) }},
+		{name: "policy reader", new: func() { NewContestPolicy(nil, contestAuthoringStoreStub{}) }},
 		{name: "policy writer", new: func() { NewContestPolicy(reader, nil) }},
 		{name: "scoreboard reader", new: func() { NewScoreboardService(nil, scoreboardStoreStub{}) }},
 		{name: "scoreboard store", new: func() { NewScoreboardService(reader, nil) }},
 		{name: "service reader", new: func() {
-			NewService(nil, NewContestAuthoring(contestAuthoringStoreStub{}, reader), NewContestPolicy(reader, contestRegistrationWriterStub{}), NewScoreboardService(reader, scoreboardStoreStub{}))
+			NewService(nil, NewContestAuthoring(contestAuthoringStoreStub{}, reader), NewContestPolicy(reader, contestAuthoringStoreStub{}), NewScoreboardService(reader, scoreboardStoreStub{}))
 		}},
 	}
 

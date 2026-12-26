@@ -16,22 +16,18 @@ import (
 func TestWorkerReadinessChecksRuntimeDependencies(t *testing.T) {
 	requestQueue := &readyQueue{}
 	resultQueue := &readyQueue{}
-	store := &readyObjectStore{}
-	runQueue := &readyQueue{}
 	readiness := newWorkerReadiness(
 		func(context.Context) error { return nil },
 		requestQueue,
-		runQueue,
 		resultQueue,
-		store,
 		nil,
 	)
 
 	if err := readiness.Check(context.Background()); err != nil {
 		t.Fatalf("Check() error = %v", err)
 	}
-	if !requestQueue.called || !runQueue.called || !resultQueue.called || !store.called {
-		t.Fatalf("readiness did not check all dependencies: request=%v run=%v result=%v storage=%v", requestQueue.called, runQueue.called, resultQueue.called, store.called)
+	if !requestQueue.called || !resultQueue.called {
+		t.Fatalf("readiness dependencies: request=%v result=%v", requestQueue.called, resultQueue.called)
 	}
 }
 
@@ -51,10 +47,10 @@ func TestJudgeAgentReadinessReportsSandboxProbeFailure(t *testing.T) {
 	}
 }
 
-func TestRunWorkerRecoverDeadTaskRequiresTaskID(t *testing.T) {
-	err := RunWorker(context.Background(), []string{"recover-dead-task"}, nil, nil)
-	if err == nil || !strings.Contains(err.Error(), "task-id is required") {
-		t.Fatalf("RunWorker error = %v, want task-id requirement", err)
+func TestWorkerRejectsUnsupportedSubcommand(t *testing.T) {
+	err := RunWorker(t.Context(), []string{"recover-dead-task"}, io.Discard, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "unsupported worker command") {
+		t.Fatalf("RunWorker error = %v, want an unsupported command", err)
 	}
 }
 
@@ -67,7 +63,7 @@ func TestRunReconcilerLoopGeneratesDueScoreSnapshots(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("runReconcilerLoop error = %v, want context canceled", err)
 	}
-	if !reconciler.claimed || !reconciler.reset || !reconciler.markedRuns {
+	if !reconciler.reset {
 		t.Fatalf("reconciler calls = %+v, want all reconciliation actions", reconciler)
 	}
 	if snapshots.calls != 1 || snapshots.limit != 16 {
@@ -75,24 +71,10 @@ func TestRunReconcilerLoopGeneratesDueScoreSnapshots(t *testing.T) {
 	}
 }
 
-type recordingWorkerReconciler struct {
-	claimed    bool
-	reset      bool
-	markedRuns bool
-}
-
-func (r *recordingWorkerReconciler) ClaimStaleTasks(context.Context, time.Duration, int) (int, error) {
-	r.claimed = true
-	return 0, nil
-}
+type recordingWorkerReconciler struct{ reset bool }
 
 func (r *recordingWorkerReconciler) ResetStaleTasks(context.Context, time.Duration) (int, error) {
 	r.reset = true
-	return 0, nil
-}
-
-func (r *recordingWorkerReconciler) MarkStaleRuns(context.Context, time.Duration) (int, error) {
-	r.markedRuns = true
 	return 0, nil
 }
 
@@ -165,4 +147,12 @@ func (s *readyObjectStore) Stat(context.Context, string) (storage.ObjectInfo, er
 func (s *readyObjectStore) Ready(context.Context) error {
 	s.called = true
 	return s.err
+}
+
+func TestRunOnlyAgentDoesNotRequireFormalStorageOrResults(t *testing.T) {
+	runs := &readyQueue{}
+	readiness := newJudgeAgentReadiness([]judgeRequestStream{{Name: "runs", Queue: runs}}, nil, nil, nil, nil)
+	if err := readiness.Check(t.Context()); err != nil || !runs.called {
+		t.Fatalf("runs readiness=%v called=%v", err, runs.called)
+	}
 }

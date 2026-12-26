@@ -1,33 +1,28 @@
-# Sundial Online Judge (SOJ) v2 Worker
+# SOJ worker
 
-The worker has two production responsibilities:
+## Dispatch and persistence
 
-- Dispatch pending `judge_tasks` rows from PostgreSQL to Redis Stream.
-- Consume judge result events from Redis Stream and write terminal results idempotently.
+The API commits each submission and its initial `judge_attempts` row together. A worker claims due attempts with `FOR UPDATE SKIP LOCKED`, reads the source and pinned test case metadata, and sends each request to Redis. The judge agent can read test archives without access to PostgreSQL.
 
-`soj-judge-agent` is the process that consumes judge request events, runs the JudgeCore pipeline, and publishes result events. The worker remains the only process in this path that writes business database state.
+The result consumer locks the attempt. It writes the verdict, test case measurements and any change to a participant's score in one transaction. It acknowledges Redis after commit. Duplicate deliveries leave completed attempts unchanged. A failed or canceled rejudge preserves the most recent valid verdict.
 
-PostgreSQL is the source of truth. Redis Stream messages are delivery hints and may be duplicated. Worker updates must tolerate duplicate messages and repeated terminal writes without changing `judged_at` or `finished_at`.
+| Stream | Default consumer group | Payload |
+| --- | --- | --- |
+| `soj:judge:tasks` | `judge-agents` | Formal source, language, limits and test archive reference |
+| `soj:judge:results` | `judge-result-consumers` | Formal result and attempt ID |
+| `soj:judge:runs` | `judge-run-agents` | Temporary self-run ID |
 
-## Redis Stream Defaults
+Each stream has one consumer group, which may contain many consumers. Consumers reclaim abandoned messages and remove acknowledged payloads. Keep Redis private and restrict backups since unacknowledged requests contain source. A malformed request or result is isolated in a dead-letter stream with only its identifiers and a fixed reason. It cannot overwrite the last valid result. Redis and database failures leave pending deliveries available for retry.
 
-- Stream: `soj:judge:tasks`
-- Consumer group: `judge-workers`
-- Batch size: `16`
-- Block time: `5s`
-- Stale claim threshold: `5m` for pending dispatch claims.
-- Stale running/reset threshold: `30m` for task and run reconciliation.
+The API writes self-run inputs and enqueues the ID atomically. The agent saves the result directly in Redis, discards the source and input, and releases the user's concurrency slot. The in-flight deadline comes from `judge.timeout`. Finished runs default to ten minutes of retention, controlled by `judge.run_result_ttl`. Expired runs return HTTP 404.
 
-## Dead Letter Policy
+## Recovery
 
-When a task exhausts retries, the worker first marks PostgreSQL `judge_tasks.status = dead` and records a finished `system_error` attempt as the submission’s effective result (`submissions.status = judged`). It then writes a dead-letter message to `soj:judge:tasks:dead` and acknowledges the original Redis message. If dead-letter publishing fails, PostgreSQL remains the operational source of truth.
+A failed dispatch retries with the same attempt ID and an incremented retry count. The reconciler allows at least 30 minutes for a missing result. For a long test set, it extends that budget using the number of cases and the time limit pinned at dispatch. The judge agent refreshes its Redis delivery while the sandbox is running. Exhaustion records a system failure. Inspect the trace and error summary, fix the dependency, then use the rejudge API to start a new attempt.
 
 ## Local Judge
 
-Docker Compose defaults to the internal `fake://accepted` path. It returns accepted results and the
-Compose seed job can insert one fake language for fast local async-flow tests. On startup, the API
-reconciles the mounted language profiles into the catalog. The real-code smoke requires an enabled
-`soj-agent/go` catalog entry from that API startup step.
+The API synchronizes mounted language profiles on startup. Local Compose uses a deterministic fake judge. The real-code smoke test expects the `go` profile to be enabled.
 
 To run the local real-code path, start Compose with:
 
@@ -47,12 +42,12 @@ The `process` backend is only for `dev`, `test`, and `local`; it is not a produc
 The worker exposes Prometheus metrics on its health server at `GET /metrics`.
 
 - `soj_worker_judge_task_dispatch_total`: dispatch attempts from PostgreSQL to Redis Stream, labeled by result.
-- `soj_worker_judge_tasks_total`: processed Redis Stream messages, labeled by result such as `success`, `retry`, `dead`, `skipped`, and `error`.
-- `soj_worker_judge_task_duration_seconds`: processing latency for a judge task message.
+- `soj_worker_result_consumer_messages_total` and `soj_worker_result_consumer_duration_seconds` measure result processing.
+- `soj_worker_reconciliation_total` counts stale attempts handled and reconciliation errors.
 
-## Scoreboard Snapshots
+## Contest standings
 
-Contest scoreboards read the latest frozen/final snapshot and return `503 scoreboard_not_ready` until the worker publishes one. The worker reconciliation loop generates missing frozen snapshots after `freeze_at` and missing final snapshots after `end_at`. Live scoreboards read the maintained registration projection with keyset pagination; pass `page_size` and the returned opaque `cursor` to walk the ranking.
+The worker publishes one row per participant in `contest_frozen_standings` and the publication time on `contests` in the same transaction. The cutoff uses submission and judge completion times. The final board uses current participant scores after the contest ends and all judging completes. A new contest rejudge clears `standings_finalized_at` until the next settlement. A requested board that is not ready returns HTTP 503.
 
 ## Rejudge Batches
 
@@ -65,8 +60,6 @@ curl -sS -X POST "$SOJ_API_URL/api/v1/rejudge-batches" \
   -d '{"problem_id":123,"reason":"testcase correction"}'
 ```
 
-The batch transaction fixes the eligible submission set, resets only `done` or `dead` judge tasks, and queues the submissions. Worker dispatch creates a higher numbered judge attempt linked by `rejudge_batch_id`. Duplicate request/result messages reuse the same attempt and guarded item transitions prevent double-counting.
+A batch targets practice submissions for one problem or submissions in one ended contest. It pins the current limits and test case set on new attempts. Its progress is aggregated from `judge_attempts.rejudge_batch_id`. Cancellation stops only queued attempts that have never been dispatched. In-flight attempts finish normally.
 
-Cancellation only stops items that are still queued. If cancellation races with dispatch, the API returns `rejudge.cancel_race`; retry after the in-flight item reaches running. Running attempts may finish and their results are not rolled back.
-
-For diagnosis, correlate `rejudge_batches.id`, item `task_id`/`attempt_id`, `judge_attempts.rejudge_batch_id`, stream event ids, and `trace_id`.
+Correlate `rejudge_batches.id`, `judge_attempts.id`, `submission_id` and `trace_id` for diagnostics.

@@ -77,7 +77,13 @@ func (RBACProblemPolicy) CanViewReviewQueue(actor auth.Actor) error {
 }
 
 func (RBACProblemPolicy) CanViewReviewEvents(actor auth.Actor, problem ProblemRecord) error {
-	if hasProblemPermission(actor, authz.PermissionProblemManageAll) || hasProblemPermission(actor, authz.PermissionProblemReview) {
+	if hasProblemPermission(actor, authz.PermissionProblemManageAll) {
+		return nil
+	}
+	if !problem.DeletedAt.IsZero() {
+		return problemNotFound()
+	}
+	if hasProblemPermission(actor, authz.PermissionProblemReview) {
 		return nil
 	}
 	if actor.UserID == problem.OwnerUserID {

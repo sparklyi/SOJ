@@ -36,6 +36,12 @@ func (s *Service) ListEvents(ctx context.Context, actor auth.Actor, filter ListF
 	if filter.Action != "" && !filter.Action.Valid() {
 		return EventList{}, apperror.BadRequest("audit.invalid_action", "action is invalid")
 	}
+	if filter.ObjectID < 0 {
+		return EventList{}, apperror.BadRequest("audit.invalid_object_id", "object_id must be positive")
+	}
+	if filter.ActorID < 0 {
+		return EventList{}, apperror.BadRequest("audit.invalid_actor_id", "actor_id must be positive")
+	}
 	if filter.Page <= 0 {
 		filter.Page = 1
 	}

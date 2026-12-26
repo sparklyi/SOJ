@@ -3,12 +3,20 @@ package problem
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io/fs"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
 
 func archiveZipWithMethod(t *testing.T, method uint16, files map[string]string) []byte {
 	t.Helper()
@@ -287,5 +295,55 @@ func BenchmarkSortTestcaseKeys(b *testing.B) {
 	for b.Loop() {
 		copy(work, fixture)
 		sortTestcaseKeys(work)
+	}
+}
+
+func TestArchiveRejectsInvalidPathsAndLinks(t *testing.T) {
+	for _, name := range []string{"../1.in", "cases/../1.ans", "/cases/1.in", `C:\cases\1.ans`, `..\evil.in`, "bad\x00.in"} {
+		t.Run(name, func(t *testing.T) {
+			data := zipArchive(t, map[string]string{"1.in": "1", "1.ans": "1", name: "x"})
+			_, findings := ValidateArchive(bytes.NewReader(data), int64(len(data)))
+			if !hasFindingCode(findings, codeFileNameInvalid) && !hasFindingCode(findings, codeZipInvalid) {
+				t.Fatalf("unsafe member %q accepted: %+v", name, findings)
+			}
+		})
+	}
+	var buffer bytes.Buffer
+	z := zip.NewWriter(&buffer)
+	h := &zip.FileHeader{Name: "1.in"}
+	h.SetMode(fs.ModeSymlink | 0777)
+	w, err := z.CreateHeader(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.Write([]byte("target")); err != nil {
+		t.Fatal(err)
+	}
+	if err = z.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, findings := ValidateArchive(bytes.NewReader(buffer.Bytes()), int64(buffer.Len()))
+	if !hasFindingCode(findings, codeFileNameInvalid) {
+		t.Fatalf("symlink not rejected: %+v", findings)
+	}
+}
+
+func TestVerifyArchiveBoundsChecksumToDeclaredSize(t *testing.T) {
+	archive := zipArchive(t, map[string]string{"1.in": "x", "1.ans": "y"})
+	reader := bytes.NewReader(append(archive, []byte("not part of this object")...))
+	manifest, findings := VerifyArchive(reader, int64(len(archive)), sha256Hex(archive))
+	if HasErrorFindings(findings) || len(manifest.Cases) != 1 {
+		t.Fatalf("manifest=%+v findings=%+v", manifest, findings)
+	}
+	for _, tc := range []struct {
+		size   int64
+		digest string
+	}{
+		{int64(len(archive)), ""}, {int64(len(archive) + 1), sha256Hex(archive)},
+	} {
+		_, findings = VerifyArchive(bytes.NewReader(archive), tc.size, tc.digest)
+		if !hasFindingCode(findings, codeArchiveCorrupted) {
+			t.Fatalf("expected verification failure: %+v", findings)
+		}
 	}
 }

@@ -17,10 +17,7 @@ import (
 // newRunEngine resolves the engine that executes self-runs (the playground and
 // the problem page's "run" button) inside this process.
 //
-// A nil engine is a real answer, not a failure: it means runs are enqueued for
-// the judge-agent to execute, which is the production path. Only the agent holds
-// a sandbox, so the API must not run untrusted code -- and now that runs travel
-// the same async pipeline as submissions, it does not have to.
+// In agent mode, the API queues a run ID and only the agent executes code.
 //
 // local:// is the one endpoint that executes here. It exists for single-node
 // deployments and local development, and it is deliberately narrow:
@@ -97,26 +94,6 @@ func newLocalRunEngine(cfg config.Config, languages *language.Catalog, logger *s
 		core:      judgecore.New(judgecore.Options{Sandbox: runner, CleanupTimeout: cfg.Judge.CleanupTimeout}),
 		languages: languages,
 	}, nil
-}
-
-// inlineJudgeEngine is the judging capability the worker's inline path needs.
-// It lives here, next to its only caller, rather than in the judge package.
-type inlineJudgeEngine interface {
-	Judge(ctx context.Context, request judge.Request) (judge.Result, error)
-}
-
-// workerJudgeEngine resolves the engine behind the worker's inline judging
-// path. In production it is unavailable on purpose: judging happens on the
-// judge agent, and an engine that says so beats one that silently accepts.
-func workerJudgeEngine(cfg config.JudgeConfig) inlineJudgeEngine {
-	endpoint := strings.TrimSpace(cfg.Endpoint)
-	if endpoint == "" {
-		endpoint = judge.DefaultAgentEndpoint
-	}
-	if strings.HasPrefix(endpoint, "fake://") {
-		return fakeJudgeEngine(endpoint)
-	}
-	return judge.NewUnavailableEngine(endpoint)
 }
 
 // fakeJudgeEngine returns the concrete engine so callers can use it as either a

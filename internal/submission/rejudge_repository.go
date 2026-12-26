@@ -2,268 +2,273 @@ package submission
 
 import (
 	"context"
-	"errors"
-	"sort"
-	"time"
+	"slices"
+	"strings"
 
 	"SOJ/internal/apperror"
-	"SOJ/internal/postgres"
+	"SOJ/internal/authz"
 	"SOJ/internal/postgres/db"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func (r *SQLRepository) CreateRejudgeBatchWithItems(ctx context.Context, input CreateRejudgeBatchRecordInput) (RejudgeBatchRecord, error) {
-	if r.txRunner == nil {
-		return RejudgeBatchRecord{}, errors.New("transaction runner is required to create rejudge batch")
+	if !validRejudgeTarget(input.ProblemID, input.ContestID) {
+		return RejudgeBatchRecord{}, apperror.BadRequest("rejudge.target_invalid", "exactly one rejudge target is required")
+	}
+	input.Reason = strings.TrimSpace(input.Reason)
+	if input.Reason == "" || !validText(input.Reason, 500) {
+		return RejudgeBatchRecord{}, apperror.BadRequest("rejudge.reason_invalid", "invalid rejudge reason")
 	}
 	var batch RejudgeBatchRecord
-	err := postgres.WithTx(ctx, r.txRunner, func(tx pgx.Tx) error {
-		q := r.q.WithTx(tx)
-		var submissions []db.Submission
-		var err error
-		switch {
-		case input.ProblemID != nil:
-			submissions, err = q.ListEligibleProblemSubmissionsForRejudge(ctx, *input.ProblemID)
-		case input.ContestID != nil:
-			submissions, err = q.ListEligibleContestSubmissionsForRejudge(ctx, pgtype.Int8{Int64: *input.ContestID, Valid: true})
-		default:
-			return errors.New("rejudge target is required")
+	err := r.withTx(ctx, func(q *db.Queries, _ pgx.Tx) error {
+		if err := lockRejudgeTarget(ctx, q, input); err != nil {
+			return err
 		}
+		params := db.CreateRejudgeBatchParams{
+			ProblemID: int8Ptr(input.ProblemID), ContestID: int8Ptr(input.ContestID),
+			RequestedByUserID: input.RequestedByUserID, RequestReason: input.Reason,
+			RequestedAt: timestamptz(input.RequestedAt),
+		}
+		id, err := q.CreateRejudgeBatch(ctx, params)
 		if err != nil {
 			return err
 		}
-		if len(submissions) == 0 {
-			return ErrNoRejudgeSubmissions
-		}
-		submissionIDs := make([]int64, 0, len(submissions))
-		for _, candidate := range submissions {
-			submissionIDs = append(submissionIDs, candidate.ID)
-		}
-		tasks, err := q.ListJudgeTasksBySubmissionIDs(ctx, submissionIDs)
-		if err != nil {
-			return err
-		}
-		tasksBySubmission := make(map[int64]db.JudgeTask, len(tasks))
-		for _, task := range tasks {
-			tasksBySubmission[task.SubmissionID.Int64] = task
-		}
-		type rejudgeTarget struct {
-			submission db.Submission
-			task       db.JudgeTask
-		}
-		targets := make([]rejudgeTarget, 0, len(submissions))
-		for _, candidate := range submissions {
-			task, ok := tasksBySubmission[candidate.ID]
-			if !ok {
-				return pgx.ErrNoRows
-			}
-			targets = append(targets, rejudgeTarget{submission: candidate, task: task})
-		}
-		sort.Slice(targets, func(i, j int) bool {
-			if targets[i].task.ID != targets[j].task.ID {
-				return targets[i].task.ID < targets[j].task.ID
-			}
-			return targets[i].submission.ID < targets[j].submission.ID
-		})
-		for i := range targets {
-			lockedTask, err := q.LockJudgeTaskByID(ctx, targets[i].task.ID)
-			if err != nil {
-				return err
-			}
-			targets[i].task = lockedTask
-		}
-		sort.Slice(targets, func(i, j int) bool {
-			if targets[i].submission.ID != targets[j].submission.ID {
-				return targets[i].submission.ID < targets[j].submission.ID
-			}
-			return targets[i].task.ID < targets[j].task.ID
-		})
-		for i := range targets {
-			lockedSubmission, err := q.LockSubmissionByID(ctx, targets[i].submission.ID)
-			if err != nil {
-				return err
-			}
-			targets[i].submission = lockedSubmission
-			if !terminalStatus(lockedSubmission.Status) || (targets[i].task.Status != "done" && targets[i].task.Status != "dead") {
-				return apperror.Conflict("rejudge.task_not_ready", "submission judge task is not done or dead")
-			}
-		}
-		row, err := q.CreateRejudgeBatch(ctx, db.CreateRejudgeBatchParams{
-			ProblemID: int8Ptr(input.ProblemID), ContestID: int8Ptr(input.ContestID), RequestedBy: input.RequestedBy,
-			Status: RejudgeBatchStatusQueued, Reason: input.Reason, Filters: []byte(`{}`), TotalCount: int32(len(targets)),
+		count, err := q.CreateRejudgeAttempts(ctx, db.CreateRejudgeAttemptsParams{
+			BatchID: id, ProblemID: params.ProblemID, ContestID: params.ContestID,
 		})
 		if err != nil {
 			return err
 		}
-		batch = rejudgeBatchRecord(row)
-		for _, target := range targets {
-			if _, err := q.CreateRejudgeBatchItem(ctx, db.CreateRejudgeBatchItemParams{BatchID: batch.ID, SubmissionID: target.submission.ID, TaskID: target.task.ID}); err != nil {
+		if count == 0 {
+			return ErrNoRejudgeSubmissions // rolls back the header too
+		}
+		if input.ContestID != nil {
+			if err := q.ClearRejudgeStandingsFinalization(ctx, *input.ContestID); err != nil {
 				return err
 			}
-			projectionLock, err := lockContestProblemProjection(ctx, q, submissionRecord(target.submission))
-			if err != nil {
-				return err
-			}
-			if _, err := q.PrepareJudgeTaskForRejudge(ctx, db.PrepareJudgeTaskForRejudgeParams{NextRunAt: timestamptz(input.NextRunAt), ID: target.task.ID, SubmissionID: validInt8(target.submission.ID)}); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return apperror.Conflict("rejudge.task_not_ready", "submission judge task is not done or dead")
-				}
-				return err
-			}
-			if _, err := q.PrepareSubmissionForRejudge(ctx, target.submission.ID); err != nil {
-				return err
-			}
-			if err := rebuildContestProblemResult(ctx, q, submissionRecord(target.submission), projectionLock); err != nil {
-				return err
-			}
+		}
+		batch, err = getRejudgeBatch(ctx, q, id)
+		return err
+	})
+	if err != nil {
+		return RejudgeBatchRecord{}, err
+	}
+	return batch, nil
+}
+
+// The HTTP policy can run before another transaction edits the target or its
+// grants. Authorize against the locked target before adding any members.
+func lockRejudgeTarget(ctx context.Context, q *db.Queries, input CreateRejudgeBatchRecordInput) error {
+	if input.ProblemID != nil {
+		if _, err := q.LockRejudgeProblem(ctx, *input.ProblemID); err != nil {
+			return mapNotFound(err, "problem.not_ready", "problem is not published")
+		}
+		return authorizeRejudgeActor(ctx, q, input.RequestedByUserID, nil, 0)
+	}
+	contest, err := q.LockRejudgeContest(ctx, *input.ContestID)
+	if err != nil {
+		return mapNotFound(err, "contest.not_found", "contest not found")
+	}
+	if err := authorizeRejudgeActor(ctx, q, input.RequestedByUserID, input.ContestID, contest.OwnerUserID); err != nil {
+		return err
+	}
+	now, err := q.SubmissionClock(ctx)
+	if err != nil {
+		return err
+	}
+	if contest.Status != publishedContest || now.Time.Before(contest.EndAt.Time) {
+		return apperror.Conflict("rejudge.contest_not_ended", "contest must be ended before rejudge")
+	}
+	return q.LockContestRejudgeProblems(ctx, contest.ID)
+}
+
+func authorizeRejudgeActor(ctx context.Context, q *db.Queries, actorID int64, contestID *int64, ownerID int64) error {
+	account, err := lockSubmissionAccount(ctx, q, actorID, contestID)
+	if err != nil {
+		return err
+	}
+	if contestID == nil {
+		if !slices.Contains(account.Permissions, string(authz.PermissionSubmissionRejudge)) {
+			return apperror.Forbidden("rejudge.not_allowed", "rejudge permission required")
 		}
 		return nil
-	})
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-		return RejudgeBatchRecord{}, apperror.Conflict("rejudge.active_conflict", "a submission already belongs to an active rejudge batch")
 	}
-	return batch, err
+	if !managesSubmissionContest(account, ownerID) && !slices.Contains(account.Permissions, string(authz.PermissionContestJudge)) {
+		return apperror.Forbidden("contest.not_allowed", "contest judge permission required")
+	}
+	return nil
+}
+
+func (r *SQLRepository) GetRejudgeTarget(ctx context.Context, id int64) (RejudgeBatchTarget, error) {
+	row, err := r.q.GetRejudgeTarget(ctx, id)
+	return RejudgeBatchTarget{ProblemID: int8Value(row.ProblemID), ContestID: int8Value(row.ContestID)},
+		mapNotFound(err, "rejudge.not_found", "rejudge batch not found")
+}
+
+// The target was authorized outside the transaction. All mutable fields,
+// including the aggregate progress and individual items, share a snapshot.
+func (r *SQLRepository) GetRejudgeBatchDetail(ctx context.Context, id int64) (RejudgeBatchDetail, error) {
+	var detail RejudgeBatchDetail
+	err := r.withReadSnapshot(ctx, func(q *db.Queries) error {
+		var err error
+		detail.Batch, err = getRejudgeBatch(ctx, q, id)
+		if err != nil {
+			return err
+		}
+		detail.Items, err = listRejudgeBatchItems(ctx, q, id)
+		return err
+	})
+	if err != nil {
+		return RejudgeBatchDetail{}, err
+	}
+	return detail, nil
 }
 
 func (r *SQLRepository) GetRejudgeBatch(ctx context.Context, id int64) (RejudgeBatchRecord, error) {
-	row, err := r.q.GetRejudgeBatchByID(ctx, id)
-	return rejudgeBatchRecord(row), mapNotFound(err, "rejudge.not_found", "rejudge batch not found")
+	return getRejudgeBatch(ctx, r.q, id)
+}
+
+func getRejudgeBatch(ctx context.Context, q *db.Queries, id int64) (RejudgeBatchRecord, error) {
+	rows, err := q.ListRejudgeBatches(ctx, db.ListRejudgeBatchesParams{BatchID: int8Ptr(&id), Limit: 1})
+	if err != nil {
+		return RejudgeBatchRecord{}, err
+	}
+	if len(rows) == 0 {
+		return RejudgeBatchRecord{}, apperror.NotFound("rejudge.not_found", "rejudge batch not found")
+	}
+	return rejudgeBatchRecord(rows[0]), nil
 }
 
 func (r *SQLRepository) ListRejudgeBatches(ctx context.Context, input ListRejudgeBatchesInput) ([]RejudgeBatchRecord, int64, error) {
 	params := db.ListRejudgeBatchesParams{
-		ProblemID: int8Ptr(input.ProblemID), ContestID: int8Ptr(input.ContestID), RequestedBy: int8Ptr(input.RequestedBy),
-		Status: textPtr(input.Status), Offset: input.Offset, Limit: input.Limit,
+		ViewerID:  input.viewerID,
+		ProblemID: int8Ptr(input.ProblemID), ContestID: int8Ptr(input.ContestID),
+		RequestedByUserID: int8Ptr(input.RequestedByUserID), Status: textPtr(input.Status),
+		Offset: input.Offset, Limit: input.Limit,
 	}
-	rows, err := r.q.ListRejudgeBatches(ctx, params)
+	var rows []db.ListRejudgeBatchesRow
+	var total int64
+	err := r.withReadSnapshot(ctx, func(q *db.Queries) error {
+		var err error
+		rows, err = q.ListRejudgeBatches(ctx, params)
+		if err != nil {
+			return err
+		}
+		// An out-of-range page has no row carrying the window count.
+		countRows := rows
+		if len(rows) == 0 && params.Offset > 0 {
+			params.Offset, params.Limit = 0, 1
+			countRows, err = q.ListRejudgeBatches(ctx, params)
+			if err != nil {
+				return err
+			}
+		}
+		if len(countRows) > 0 {
+			total = countRows[0].MatchingCount
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, 0, err
 	}
-	total, err := r.q.CountRejudgeBatches(ctx, db.CountRejudgeBatchesParams{ProblemID: params.ProblemID, ContestID: params.ContestID, RequestedBy: params.RequestedBy, Status: params.Status})
-	if err != nil {
-		return nil, 0, err
-	}
-	out := make([]RejudgeBatchRecord, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, rejudgeBatchRecord(row))
+	out := make([]RejudgeBatchRecord, len(rows))
+	for i, row := range rows {
+		out[i] = rejudgeBatchRecord(row)
 	}
 	return out, total, nil
 }
 
+func rejudgeBatchRecord(row db.ListRejudgeBatchesRow) RejudgeBatchRecord {
+	b := row.RejudgeBatch
+	return RejudgeBatchRecord{
+		ID: b.ID, ProblemID: int8Value(b.ProblemID), ContestID: int8Value(b.ContestID),
+		RequestedByUserID: b.RequestedByUserID, RequestReason: b.RequestReason, RequestedAt: b.RequestedAt.Time,
+		CanceledByUserID: int8Value(b.CanceledByUserID), CancelReason: textValue(b.CancelReason), CanceledAt: timeValue(b.CanceledAt),
+		Status: row.BatchStatus, TotalCount: row.TotalCount, CompletedCount: row.CompletedCount,
+		FailedCount: row.FailedCount, CanceledCount: row.CanceledCount, FinishedAt: timeValue(row.FinishedAt),
+	}
+}
+
 func (r *SQLRepository) ListRejudgeBatchItems(ctx context.Context, batchID int64) ([]RejudgeBatchItemRecord, error) {
-	rows, err := r.q.ListRejudgeBatchItems(ctx, batchID)
+	return listRejudgeBatchItems(ctx, r.q, batchID)
+}
+
+func listRejudgeBatchItems(ctx context.Context, q *db.Queries, batchID int64) ([]RejudgeBatchItemRecord, error) {
+	rows, err := q.ListRejudgeBatchItems(ctx, int8Ptr(&batchID))
 	if err != nil {
 		return nil, err
 	}
-	out := make([]RejudgeBatchItemRecord, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, rejudgeBatchItemRecord(row))
+	out := make([]RejudgeBatchItemRecord, len(rows))
+	for i, row := range rows {
+		out[i] = RejudgeBatchItemRecord{
+			BatchID: batchID, AttemptID: row.ID, SubmissionID: row.SubmissionID, Status: rejudgeItemStatus(row.Status),
+			CreatedAt: row.CreatedAt.Time, DispatchedAt: timeValue(row.DispatchedAt),
+			FinishedAt: timeValue(row.FinishedAt), UpdatedAt: row.UpdatedAt.Time,
+		}
 	}
 	return out, nil
 }
 
-func (r *SQLRepository) CancelRejudgeBatch(ctx context.Context, id int64, reason string) (RejudgeBatchRecord, error) {
-	if r.txRunner == nil {
-		return RejudgeBatchRecord{}, errors.New("transaction runner is required to cancel rejudge batch")
+func rejudgeItemStatus(status int16) string {
+	switch status {
+	case attemptQueued:
+		return RejudgeItemStatusQueued
+	case attemptDispatching, attemptDispatched:
+		return RejudgeItemStatusRunning
+	case attemptCompleted:
+		return RejudgeItemStatusCompleted
+	case attemptCanceled:
+		return RejudgeItemStatusCanceled
+	default:
+		return RejudgeItemStatusFailed
+	}
+}
+
+func (r *SQLRepository) CancelRejudgeBatch(ctx context.Context, id, actorID int64, reason string) (RejudgeBatchRecord, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" || !validText(reason, 500) {
+		return RejudgeBatchRecord{}, apperror.BadRequest("rejudge.reason_invalid", "invalid cancellation reason")
 	}
 	var batch RejudgeBatchRecord
-	err := postgres.WithTx(ctx, r.txRunner, func(tx pgx.Tx) error {
-		q := r.q.WithTx(tx)
-		current, err := q.GetRejudgeBatchByID(ctx, id)
+	err := r.withTx(ctx, func(q *db.Queries, _ pgx.Tx) error {
+		current, err := q.LockRejudgeBatch(ctx, id)
 		if err != nil {
 			return mapNotFound(err, "rejudge.not_found", "rejudge batch not found")
 		}
-		allItems, err := q.ListRejudgeBatchItems(ctx, id)
-		if err != nil {
+		// No new attempts are created here. Lock only the batch, not the
+		// contest: a late result may already hold a member lock while taking
+		// a shared contest lock for scoring.
+		var ownerID int64
+		if current.ContestID.Valid {
+			contest, err := q.GetContestForResultVisibility(ctx, current.ContestID.Int64)
+			if err != nil {
+				return mapNotFound(err, "contest.not_found", "contest not found")
+			}
+			ownerID = contest.OwnerUserID
+		}
+		if err := authorizeRejudgeActor(ctx, q, actorID, int8Value(current.ContestID), ownerID); err != nil {
 			return err
 		}
-		queuedItems := make([]db.RejudgeBatchItem, 0, len(allItems))
-		for _, item := range allItems {
-			if item.Status == RejudgeItemStatusQueued {
-				queuedItems = append(queuedItems, item)
-			}
-		}
-		sort.Slice(queuedItems, func(i, j int) bool {
-			if queuedItems[i].TaskID != queuedItems[j].TaskID {
-				return queuedItems[i].TaskID < queuedItems[j].TaskID
-			}
-			return queuedItems[i].ID < queuedItems[j].ID
-		})
-		for _, item := range queuedItems {
-			if _, err := q.LockJudgeTaskByID(ctx, item.TaskID); err != nil {
-				return err
-			}
-		}
-		sort.Slice(queuedItems, func(i, j int) bool {
-			if queuedItems[i].SubmissionID != queuedItems[j].SubmissionID {
-				return queuedItems[i].SubmissionID < queuedItems[j].SubmissionID
-			}
-			return queuedItems[i].ID < queuedItems[j].ID
-		})
-		lockedSubmissions := make(map[int64]db.Submission, len(queuedItems))
-		for _, item := range queuedItems {
-			submissionRow, err := q.LockSubmissionByID(ctx, item.SubmissionID)
+		if !current.CanceledAt.Valid {
+			n, err := q.CancelRejudgeBatch(ctx, db.CancelRejudgeBatchParams{
+				ID: id, CanceledByUserID: int8Ptr(&actorID), CancelReason: text(reason),
+			})
 			if err != nil {
 				return err
 			}
-			lockedSubmissions[item.SubmissionID] = submissionRow
-		}
-		items, err := q.CancelQueuedRejudgeBatchItems(ctx, db.CancelQueuedRejudgeBatchItemsParams{ErrorMessage: text(reason), BatchID: id})
-		if err != nil {
-			return err
-		}
-		for _, item := range items {
-			if _, err := q.CancelPendingJudgeTaskForRejudge(ctx, db.CancelPendingJudgeTaskForRejudgeParams{LastError: text(reason), ID: item.TaskID}); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return apperror.Conflict("rejudge.cancel_race", "a queued rejudge item started while cancellation was requested")
-				}
-				return err
+			if n == 0 {
+				return apperror.Conflict("rejudge.not_cancelable", "rejudge batch has already finished")
 			}
-			submissionRow := lockedSubmissions[item.SubmissionID]
-			projectionLock, err := lockContestProblemProjection(ctx, q, submissionRecord(submissionRow))
-			if err != nil {
-				return err
-			}
-			restored, err := q.RestoreSubmissionAfterCanceledRejudge(ctx, item.SubmissionID)
-			if err != nil {
-				return err
-			}
-			if err := rebuildContestProblemResult(ctx, q, submissionRecord(restored), projectionLock); err != nil {
+			if err := q.CancelPendingRejudgeAttempts(ctx, int8Ptr(&id)); err != nil {
 				return err
 			}
 		}
-		row, err := q.CancelRejudgeBatch(ctx, db.CancelRejudgeBatchParams{
-			CanceledCount: current.CanceledCount + int32(len(items)), ErrorMessage: text(reason), FinishedAt: timestamptz(time.Now().UTC()), ID: id,
-		})
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return apperror.Conflict("rejudge.not_cancelable", "rejudge batch cannot be canceled")
-			}
-			return err
-		}
-		batch = rejudgeBatchRecord(row)
-		return nil
+		batch, err = getRejudgeBatch(ctx, q, id)
+		return err
 	})
-	return batch, err
-}
-
-func rejudgeBatchRecord(row db.RejudgeBatch) RejudgeBatchRecord {
-	return RejudgeBatchRecord{
-		ID: row.ID, ProblemID: int8Value(row.ProblemID), ContestID: int8Value(row.ContestID), RequestedBy: row.RequestedBy,
-		Status: row.Status, Reason: row.Reason, TotalCount: row.TotalCount, CompletedCount: row.CompletedCount,
-		FailedCount: row.FailedCount, CanceledCount: row.CanceledCount, ErrorMessage: textValue(row.ErrorMessage),
-		StartedAt: timeValue(row.StartedAt), FinishedAt: timeValue(row.FinishedAt), CreatedAt: row.CreatedAt.Time, UpdatedAt: row.UpdatedAt.Time,
+	if err != nil {
+		return RejudgeBatchRecord{}, err
 	}
-}
-
-func rejudgeBatchItemRecord(row db.RejudgeBatchItem) RejudgeBatchItemRecord {
-	return RejudgeBatchItemRecord{
-		ID: row.ID, BatchID: row.BatchID, SubmissionID: row.SubmissionID, TaskID: row.TaskID, AttemptID: int8Value(row.AttemptID),
-		Status: row.Status, ErrorMessage: textValue(row.ErrorMessage), StartedAt: timeValue(row.StartedAt), FinishedAt: timeValue(row.FinishedAt),
-		CreatedAt: row.CreatedAt.Time, UpdatedAt: row.UpdatedAt.Time,
-	}
+	return batch, nil
 }

@@ -28,6 +28,5 @@ func (m *Module) RegisterRoutes(group *gin.RouterGroup) {
 	problems.GET("/:id/statement", m.handler.currentStatement)
 	problems.POST("/:id/testcase-sets", m.handler.uploadTestcases)
 	problems.POST("/:id/checks", m.handler.runProblemCheck)
-	problems.GET("/:id/checks/:check_id", m.handler.getProblemCheck)
 	problems.GET("/:id/stats", m.handler.stats)
 }
