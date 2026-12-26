@@ -3,91 +3,63 @@ package contest
 import (
 	"testing"
 	"time"
-
-	"SOJ/internal/submission"
 )
 
-func TestBuildBoardFromSubmissionsUsesACMSubmissionOrder(t *testing.T) {
-	start := time.Date(2026, 7, 13, 10, 0, 0, 0, time.UTC)
-	contest := ContestRecord{
-		ID:       1,
-		StartAt:  start,
-		FreezeAt: start.Add(time.Hour),
-	}
-	problems := []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
-	registrations := []ContestRegistration{{
-		ID:          1,
-		ContestID:   1,
-		UserID:      20,
-		DisplayName: "alice",
-		Status:      RegistrationActive,
-	}}
-
-	tests := []struct {
-		name        string
-		submissions []ContestSubmissionResult
-		wantPenalty int32
-	}{
-		{
-			name: "submission order wins over judge completion order",
-			submissions: []ContestSubmissionResult{
-				{ID: 2, ContestID: 1, UserID: 20, ProblemID: 101, Status: submission.StatusAccepted, SubmittedAt: start.Add(20 * time.Minute), JudgedAt: start.Add(21 * time.Minute)},
-				{ID: 1, ContestID: 1, UserID: 20, ProblemID: 101, Status: submission.StatusWrongAnswer, SubmittedAt: start.Add(10 * time.Minute), JudgedAt: start.Add(25 * time.Minute)},
-			},
-			wantPenalty: 40,
-		},
-		{
-			name: "submission id breaks equal submitted time ties",
-			submissions: []ContestSubmissionResult{
-				{ID: 2, ContestID: 1, UserID: 20, ProblemID: 101, Status: submission.StatusAccepted, SubmittedAt: start.Add(20 * time.Minute), JudgedAt: start.Add(21 * time.Minute)},
-				{ID: 1, ContestID: 1, UserID: 20, ProblemID: 101, Status: submission.StatusWrongAnswer, SubmittedAt: start.Add(20 * time.Minute), JudgedAt: start.Add(25 * time.Minute)},
-			},
-			wantPenalty: 40,
-		},
-		{
-			name: "output limit counts as a wrong attempt",
-			submissions: []ContestSubmissionResult{
-				{ID: 1, ContestID: 1, UserID: 20, ProblemID: 101, Status: submission.StatusOutputLimit, SubmittedAt: start.Add(10 * time.Minute), JudgedAt: start.Add(11 * time.Minute)},
-				{ID: 2, ContestID: 1, UserID: 20, ProblemID: 101, Status: submission.StatusAccepted, SubmittedAt: start.Add(20 * time.Minute), JudgedAt: start.Add(21 * time.Minute)},
-			},
-			wantPenalty: 40,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			board := buildBoardFromSubmissions(contest, ScoreboardViewFrozen, problems, registrations, tt.submissions, contest.FreezeAt)
-			cell := board.Rows[0].Cells[0]
-			if cell.Status != CellAccepted || cell.Attempts != 1 || cell.PenaltyMinutes != tt.wantPenalty {
-				t.Fatalf("cell = %+v, want accepted with 1 wrong attempt and %d penalty minutes", cell, tt.wantPenalty)
-			}
-			if cell.LastSubmissionID == nil || *cell.LastSubmissionID != 2 {
-				t.Fatalf("last submission id = %v, want 2", cell.LastSubmissionID)
-			}
-		})
-	}
-}
-
-func TestBuildBoardFromSubmissionsUsesFirstJudgedAtForFrozenVisibility(t *testing.T) {
+func TestScoreRowsUsesSubmissionOrderAndCutoff(t *testing.T) {
 	start := time.Date(2026, 7, 13, 10, 0, 0, 0, time.UTC)
 	freeze := start.Add(time.Hour)
-	firstJudgedAt := freeze.Add(-time.Minute)
-	rejudgedAt := freeze.Add(time.Minute)
-	contest := ContestRecord{ID: 1, StartAt: start, FreezeAt: freeze}
-	problems := []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
-	registrations := []ContestRegistration{{
-		ID: 1, ContestID: 1, UserID: 20, DisplayName: "alice", Status: RegistrationActive,
-	}}
-
-	board := buildBoardFromSubmissions(contest, ScoreboardViewFrozen, problems, registrations, []ContestSubmissionResult{
-		{
-			ID: 1, ContestID: 1, UserID: 20, ProblemID: 101, Status: submission.StatusAccepted,
-			SubmittedAt: start.Add(20 * time.Minute), JudgedAt: rejudgedAt, FirstJudgedAt: &firstJudgedAt,
-		},
-	}, freeze.Add(2*time.Minute))
-
-	cell := board.Rows[0].Cells[0]
-	if cell.Status != CellAccepted || cell.FrozenAttempts != 0 {
-		t.Fatalf("cell = %+v, want accepted result from first judgment before freeze", cell)
+	contest := ContestRecord{ID: 1, StartAt: start, FreezeAt: freeze, EndAt: start.Add(2 * time.Hour)}
+	problems := []ContestProblem{{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1}}
+	participants := []ContestRegistration{{ContestID: 1, UserID: 20, DisplayName: "alice", SolvedCount: 1, PenaltyMinutes: 123}}
+	attempt := func(id int64, status string, submitted, judged time.Time) testSubmission {
+		return testSubmission{ID: id, UserID: 20, ProblemID: 101, Status: status, SubmittedAt: submitted, JudgedAt: judged}
+	}
+	ten, twenty := start.Add(10*time.Minute), start.Add(20*time.Minute)
+	for _, tt := range []struct {
+		name              string
+		submissions       []testSubmission
+		status            string
+		attempts, penalty int32
+		lastID            int64
+	}{
+		{"submission order wins over judgment order", []testSubmission{
+			attempt(2, CellAccepted, twenty, twenty), attempt(1, CellAttempted, ten, freeze),
+			attempt(3, CellAttempted, twenty.Add(time.Minute), freeze),
+		}, CellAccepted, 1, 40, 2},
+		{"submission ID breaks same-time ties", []testSubmission{
+			attempt(2, CellAccepted, twenty, twenty), attempt(1, CellAttempted, twenty, freeze),
+		}, CellAccepted, 1, 40, 2},
+		{"cutoff uses prior wrong verdict before accepted rejudge", []testSubmission{
+			attempt(1, CellAttempted, ten, freeze), attempt(1, CellAccepted, ten, freeze.Add(time.Second)),
+		}, CellAttempted, 1, 0, 1},
+		{"earliest acceptance after valid rejudge", []testSubmission{
+			attempt(1, CellAttempted, ten, ten), attempt(1, CellAccepted, ten, freeze), attempt(2, CellAccepted, twenty, twenty),
+		}, CellAccepted, 0, 10, 1},
+		{"submission cutoff exclusive, verdict cutoff inclusive", []testSubmission{
+			attempt(1, CellAccepted, freeze, freeze), attempt(2, CellAccepted, twenty, freeze.Add(time.Microsecond)),
+		}, CellNone, 0, 0, 0},
+		{"system error, cancellation and nonparticipant ignored", []testSubmission{
+			attempt(1, "system_error", ten, ten), attempt(2, "canceled", ten, twenty), attempt(3, CellAccepted, twenty, twenty),
+			{ID: 4, UserID: 99, ProblemID: 101, Status: CellAccepted, SubmittedAt: ten, JudgedAt: ten},
+		}, CellAccepted, 0, 20, 3},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newMemoryRepository()
+			repo.submissions[1] = tt.submissions
+			rows, err := scoreRows(t.Context(), repo, contest, problems, participants, true)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("rows=%+v err=%v", rows, err)
+			}
+			cell := rows[0].Cells[0]
+			if cell.Status != tt.status || cell.Attempts != tt.attempts || cell.PenaltyMinutes != tt.penalty || rows[0].PenaltyMinutes != tt.penalty {
+				t.Fatalf("row = %+v", rows[0])
+			}
+			if (tt.lastID == 0) != (cell.LastSubmissionID == nil) || cell.LastSubmissionID != nil && *cell.LastSubmissionID != tt.lastID {
+				t.Fatalf("last submission = %v, want %d", cell.LastSubmissionID, tt.lastID)
+			}
+			if err := validateFrozenRow(rows[0], problems); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

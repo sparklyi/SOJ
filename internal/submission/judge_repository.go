@@ -2,588 +2,234 @@ package submission
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"strconv"
-	"time"
+	"strings"
+	"unicode/utf8"
 
 	"SOJ/internal/judge"
 	judgeevents "SOJ/internal/judge/events"
-	"SOJ/internal/postgres"
 	"SOJ/internal/postgres/db"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-func (r *SQLRepository) EnsureJudgeAttempt(ctx context.Context, input EnsureJudgeAttemptInput) (JudgeAttemptRecord, error) {
-	if r.txRunner == nil {
-		return ensureJudgeAttempt(ctx, r.q, input)
-	}
-	var attempt JudgeAttemptRecord
-	err := postgres.WithTx(ctx, r.txRunner, func(tx pgx.Tx) error {
-		var err error
-		attempt, err = ensureJudgeAttempt(ctx, r.q.WithTx(tx), input)
-		return err
-	})
-	return attempt, err
+// ErrInvalidJudgeResult identifies a permanently invalid result message.
+// Callers can dead-letter it without treating a database outage as bad input.
+var ErrInvalidJudgeResult = errors.New("invalid judge result")
+
+const (
+	attemptQueued int16 = iota
+	attemptDispatching
+	attemptDispatched
+	attemptCompleted
+	attemptFailed
+	attemptCanceled
+)
+
+// Indices match judge_attempts.verdict and test_case_results.verdict.
+var verdicts = [...]judge.Verdict{
+	1: judge.VerdictAccepted,
+	2: judge.VerdictWrongAnswer,
+	3: judge.VerdictCompileError,
+	4: judge.VerdictRuntimeError,
+	5: judge.VerdictTimeLimit,
+	6: judge.VerdictMemoryLimit,
+	7: judge.VerdictOutputLimit,
 }
 
-func ensureJudgeAttempt(ctx context.Context, q *db.Queries, input EnsureJudgeAttemptInput) (JudgeAttemptRecord, error) {
-	if input.AttemptID != "" {
-		if id, err := strconv.ParseInt(input.AttemptID, 10, 64); err == nil {
-			row, err := q.GetJudgeAttemptByID(ctx, id)
-			if err == nil {
-				return judgeAttemptRecord(row), nil
-			}
-			if !errors.Is(err, pgx.ErrNoRows) {
-				return JudgeAttemptRecord{}, err
-			}
-		}
+func verdictStatus(code int16) string {
+	if code <= 0 || int(code) >= len(verdicts) {
+		return StatusSystemErr
 	}
-	item, itemErr := q.GetQueuedRejudgeBatchItemByTaskID(ctx, input.TaskID)
-	if itemErr != nil && !errors.Is(itemErr, pgx.ErrNoRows) {
-		return JudgeAttemptRecord{}, itemErr
-	}
-	// An attempt references the language row it ran. Failing here names the
-	// mistake; letting it through surfaces as a foreign key violation.
-	if input.LanguageID == 0 {
-		return JudgeAttemptRecord{}, errors.New("language_id is required to create a judge attempt")
-	}
-	latest, err := latestAttemptForSubject(ctx, q, input)
-	attemptNo := int32(1)
-	if err == nil {
-		if latest.TaskID.Valid && latest.TaskID.Int64 == input.TaskID && !terminalStatus(latest.Status) {
-			if itemErr == nil {
-				if _, err := q.StartRejudgeBatchItem(ctx, db.StartRejudgeBatchItemParams{AttemptID: pgtype.Int8{Int64: latest.ID, Valid: true}, ID: item.ID}); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-					return JudgeAttemptRecord{}, err
-				}
-			}
-			return judgeAttemptRecord(latest), nil
-		}
-		attemptNo = latest.AttemptNo + 1
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return JudgeAttemptRecord{}, err
-	}
-	manifest, err := json.Marshal(map[string]any{
-		"trace_id":          input.TraceID,
-		"testcase_set_hash": input.TestcaseSetHash,
-	})
-	if err != nil {
-		return JudgeAttemptRecord{}, err
-	}
-	startedAt := input.StartedAt
-	if startedAt.IsZero() {
-		startedAt = time.Now().UTC()
-	}
-	row, err := q.CreateJudgeAttempt(ctx, db.CreateJudgeAttemptParams{
-		SubmissionID:     int8Ptr(input.SubmissionID),
-		RunID:            int8Ptr(input.RunID),
-		TaskID:           pgtype.Int8{Int64: input.TaskID, Valid: input.TaskID > 0},
-		RejudgeBatchID:   pgtype.Int8{Int64: item.BatchID, Valid: itemErr == nil},
-		AttemptNo:        attemptNo,
-		ProtocolVersion:  input.ProtocolVersion,
-		JudgeCoreVersion: input.ProtocolVersion,
-		JudgeEngine:      input.JudgeEngine,
-		LanguageID:       input.LanguageID,
-		TestcaseSetID:    pgtype.Int8{Int64: input.TestcaseSetID, Valid: input.TestcaseSetID > 0},
-		TestcaseSetHash:  text(input.TestcaseSetHash),
-		Status:           "created",
-		Manifest:         manifest,
-		TraceID:          text(input.TraceID),
-		StartedAt:        timestamptz(startedAt),
-	})
-	if err != nil {
-		return JudgeAttemptRecord{}, err
-	}
-	if itemErr == nil {
-		if _, err := q.StartRejudgeBatchItem(ctx, db.StartRejudgeBatchItemParams{AttemptID: pgtype.Int8{Int64: row.ID, Valid: true}, ID: item.ID}); err != nil {
-			return JudgeAttemptRecord{}, err
-		}
-		if _, err := q.RefreshRejudgeBatchProgress(ctx, item.BatchID); err != nil {
-			return JudgeAttemptRecord{}, err
-		}
-	}
-	return judgeAttemptRecord(row), nil
+	return string(verdicts[code])
 }
 
+func attemptStatus(status, verdict int16) string {
+	switch status {
+	case attemptQueued:
+		return StatusQueued
+	case attemptDispatching, attemptDispatched:
+		return StatusRunning
+	case attemptCompleted:
+		return verdictStatus(verdict)
+	case attemptCanceled:
+		return StatusCanceled
+	default:
+		return StatusSystemErr
+	}
+}
+
+// No judge-provided checker output can be displayed here: even a short diff
+// can contain both a private test case and its expected answer.
+func caseMessage(status string) string {
+	switch status {
+	case StatusWrongAnswer:
+		return "Wrong answer"
+	case StatusRuntimeErr:
+		return "Runtime error"
+	case StatusTimeLimit:
+		return "Time limit exceeded"
+	case StatusMemoryLimit:
+		return "Memory limit exceeded"
+	case StatusOutputLimit:
+		return "Output limit exceeded"
+	default:
+		return ""
+	}
+}
+
+// A duplicate result is acknowledged without touching immutable evidence or
+// live scores. A transaction error (including commit failure) is never an ACK.
 func (r *SQLRepository) CompleteJudgeAttemptResult(ctx context.Context, input CompleteJudgeAttemptResultInput) (bool, error) {
-	if r.txRunner == nil {
-		return false, errors.New("transaction runner is required to complete judge attempt result")
+	id, err := strconv.ParseInt(input.AttemptKey, 10, 64)
+	if err != nil || id <= 0 || strconv.FormatInt(id, 10) != input.AttemptKey {
+		return false, fmt.Errorf("%w: invalid judge attempt ID", ErrInvalidJudgeResult)
 	}
-	attemptID, err := strconv.ParseInt(input.AttemptKey, 10, 64)
-	if err != nil {
-		return false, fmt.Errorf("invalid attempt_id %q: %w", input.AttemptKey, err)
-	}
-	status := dbStatus(input.Status)
-
 	var persisted bool
-	err = postgres.WithTx(ctx, r.txRunner, func(tx pgx.Tx) error {
-		q := r.q.WithTx(tx)
-		attemptRef, err := q.GetJudgeAttemptByID(ctx, attemptID)
+	err = r.withTx(ctx, func(q *db.Queries, _ pgx.Tx) error {
+		attempt, err := q.LockJudgeAttemptForResult(ctx, id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: unknown attempt %d", ErrInvalidJudgeResult, id)
+		}
 		if err != nil {
 			return err
 		}
-		if attemptRef.TaskID.Valid {
-			if _, err := q.LockJudgeTaskByID(ctx, attemptRef.TaskID.Int64); err != nil {
+		switch attempt.Status {
+		case attemptCompleted, attemptFailed, attemptCanceled:
+			return nil
+		case attemptQueued, attemptDispatching, attemptDispatched:
+			// An ACK can arrive after a result or be lost before a retry.
+		default:
+			return errors.New("invalid judge attempt state")
+		}
+		finish, cases, err := prepareJudgeResult(id, attempt.CaseCount, input)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidJudgeResult, err)
+		}
+		if len(cases.Indices) != 0 {
+			if err := q.InsertJudgeCaseResults(ctx, cases); err != nil {
 				return err
 			}
 		}
-		attempt, err := q.LockJudgeAttemptByID(ctx, attemptID)
+		score, err := lockSubmissionScore(ctx, q, attempt)
 		if err != nil {
 			return err
 		}
-		if terminalStatus(attempt.Status) {
-			return nil
-		}
-		// A run and a submission publish the same result event shape. Which table
-		// receives it follows from the attempt's subject, so the wire protocol
-		// never needs a discriminator.
-		switch {
-		case attempt.RunID.Valid:
-			return completeRunAttempt(ctx, q, attempt, input, status, &persisted)
-		case attempt.SubmissionID.Valid:
-			return completeSubmissionAttempt(ctx, q, attempt, input, status, &persisted)
-		default:
-			return fmt.Errorf("judge attempt %d is linked to neither a submission nor a run", attempt.ID)
-		}
-	})
-	return persisted, err
-}
-
-// completeSubmissionAttempt writes a judged submission: the submission row, its
-// result projection and the contest projections that depend on it.
-func completeSubmissionAttempt(ctx context.Context, q *db.Queries, attempt db.JudgeAttempt, input CompleteJudgeAttemptResultInput, status string, persisted *bool) error {
-	submissionRow, err := q.LockSubmissionByID(ctx, attempt.SubmissionID.Int64)
-	if err != nil {
-		return err
-	}
-	record := submissionRecord(submissionRow)
-	if terminalStatus(record.Status) || (record.EffectiveAttemptID != nil && attempt.ID <= *record.EffectiveAttemptID) {
-		return nil
-	}
-	projectionLock, err := lockContestProblemProjection(ctx, q, record)
-	if err != nil {
-		return err
-	}
-
-	// A terminal attempt replaces the effective pointer only after its result
-	// and all case rows have been saved in this same transaction.
-	finished, err := finishJudgeAttempt(ctx, q, attempt, input, status)
-	if err != nil {
-		return err
-	}
-	submissionRow, err = publishEffectiveAttempt(ctx, q, record.ID, finished)
-	if err != nil {
-		return err
-	}
-	record = submissionRecord(submissionRow)
-
-	if err := rebuildContestProblemResult(ctx, q, record, projectionLock); err != nil {
-		return err
-	}
-	if finished.RejudgeBatchID.Valid {
-		item, err := q.FinishRejudgeBatchItem(ctx, db.FinishRejudgeBatchItemParams{
-			Status: RejudgeItemStatusCompleted, ErrorMessage: pgtype.Text{}, AttemptID: pgtype.Int8{Int64: finished.ID, Valid: true},
-		})
-		if err != nil {
+		if err := q.FinishJudgeAttempt(ctx, finish); err != nil {
 			return err
 		}
-		if _, err := q.RefreshRejudgeBatchProgress(ctx, item.BatchID); err != nil {
-			return err
-		}
-	}
-	*persisted = true
-	return nil
-}
-
-// finishJudgeAttempt closes the attempt itself: its own row, its per-case rows
-// and the task that produced it. Every subject needs exactly this, so it lives
-// once.
-func finishJudgeAttempt(ctx context.Context, q *db.Queries, attempt db.JudgeAttempt, input CompleteJudgeAttemptResultInput, status string) (db.JudgeAttempt, error) {
-	summary := judgeSummary(input.Result)
-	resultManifest := input.Result.Manifest
-	manifest, err := judgeManifestJSON(resultManifest)
-	if err != nil {
-		return db.JudgeAttempt{}, err
-	}
-	finishedAt := input.Result.JudgedAt
-	if finishedAt.IsZero() {
-		finishedAt = time.Now().UTC()
-	}
-	finished, err := q.MarkJudgeAttemptFinished(ctx, db.MarkJudgeAttemptFinishedParams{
-		ID:                   attempt.ID,
-		Status:               status,
-		JudgeCoreVersion:     text(resultManifest.JudgeCoreVersion),
-		JudgeAgentID:         text(resultManifest.JudgeAgentID),
-		LanguageRuntime:      text(resultManifest.LanguageRuntime),
-		SandboxBackend:       text(resultManifest.SandboxBackend),
-		SandboxProfile:       text(resultManifest.SandboxProfile),
-		TestcaseSetHash:      text(resultManifest.TestcaseSetHash),
-		CheckerHash:          text(resultManifest.CheckerHash),
-		ValidatorHash:        text(resultManifest.ValidatorHash),
-		TimeMs:               int4(input.Result.TimeMS),
-		MemoryKb:             int4(input.Result.MemoryKB),
-		FirstFailedCaseIndex: summary.firstFailedCaseIndex(),
-		FirstFailedGroup:     text(summary.FirstFailedGroup),
-		CompileOutputSummary: text(summary.CompileOutputSummary),
-		StderrSummary:        text(summary.StderrSummary),
-		CheckerMessage:       text(summary.CheckerMessage),
-		ErrorClass:           text(summary.ErrorClass),
-		ErrorMessage:         text(input.Result.ErrorMessage),
-		Manifest:             manifest,
-		TraceID:              text(input.TraceID),
-		FinishedAt:           timestamptz(finishedAt),
-	})
-	if err != nil {
-		return db.JudgeAttempt{}, err
-	}
-	for i, item := range input.Result.Cases {
-		index := item.Index
-		if index == 0 {
-			index = i + 1
-		}
-		_, err := q.CreateJudgeCaseResult(ctx, db.CreateJudgeCaseResultParams{
-			AttemptID:         attempt.ID,
-			CaseIndex:         int32(index),
-			GroupName:         text(item.GroupName),
-			TestcaseKey:       text(item.TestcaseKey),
-			Status:            dbStatus(item.Verdict),
-			Score:             item.Score,
-			TimeMs:            int4(item.TimeMS),
-			MemoryKb:          int4(item.MemoryKB),
-			ExitCode:          int32Pg(item.ExitCode),
-			Signal:            text(item.Signal),
-			CheckerMessage:    text(item.CheckerMessage),
-			OutputDiffSummary: text(item.OutputDiffSummary),
-		})
-		if err != nil {
-			return db.JudgeAttempt{}, err
-		}
-	}
-	if finished.TaskID.Valid {
-		if _, err := q.MarkJudgeTaskDone(ctx, finished.TaskID.Int64); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return db.JudgeAttempt{}, err
-		}
-	}
-	return finished, nil
-}
-
-func persistJudgeResult(ctx context.Context, q *db.Queries, submission SubmissionRecord, result judge.Result) (db.JudgeAttempt, error) {
-	summary := judgeSummary(result)
-	manifest, err := judgeManifestJSON(result.Manifest)
-	if err != nil {
-		return db.JudgeAttempt{}, err
-	}
-
-	finishedAt := result.JudgedAt
-	if finishedAt.IsZero() {
-		finishedAt = time.Now().UTC()
-	}
-	latest, err := q.GetLatestJudgeAttemptBySubmissionID(ctx, pgtype.Int8{Int64: submission.ID, Valid: true})
-	attemptNo := int32(1)
-	if err == nil {
-		attemptNo = latest.AttemptNo + 1
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return db.JudgeAttempt{}, err
-	}
-
-	attempt, err := q.CreateJudgeAttempt(ctx, db.CreateJudgeAttemptParams{
-		SubmissionID:         pgtype.Int8{Int64: submission.ID, Valid: true},
-		AttemptNo:            attemptNo,
-		ProtocolVersion:      judgeevents.RequestEventType,
-		JudgeCoreVersion:     defaultJudgeCoreVersion(result.Manifest),
-		JudgeEngine:          judge.EngineSOJAgent,
-		JudgeAgentID:         text(result.Manifest.JudgeAgentID),
-		LanguageID:           submission.LanguageID,
-		LanguageRuntime:      text(result.Manifest.LanguageRuntime),
-		SandboxBackend:       text(result.Manifest.SandboxBackend),
-		SandboxProfile:       text(result.Manifest.SandboxProfile),
-		TestcaseSetID:        pgtype.Int8{Int64: submission.TestcaseSetID, Valid: submission.TestcaseSetID > 0},
-		TestcaseSetHash:      text(result.Manifest.TestcaseSetHash),
-		CheckerHash:          text(result.Manifest.CheckerHash),
-		ValidatorHash:        text(result.Manifest.ValidatorHash),
-		Status:               dbStatus(result.Verdict),
-		TimeMs:               int4(result.TimeMS),
-		MemoryKb:             int4(result.MemoryKB),
-		FirstFailedCaseIndex: summary.firstFailedCaseIndex(),
-		FirstFailedGroup:     text(summary.FirstFailedGroup),
-		CompileOutputSummary: text(summary.CompileOutputSummary),
-		StderrSummary:        text(summary.StderrSummary),
-		CheckerMessage:       text(summary.CheckerMessage),
-		ErrorClass:           text(summary.ErrorClass),
-		ErrorMessage:         text(result.ErrorMessage),
-		Manifest:             manifest,
-		TraceID:              text(result.Manifest.TraceID),
-		StartedAt:            timestamptz(finishedAt),
-		FinishedAt:           timestamptz(finishedAt),
-	})
-	if err != nil {
-		return db.JudgeAttempt{}, err
-	}
-
-	for i, item := range result.Cases {
-		index := item.Index
-		if index == 0 {
-			index = i + 1
-		}
-		_, err := q.CreateJudgeCaseResult(ctx, db.CreateJudgeCaseResultParams{
-			AttemptID:         attempt.ID,
-			CaseIndex:         int32(index),
-			GroupName:         text(item.GroupName),
-			TestcaseKey:       text(item.TestcaseKey),
-			Status:            dbStatus(item.Verdict),
-			Score:             item.Score,
-			TimeMs:            int4(item.TimeMS),
-			MemoryKb:          int4(item.MemoryKB),
-			ExitCode:          int32Pg(item.ExitCode),
-			Signal:            text(item.Signal),
-			CheckerMessage:    text(item.CheckerMessage),
-			OutputDiffSummary: text(item.OutputDiffSummary),
-		})
-		if err != nil {
-			return db.JudgeAttempt{}, err
-		}
-	}
-
-	return attempt, nil
-}
-
-type safeJudgeSummary struct {
-	Verdict              string `json:"verdict"`
-	TimeMS               int    `json:"time_ms,omitempty"`
-	MemoryKB             int    `json:"memory_kb,omitempty"`
-	CompileOutputSummary string `json:"compile_output_summary,omitempty"`
-	StderrSummary        string `json:"stderr_summary,omitempty"`
-	FirstFailedCaseIndex *int32 `json:"first_failed_case_index,omitempty"`
-	FirstFailedGroup     string `json:"first_failed_group,omitempty"`
-	CheckerMessage       string `json:"checker_message,omitempty"`
-	ErrorClass           string `json:"error_class,omitempty"`
-	ErrorMessage         string `json:"error_message,omitempty"`
-}
-
-func (s safeJudgeSummary) firstFailedCaseIndex() pgtype.Int4 {
-	if s.FirstFailedCaseIndex == nil {
-		return pgtype.Int4{}
-	}
-	return pgtype.Int4{Int32: *s.FirstFailedCaseIndex, Valid: true}
-}
-
-func judgeSummary(result judge.Result) safeJudgeSummary {
-	summary := safeJudgeSummary{
-		CompileOutputSummary: truncateSummary(result.CompileOutput),
-		StderrSummary:        truncateSummary(result.Stderr),
-	}
-	if result.Verdict == judge.VerdictSystemError {
-		summary.ErrorClass = "system_error"
-	}
-	if result.Verdict == judge.VerdictCompileError {
-		summary.ErrorClass = "compile_error"
-	}
-	for i, item := range result.Cases {
-		if item.Verdict == judge.VerdictAccepted {
-			continue
-		}
-		index := int32(item.Index)
-		if index == 0 {
-			index = int32(i + 1)
-		}
-		summary.FirstFailedCaseIndex = &index
-		summary.FirstFailedGroup = item.GroupName
-		summary.CheckerMessage = item.CheckerMessage
-		break
-	}
-	if summary.CheckerMessage == "" {
-		for _, item := range result.Cases {
-			if item.CheckerMessage != "" {
-				summary.CheckerMessage = item.CheckerMessage
-				break
+		if score != nil && finish.Status == attemptCompleted {
+			if err := q.RecomputeSubmissionScore(ctx, *score); err != nil {
+				return err
 			}
 		}
-	}
-	return summary
+		persisted = true
+		return nil
+	})
+	return persisted && err == nil, err
 }
 
-func judgeManifestJSON(manifest judge.Manifest) ([]byte, error) {
-	raw := make(map[string]any, len(manifest.Raw)+9)
-	for key, value := range manifest.Raw {
-		raw[key] = value
+func prepareJudgeResult(id int64, caseCount int32, input CompleteJudgeAttemptResultInput) (db.FinishJudgeAttemptParams, db.InsertJudgeCaseResultsParams, error) {
+	result := input.Result
+	finish := db.FinishJudgeAttemptParams{
+		ID: id, TraceID: text(truncateText(input.TraceID, 64)),
+		LanguageRuntime: text(truncateText(result.Manifest.LanguageRuntime, 128)),
+		CompileOutput:   text(truncateCompileOutput(result.CompileOutput)),
 	}
-	setIfNotEmpty(raw, "judge_core_version", defaultJudgeCoreVersion(manifest))
-	setIfNotEmpty(raw, "judge_agent_id", manifest.JudgeAgentID)
-	setIfNotEmpty(raw, "language_runtime", manifest.LanguageRuntime)
-	setIfNotEmpty(raw, "sandbox_backend", manifest.SandboxBackend)
-	setIfNotEmpty(raw, "sandbox_profile", manifest.SandboxProfile)
-	setIfNotEmpty(raw, "testcase_set_hash", manifest.TestcaseSetHash)
-	setIfNotEmpty(raw, "checker_hash", manifest.CheckerHash)
-	setIfNotEmpty(raw, "validator_hash", manifest.ValidatorHash)
-	setIfNotEmpty(raw, "trace_id", manifest.TraceID)
-	return json.Marshal(raw)
+	var cases db.InsertJudgeCaseResultsParams
+	verdict, err := judgeevents.NormalizeVerdict(result.Verdict)
+	if err != nil {
+		return finish, cases, errors.New("invalid judge verdict")
+	}
+	switch verdict {
+	case judge.VerdictSystemError:
+		finish.Status = attemptFailed
+		finish.ErrorMessage = text(truncateText(result.ErrorMessage, 500))
+	case judge.VerdictCanceled:
+		finish.Status = attemptCanceled
+	default:
+		code := slices.Index(verdicts[:], verdict)
+		if code <= 0 {
+			return finish, cases, errors.New("unsupported judge verdict")
+		}
+		finish.Status = attemptCompleted
+		finish.Verdict = pgtype.Int2{Int16: int16(code), Valid: true}
+	}
+	n := len(result.Cases)
+	// Only a complete set of successful cases can award a solve. The core
+	// may fail before running any cases (including during compilation).
+	if verdict == judge.VerdictAccepted && (caseCount <= 0 || n != int(caseCount)) {
+		return finish, cases, errors.New("accepted verdict requires every test case")
+	}
+	if n == 0 {
+		return finish, cases, nil
+	}
+	if finish.Status != attemptCompleted || verdict == judge.VerdictCompileError || n > int(caseCount) {
+		return finish, cases, errors.New("unexpected judge case count")
+	}
+	cases = db.InsertJudgeCaseResultsParams{
+		AttemptID: id, Indices: make([]int32, n), Verdicts: make([]int16, n),
+		TimesMs: make([]int32, n), MemoriesKb: make([]int32, n),
+	}
+	// JudgeCore selects the first failing verdict in test case order.
+	// Message array order must not affect that decision.
+	firstFailure := 0
+	derived := judge.VerdictAccepted
+	seen := make(map[int]bool, n)
+	for i, item := range result.Cases {
+		if item.Index < 1 || item.Index > int(caseCount) || seen[item.Index] {
+			return finish, cases, fmt.Errorf("invalid or duplicate case index %d", item.Index)
+		}
+		seen[item.Index] = true
+		v, err := judgeevents.NormalizeVerdict(item.Verdict)
+		code := slices.Index(verdicts[:], v)
+		if err != nil || code <= 0 || v == judge.VerdictCompileError {
+			return finish, cases, fmt.Errorf("invalid verdict for case %d", item.Index)
+		}
+		if v != judge.VerdictAccepted && (firstFailure == 0 || item.Index < firstFailure) {
+			firstFailure, derived = item.Index, v
+		}
+		if item.TimeMS < 0 || item.TimeMS > math.MaxInt32 || item.MemoryKB < 0 || item.MemoryKB > math.MaxInt32 {
+			return finish, cases, fmt.Errorf("invalid resource use for case %d", item.Index)
+		}
+		cases.Indices[i], cases.Verdicts[i] = int32(item.Index), int16(code)
+		cases.TimesMs[i], cases.MemoriesKb[i] = int32(item.TimeMS), int32(item.MemoryKB)
+	}
+	if derived != verdict {
+		return finish, cases, errors.New("verdict does not match test cases")
+	}
+	return finish, cases, nil
 }
 
-func setIfNotEmpty(values map[string]any, key string, value string) {
-	if value != "" {
-		values[key] = value
-	}
+func cleanJudgeText(value string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(value, "�"), "\x00", "")
 }
 
-func defaultJudgeCoreVersion(manifest judge.Manifest) string {
-	if manifest.JudgeCoreVersion != "" {
-		return manifest.JudgeCoreVersion
+func truncateText(value string, limit int) string {
+	value = cleanJudgeText(value)
+	for i := range value {
+		if limit == 0 {
+			return value[:i]
+		}
+		limit--
 	}
-	return judgeevents.RequestEventType
+	return value
 }
 
-func truncateSummary(value string) string {
-	const limit = 4096
-	if len(value) <= limit {
+func truncateCompileOutput(value string) string {
+	const maxBytes = 4096
+	value = cleanJudgeText(value)
+	if len(value) <= maxBytes {
 		return value
 	}
-	return value[:limit]
-}
-
-func (r *SQLRepository) GetLatestJudgeAttemptBySubmissionID(ctx context.Context, submissionID int64) (JudgeAttemptRecord, error) {
-	row, err := r.q.GetLatestJudgeAttemptBySubmissionID(ctx, pgtype.Int8{Int64: submissionID, Valid: true})
-	return judgeAttemptRecord(row), mapNotFound(err, "judge_attempt.not_found", "judge attempt not found")
-}
-
-func (r *SQLRepository) ListJudgeCaseResults(ctx context.Context, attemptID int64) ([]JudgeCaseResultRecord, error) {
-	rows, err := r.q.ListJudgeCaseResultsByAttemptID(ctx, attemptID)
-	if err != nil {
-		return nil, err
+	n := maxBytes
+	for !utf8.RuneStart(value[n]) {
+		n--
 	}
-	out := make([]JudgeCaseResultRecord, 0, len(rows))
-	for _, row := range rows {
-		out = append(out, judgeCaseResultRecord(row))
-	}
-	return out, nil
-}
-
-func publishEffectiveAttempt(ctx context.Context, q *db.Queries, submissionID int64, attempt db.JudgeAttempt) (db.Submission, error) {
-	if !attempt.FinishedAt.Valid || !terminalStatus(attempt.Status) || attempt.Status == statusJudged {
-		return db.Submission{}, fmt.Errorf("judge attempt %d must be finished before publishing a submission outcome", attempt.ID)
-	}
-	return q.UpdateSubmissionStatus(ctx, db.UpdateSubmissionStatusParams{
-		ID: submissionID, EffectiveAttemptID: validInt8(attempt.ID), JudgedAt: attempt.FinishedAt,
-	})
-}
-
-func judgeAttemptRecord(row db.JudgeAttempt) JudgeAttemptRecord {
-	return JudgeAttemptRecord{
-		ID:                   row.ID,
-		SubmissionID:         int8Value(row.SubmissionID),
-		RunID:                int8Value(row.RunID),
-		TaskID:               int8Value(row.TaskID),
-		RejudgeBatchID:       int8Value(row.RejudgeBatchID),
-		AttemptNo:            row.AttemptNo,
-		ProtocolVersion:      row.ProtocolVersion,
-		JudgeCoreVersion:     row.JudgeCoreVersion,
-		JudgeEngine:          row.JudgeEngine,
-		JudgeAgentID:         textValue(row.JudgeAgentID),
-		LanguageID:           row.LanguageID,
-		LanguageRuntime:      textValue(row.LanguageRuntime),
-		SandboxBackend:       textValue(row.SandboxBackend),
-		SandboxProfile:       textValue(row.SandboxProfile),
-		TestcaseSetID:        int8Value(row.TestcaseSetID),
-		TestcaseSetHash:      textValue(row.TestcaseSetHash),
-		CheckerHash:          textValue(row.CheckerHash),
-		ValidatorHash:        textValue(row.ValidatorHash),
-		Status:               row.Status,
-		TimeMS:               int4Value(row.TimeMs),
-		MemoryKB:             int4Value(row.MemoryKb),
-		FirstFailedCaseIndex: int4Value(row.FirstFailedCaseIndex),
-		FirstFailedGroup:     textValue(row.FirstFailedGroup),
-		CompileOutputSummary: textValue(row.CompileOutputSummary),
-		StderrSummary:        textValue(row.StderrSummary),
-		CheckerMessage:       textValue(row.CheckerMessage),
-		ErrorClass:           textValue(row.ErrorClass),
-		ErrorMessage:         textValue(row.ErrorMessage),
-		Manifest:             append([]byte(nil), row.Manifest...),
-
-		TraceID:    textValue(row.TraceID),
-		StartedAt:  timeValue(row.StartedAt),
-		FinishedAt: timeValue(row.FinishedAt),
-		CreatedAt:  row.CreatedAt.Time,
-		UpdatedAt:  row.UpdatedAt.Time,
-	}
-}
-
-func judgeCaseResultRecord(row db.JudgeCaseResult) JudgeCaseResultRecord {
-	return JudgeCaseResultRecord{
-		ID:                row.ID,
-		AttemptID:         row.AttemptID,
-		CaseIndex:         row.CaseIndex,
-		GroupName:         textValue(row.GroupName),
-		TestcaseKey:       textValue(row.TestcaseKey),
-		Status:            row.Status,
-		Score:             row.Score,
-		TimeMS:            int4Value(row.TimeMs),
-		MemoryKB:          int4Value(row.MemoryKb),
-		ExitCode:          int4Value(row.ExitCode),
-		Signal:            textValue(row.Signal),
-		CheckerMessage:    textValue(row.CheckerMessage),
-		OutputDiffSummary: textValue(row.OutputDiffSummary),
-
-		CreatedAt: row.CreatedAt.Time,
-	}
-}
-
-func submissionResultRecord(attempt JudgeAttemptRecord, firstFailedCaseDiff *string) (SubmissionResultRecord, error) {
-	summary := safeJudgeSummary{Verdict: attempt.Status, FirstFailedCaseIndex: attempt.FirstFailedCaseIndex}
-	if attempt.TimeMS != nil {
-		summary.TimeMS = int(*attempt.TimeMS)
-	}
-	if attempt.MemoryKB != nil {
-		summary.MemoryKB = int(*attempt.MemoryKB)
-	}
-	stringOrEmpty := func(value *string) string {
-		if value == nil {
-			return ""
-		}
-		return *value
-	}
-	summary.CompileOutputSummary = stringOrEmpty(attempt.CompileOutputSummary)
-	summary.StderrSummary = stringOrEmpty(attempt.StderrSummary)
-	summary.FirstFailedGroup = stringOrEmpty(attempt.FirstFailedGroup)
-	summary.CheckerMessage = stringOrEmpty(attempt.CheckerMessage)
-	summary.ErrorClass = stringOrEmpty(attempt.ErrorClass)
-	summary.ErrorMessage = stringOrEmpty(publicAttemptError(attempt))
-	if summary.ErrorMessage == "" && attempt.Status != StatusSystemErr {
-		summary.ErrorMessage = stringOrEmpty(firstFailedCaseDiff)
-	}
-	payload, err := json.Marshal(summary)
-	if err != nil {
-		return SubmissionResultRecord{}, err
-	}
-	return SubmissionResultRecord{
-		SubmissionID: *attempt.SubmissionID, AttemptID: attempt.ID, Status: attempt.Status,
-		TimeMS: attempt.TimeMS, MemoryKB: attempt.MemoryKB, FirstFailedCaseIndex: attempt.FirstFailedCaseIndex,
-		FirstFailedGroup: attempt.FirstFailedGroup, ErrorClass: attempt.ErrorClass, SafeSummary: payload,
-		CreatedAt: attempt.CreatedAt, UpdatedAt: attempt.UpdatedAt,
-	}, nil
-}
-
-// Operational failures may include internal infrastructure details. Keep the
-// original only on the attempt, which is exposed via authorized diagnostics.
-func publicAttemptError(attempt JudgeAttemptRecord) *string {
-	if attempt.Status == StatusSystemErr {
-		message := "judging failed"
-		return &message
-	}
-	return attempt.ErrorMessage
-}
-
-// latestAttemptForSubject finds the attempt a new one would follow, so attempt
-// numbering and in-flight reuse stay correct. Which column identifies the
-// subject is the only thing that differs between a submission and a run.
-func latestAttemptForSubject(ctx context.Context, q *db.Queries, input EnsureJudgeAttemptInput) (db.JudgeAttempt, error) {
-	switch {
-	case input.SubmissionID != nil:
-		return q.GetLatestJudgeAttemptBySubmissionID(ctx, validInt8(*input.SubmissionID))
-	case input.RunID != nil:
-		return q.GetLatestJudgeAttemptByRunID(ctx, validInt8(*input.RunID))
-	default:
-		return db.JudgeAttempt{}, errors.New("ensure judge attempt requires a submission or a run")
-	}
+	return value[:n]
 }

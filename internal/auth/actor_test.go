@@ -1,15 +1,20 @@
 package auth
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseRole(t *testing.T) {
 	tests := map[string]Role{
-		"user":     RoleUser,
-		"author":   RoleAuthor,
-		"reviewer": RoleReviewer,
-		"operator": RoleOperator,
-		"admin":    RoleAdmin,
-		"root":     RoleRoot,
+		"user":                  RoleUser,
+		"author":                "author",
+		"reviewer":              "reviewer",
+		"operator":              "operator",
+		"admin":                 "admin",
+		"root":                  RoleRoot,
+		"school_judge2":         "school_judge2",
+		strings.Repeat("x", 64): Role(strings.Repeat("x", 64)),
 	}
 
 	for input, want := range tests {
@@ -23,23 +28,19 @@ func TestParseRole(t *testing.T) {
 	}
 }
 
-func TestActorRoleChecks(t *testing.T) {
-	admin := Actor{UserID: 42, Roles: []Role{RoleAdmin}}
-
-	if !admin.Authenticated() {
-		t.Fatal("admin should be authenticated")
-	}
-	if !admin.HasRole(RoleAdmin) {
-		t.Fatal("admin should carry the admin role")
-	}
-	if admin.HasRole(RoleRoot) {
-		t.Fatal("admin should not carry the root role")
+func TestOnlyPositiveUserIDsAuthenticate(t *testing.T) {
+	for _, id := range []int64{-1, 0, 1} {
+		actor := Actor{UserID: id, Roles: []Role{"admin"}}
+		if actor.Authenticated() != (id > 0) {
+			t.Fatalf("unexpected authentication for %d", id)
+		}
 	}
 }
 
-func TestActorRoleChecksUseAssignedRoles(t *testing.T) {
-	root := Actor{UserID: 42, Roles: []Role{RoleRoot}}
-	if !root.HasRole(RoleRoot) {
-		t.Fatalf("root role check failed: %+v", root)
+func TestParseRoleRejectsInvalidCode(t *testing.T) {
+	for _, value := range []string{"", "_staff", "9author", "Admin", "staff ", "team-lead", "ä", strings.Repeat("x", 65)} {
+		if _, err := ParseRole(value); err == nil {
+			t.Fatalf("accepted invalid role code %q", value)
+		}
 	}
 }

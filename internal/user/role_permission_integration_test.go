@@ -3,257 +3,358 @@ package user
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"SOJ/internal/auth"
 	"SOJ/internal/authz"
+	"SOJ/internal/postgres/db"
 
-	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// Requires a disposable Postgres database seeded by the repository migrations:
-//
-//	SOJ_TEST_DATABASE_DSN=postgres://... go test ./internal/user/...
+// These tests exercise committed transactions and concurrent connections.
+// A separate search path keeps role changes and audit history local to each test.
 func newUserIntegrationPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	dsn := os.Getenv("SOJ_TEST_DATABASE_DSN")
 	if dsn == "" {
 		t.Skip("SOJ_TEST_DATABASE_DSN is not set")
 	}
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dsn)
+	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		t.Fatalf("connect postgres: %v", err)
+		t.Fatal("invalid test database configuration")
+	}
+	schema := fmt.Sprintf("soj_auth_%d", time.Now().UnixNano())
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	cfg.MaxConns = 4
+	pool, err := pgxpool.NewWithConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal("cannot open test database")
 	}
 	t.Cleanup(pool.Close)
-	if err := pool.Ping(ctx); err != nil {
-		t.Fatalf("ping postgres: %v", err)
+	quoted := pgx.Identifier{schema}.Sanitize()
+	if _, err := pool.Exec(t.Context(), "CREATE SCHEMA "+quoted); err != nil {
+		t.Fatal("cannot create isolated auth test schema")
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pool.Exec(ctx, "DROP SCHEMA "+quoted+" CASCADE"); err != nil {
+			t.Error("cannot remove auth test schema", err)
+		}
+	})
+	migration, err := os.ReadFile("../migrations/000001_initial.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(t.Context(), string(migration)); err != nil {
+		t.Fatal("migrate auth schema:", err)
 	}
 	return pool
 }
 
-func insertIntegrationUser(t *testing.T, pool *pgxpool.Pool, userID int64, name string) {
+func insertIntegrationUser(t *testing.T, pool *pgxpool.Pool, name string) int64 {
 	t.Helper()
-	if _, err := pool.Exec(context.Background(), `
-		INSERT INTO users (id, email, password_hash, username, status)
-		VALUES ($1, $2, 'hash', $3, 'active')
-	`, userID, fmt.Sprintf("%s-%d@example.test", name, userID), fmt.Sprintf("%s-%d", name, userID)); err != nil {
-		t.Fatalf("seed user: %v", err)
+	var id int64
+	if err := pool.QueryRow(t.Context(), `
+		INSERT INTO users (email, password_hash, username)
+		VALUES ($1, 'hash', $2) RETURNING id
+	`, name+"@example.test", name).Scan(&id); err != nil {
+		t.Fatal("seed user:", err)
 	}
+	return id
+}
+
+func execUserFixture(t *testing.T, pool *pgxpool.Pool, query string, args ...any) {
+	t.Helper()
+	if _, err := pool.Exec(t.Context(), query, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func integrationService(t *testing.T, pool *pgxpool.Pool) *Service {
+	t.Helper()
+	return NewService(NewPostgresRepository(db.New(pool), pool), auth.NewJWTManager(t.Name(), 2*time.Minute),
+		WithRoleStore(NewPostgresRoleRepository(pool)), WithRolePermissionStore(NewPostgresRolePermissionStore(pool)))
 }
 
 func TestIntegrationRolePermissionSeedMatchesDirectory(t *testing.T) {
 	pool := newUserIntegrationPool(t)
-	ctx := context.Background()
-
-	want := map[auth.Role][]string{
-		auth.RoleAuthor:         {"problem.create", "problem.edit_own", "problem.submit_review"},
-		auth.RoleReviewer:       {"problem.publish", "problem.review"},
-		auth.RoleOperator:       {"judge.inspect", "submission.rejudge"},
-		auth.RoleContestStaff:   {"contest.read"},
-		auth.RoleContestManager: {"contest.manage", "contest.read"},
-		auth.RoleContestJudge:   {"contest.judge", "contest.read"},
-	}
-	rows, err := pool.Query(ctx, `SELECT role_code, permission_code FROM role_permissions ORDER BY role_code, permission_code`)
+	manager := auth.Actor{UserID: 1, Permissions: []auth.Permission{authz.PermissionRolePermissionManage}}
+	matrix, err := integrationService(t, pool).RolePermissionMatrix(t.Context(), manager)
 	if err != nil {
-		t.Fatalf("query role_permissions: %v", err)
+		t.Fatal(err)
 	}
-	defer rows.Close()
-
-	got := make(map[auth.Role][]string)
-	for rows.Next() {
-		var roleCode, permissionCode string
-		if err := rows.Scan(&roleCode, &permissionCode); err != nil {
-			t.Fatalf("scan role_permissions: %v", err)
+	if len(matrix.Permissions) != len(authz.Catalog()) || len(matrix.Roles) != len(seededRolePermissions) {
+		t.Fatalf("unexpected permission matrix size: %d roles, %d permissions", len(matrix.Roles), len(matrix.Permissions))
+	}
+	for _, role := range matrix.Roles {
+		permissions, ok := seededRolePermissions[auth.Role(role.Code)]
+		if !ok || !role.IsSystem || role.DisplayName == "" || role.ID <= 0 {
+			t.Fatalf("unexpected role: %+v", role)
 		}
-		// Every stored code must be in the Go directory; a code removed from
-		// the directory without a migration would otherwise dangle here.
-		if _, ok := authz.Lookup(authz.Permission(permissionCode)); !ok {
-			t.Fatalf("role_permissions contains %q, which is not in the directory", permissionCode)
+		want := make([]string, len(permissions))
+		for i, permission := range permissions {
+			spec, ok := authz.Lookup(permission)
+			if !ok || string(spec.Scope) != role.Scope {
+				t.Fatalf("invalid permission scope for %s: %s", role.Code, permission)
+			}
+			want[i] = string(permission)
 		}
-		role, err := auth.ParseRole(roleCode)
-		if err != nil {
-			t.Fatalf("role_permissions has unknown role %q", roleCode)
-		}
-		got[role] = append(got[role], permissionCode)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("iterate role_permissions: %v", err)
-	}
-
-	if len(got) != len(want) {
-		t.Fatalf("seeded roles = %v, want %v", got, want)
-	}
-	for role, wantCodes := range want {
-		if !equalStrings(got[role], wantCodes) {
-			t.Fatalf("seed for %s = %v, want %v", role, got[role], wantCodes)
-		}
-	}
-	for _, role := range []auth.Role{auth.RoleUser, auth.RoleAdmin, auth.RoleRoot} {
-		if _, ok := got[role]; ok {
-			t.Fatalf("%s must not have role_permissions rows", role)
+		slices.Sort(want)
+		if !slices.Equal(role.Permissions, want) || role.Locked != (role.Code == "admin" || role.Code == "root") {
+			t.Fatalf("role %s = %+v, want codes %v", role.Code, role, want)
 		}
 	}
 }
 
 func TestIntegrationReplaceRolePermissionsWritesAuditOnce(t *testing.T) {
 	pool := newUserIntegrationPool(t)
-	ctx := context.Background()
-	store := NewPostgresRolePermissionStore(pool)
-	userID := (time.Now().UnixNano() & ((1 << 50) - 1)) * 16
-	insertIntegrationUser(t, pool, userID, "it-matrix")
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, userID)
-	})
-
-	original, err := store.ListPermissions(ctx)
-	if err != nil {
-		t.Fatalf("ListPermissions(): %v", err)
+	ctx := t.Context()
+	service := integrationService(t, pool)
+	manager := auth.Actor{UserID: insertIntegrationUser(t, pool, "manager"), Permissions: []auth.Permission{authz.PermissionRolePermissionManage}}
+	input := ReplaceRolePermissionsInput{
+		Permissions: []string{"problem.submit_review", "problem.create", "problem.create"},
+		Reason:      "  " + strings.Repeat("改", 500) + "  ",
 	}
-	t.Cleanup(func() {
-		// Restore the migration seed so later assertions and other tests see it.
-		_, _ = store.Replace(context.Background(), auth.RoleOperator, original[auth.RoleOperator], userID, "restore")
-	})
-
-	changed, err := store.Replace(ctx, auth.RoleOperator, []authz.Permission{authz.PermissionJudgeInspect}, userID, "narrow operator")
-	if err != nil {
-		t.Fatalf("Replace(): %v", err)
-	}
-	if !changed {
-		t.Fatal("Replace() changed = false, want true")
-	}
-
-	var stored []string
-	rows, err := pool.Query(ctx, `SELECT permission_code FROM role_permissions WHERE role_code = 'operator' ORDER BY permission_code`)
-	if err != nil {
-		t.Fatalf("query operator rows: %v", err)
-	}
-	for rows.Next() {
-		var code string
-		if err := rows.Scan(&code); err != nil {
-			rows.Close()
-			t.Fatalf("scan: %v", err)
+	for range 2 {
+		view, err := service.ReplaceRolePermissions(ctx, manager, "operator", input)
+		if err != nil {
+			t.Fatal(err)
 		}
-		stored = append(stored, code)
+		if view.Locked || view.Scope != "global" || !slices.Equal(view.Permissions, []string{"problem.create", "problem.submit_review"}) {
+			t.Fatalf("unexpected normalized role: %+v", view)
+		}
 	}
-	rows.Close()
-	if !equalStrings(stored, []string{"judge.inspect"}) {
-		t.Fatalf("stored operator permissions = %v, want [judge.inspect]", stored)
-	}
-
-	var (
-		action     string
-		objectType string
-		objectID   pgtype.Int8
-		reason     string
-		metadata   []byte
-	)
+	var metadata []byte
+	var reason string
+	var count int
 	if err := pool.QueryRow(ctx, `
-		SELECT action, object_type, object_id, reason, metadata
-		FROM audit_events
-		WHERE actor_user_id = $1 AND action = 'role.permissions.updated'
-		ORDER BY id DESC
-		LIMIT 1
-	`, userID).Scan(&action, &objectType, &objectID, &reason, &metadata); err != nil {
-		t.Fatalf("query audit event: %v", err)
+		SELECT e.metadata, e.reason, count(*) OVER ()
+		FROM audit_events AS e JOIN roles AS r ON e.object_id = r.id
+		WHERE e.actor_user_id = $1 AND e.action = 'role.permissions.updated'
+		  AND e.object_type = 2 AND r.code = 'operator'
+	`, manager.UserID).Scan(&metadata, &reason, &count); err != nil {
+		t.Fatal(err)
 	}
-	if action != "role.permissions.updated" || objectType != "role" || objectID.Valid || reason != "narrow operator" {
-		t.Fatalf("audit event = (%s, %s, %+v, %s), want role permissions update with NULL object id", action, objectType, objectID, reason)
+	var diff struct {
+		Role           string
+		Added, Removed []string
 	}
-	var fields map[string]string
-	if err := json.Unmarshal(metadata, &fields); err != nil {
-		t.Fatalf("metadata is not JSON: %v", err)
+	if err := json.Unmarshal(metadata, &diff); err != nil {
+		t.Fatal(err)
 	}
-	if fields["role"] != "operator" || fields["before"] == "" || fields["after"] != `["judge.inspect"]` {
-		t.Fatalf("metadata = %v, want role/before/after", fields)
+	if count != 1 || reason != strings.TrimSpace(input.Reason) || diff.Role != "operator" ||
+		!slices.Equal(diff.Added, []string{"problem.create", "problem.submit_review"}) ||
+		!slices.Equal(diff.Removed, []string{"judge.inspect", "submission.rejudge"}) {
+		t.Fatalf("unexpected audit changes: %+v, events=%d", diff, count)
 	}
-
-	// A second identical write is a no-op: no table change and no new audit row.
-	var countBefore int64
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE actor_user_id = $1`, userID).Scan(&countBefore); err != nil {
-		t.Fatalf("count audit: %v", err)
-	}
-	changed, err = store.Replace(ctx, auth.RoleOperator, []authz.Permission{authz.PermissionJudgeInspect}, userID, "narrow operator")
-	if err != nil {
-		t.Fatalf("Replace() again: %v", err)
-	}
-	if changed {
-		t.Fatal("Replace() again changed = true, want false for an unchanged set")
-	}
-	var countAfter int64
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_events WHERE actor_user_id = $1`, userID).Scan(&countAfter); err != nil {
-		t.Fatalf("count audit: %v", err)
-	}
-	if countAfter != countBefore {
-		t.Fatalf("audit rows = %d after no-op, want %d", countAfter, countBefore)
+	input.Permissions = []string{}
+	view, err := service.ReplaceRolePermissions(ctx, manager, "operator", input)
+	if err != nil || view.Permissions == nil || len(view.Permissions) != 0 {
+		t.Fatalf("clear failed: %+v %v", view, err)
 	}
 }
 
 func TestIntegrationResolveActorJoinsRolePermissions(t *testing.T) {
 	pool := newUserIntegrationPool(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	repo := NewPostgresRoleRepository(pool)
-	base := (time.Now().UnixNano() & ((1 << 50) - 1)) * 16
-	authorID, adminID := base+1, base+2
-	insertIntegrationUser(t, pool, authorID, "it-author")
-	insertIntegrationUser(t, pool, adminID, "it-admin")
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = ANY($1)`, []int64{authorID, adminID})
-	})
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO user_role_assignments (user_id, role_code) VALUES ($1, 'author'), ($2, 'admin')
-	`, authorID, adminID); err != nil {
-		t.Fatalf("seed assignments: %v", err)
+	authorID := insertIntegrationUser(t, pool, "author")
+	adminID := insertIntegrationUser(t, pool, "admin")
+	for role, id := range map[string]int64{"author": authorID, "admin": adminID} {
+		execUserFixture(t, pool, `INSERT INTO role_assignments(user_id,role_id) SELECT $1,id FROM roles WHERE code=$2`, id, role)
+		state, err := repo.ResolveActor(ctx, id)
+		if err != nil || state.Status != StatusActive || !slices.Equal(state.Roles, []auth.Role{auth.Role(role)}) || !equalPermissionSet(state.Permissions, seededPermissions(auth.Role(role))) {
+			t.Fatalf("actor %s = %+v, err = %v", role, state, err)
+		}
 	}
-
-	state, err := repo.ResolveActor(ctx, authorID)
-	if err != nil {
-		t.Fatalf("ResolveActor(author): %v", err)
+	// A database-provisioned custom role can carry an administrative grant.
+	// The name of the original role contributes nothing once its rows are gone.
+	execUserFixture(t, pool, `
+        INSERT INTO roles(code,display_name,scope) VALUES ('provisioned','Provisioned',1);
+        INSERT INTO role_permissions(role_id, permission_code)
+            SELECT id,'audit.read' FROM roles WHERE code='provisioned';
+        DELETE FROM role_permissions WHERE role_id=(SELECT id FROM roles WHERE code='admin')`)
+	state, err := repo.ResolveActor(ctx, adminID)
+	if err != nil || len(state.Permissions) != 0 || !slices.Equal(state.Roles, []auth.Role{"admin"}) {
+		t.Fatalf("admin permissions were synthesized: %+v, err = %v", state, err)
 	}
-	if !equalRoles(state.Roles, []auth.Role{auth.RoleAuthor}) {
-		t.Fatalf("author roles = %v, want [author]", state.Roles)
+	execUserFixture(t, pool, `INSERT INTO role_assignments(user_id,role_id) SELECT $1,id FROM roles WHERE code='provisioned'`, adminID)
+	state, err = repo.ResolveActor(ctx, adminID)
+	if err != nil || !slices.Equal(state.Permissions, []auth.Permission{authz.PermissionAuditRead}) {
+		t.Fatalf("expected only the custom grant: %+v, err = %v", state, err)
 	}
-	if !equalPermissionSet(state.Permissions, seededPermissions(auth.RoleAuthor)) {
-		t.Fatalf("author permissions = %v, want the seed", state.Permissions)
+	manager := auth.Actor{UserID: authorID, Permissions: []auth.Permission{authz.PermissionRolePermissionManage}}
+	if _, err := integrationService(t, pool).ReplaceRolePermissions(ctx, manager, "provisioned", ReplaceRolePermissionsInput{Permissions: []string{}, Reason: "clear"}); codeOfUserError(err) != "role.locked" {
+		t.Fatalf("provisioned role lost non-delegable permissions: %v", err)
 	}
-
-	admin, err := repo.ResolveActor(ctx, adminID)
-	if err != nil {
-		t.Fatalf("ResolveActor(admin): %v", err)
-	}
-	if !equalPermissionSet(admin.Permissions, authz.AllPermissions()) {
-		t.Fatalf("admin permissions = %v, want full access", admin.Permissions)
+	if _, err := repo.ResolveActor(ctx, adminID+1000); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown account returned %v", err)
 	}
 }
 
-func TestIntegrationResolveActorRejectsUnknownPermission(t *testing.T) {
+func TestIntegrationResolveActorRejectsInvalidPermissions(t *testing.T) {
 	pool := newUserIntegrationPool(t)
-	ctx := context.Background()
+	id := insertIntegrationUser(t, pool, "invalid")
+	execUserFixture(t, pool, `INSERT INTO role_assignments(user_id,role_id) SELECT $1,id FROM roles WHERE code='author'`, id)
 	repo := NewPostgresRoleRepository(pool)
-	userID := (time.Now().UnixNano() & ((1 << 50) - 1)) * 16
-	insertIntegrationUser(t, pool, userID, "it-bad-perm")
-	t.Cleanup(func() {
-		_, _ = pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, userID)
-		_, _ = pool.Exec(context.Background(), `DELETE FROM role_permissions WHERE role_code = 'author' AND permission_code = 'problem.explode'`)
-	})
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO user_role_assignments (user_id, role_code) VALUES ($1, 'author')
-	`, userID); err != nil {
-		t.Fatalf("seed assignment: %v", err)
+	for _, code := range []string{"problem.explode", "contest.manage"} {
+		execUserFixture(t, pool, `INSERT INTO role_permissions(role_id,permission_code) SELECT id,$1 FROM roles WHERE code='author'`, code)
+		if _, err := repo.ResolveActor(t.Context(), id); err == nil || !strings.Contains(err.Error(), "invalid permission assignment") {
+			t.Fatalf("ResolveActor with %s returned %v", code, err)
+		}
+		execUserFixture(t, pool, `DELETE FROM role_permissions WHERE role_id=(SELECT id FROM roles WHERE code='author') AND permission_code=$1`, code)
 	}
-	if _, err := pool.Exec(ctx, `
-		INSERT INTO role_permissions (role_code, permission_code) VALUES ('author', 'problem.explode')
-	`); err != nil {
-		t.Fatalf("seed bad permission: %v", err)
-	}
+}
 
-	_, err := repo.ResolveActor(ctx, userID)
-	if err == nil || !strings.Contains(err.Error(), "invalid permission assignment") {
-		t.Fatalf("ResolveActor() error = %v, want invalid permission assignment", err)
+func TestIntegrationCustomRolesRespectStoredScopeAndCurrentGrants(t *testing.T) {
+	pool := newUserIntegrationPool(t)
+	ctx := t.Context()
+	service := integrationService(t, pool)
+	repo := NewPostgresRoleRepository(pool)
+	manager := auth.Actor{UserID: insertIntegrationUser(t, pool, "manager"), Permissions: []auth.Permission{
+		authz.PermissionRoleGrant, authz.PermissionRoleRevoke, authz.PermissionRolePermissionManage,
+	}}
+	id := insertIntegrationUser(t, pool, "student")
+	execUserFixture(t, pool, `INSERT INTO roles(code,display_name,scope) VALUES
+		('guest_writer','Guest writer',1),('school_staff','Staff',2),('wrong_scope','Invalid scope',3)`)
+	const role = "guest_writer"
+	for _, code := range []string{"school_staff", "wrong_scope"} {
+		if _, err := service.GrantRole(ctx, manager, id, GrantRoleInput{Role: code, Reason: "test scope"}); codeOfUserError(err) != "role.invalid_role" {
+			t.Fatalf("grant %s: %v", code, err)
+		}
+		if err := service.RevokeRole(ctx, manager, id, code, RevokeRoleInput{Reason: "test scope"}); codeOfUserError(err) != "role.invalid_role" {
+			t.Fatalf("revoke %s: %v", code, err)
+		}
+	}
+	grant := GrantRoleInput{Role: role, Reason: strings.Repeat("字", 500)}
+	a, err := service.GrantRole(ctx, manager, id, grant)
+	if err != nil || a.UserID != id || a.Role != role || a.GrantedByUserID == nil || *a.GrantedByUserID != manager.UserID {
+		t.Fatalf("grant failed: %+v %v", a, err)
+	}
+	if _, err := service.GrantRole(ctx, manager, id, grant); codeOfUserError(err) != "role.already_assigned" {
+		t.Fatalf("duplicate grant: %v", err)
+	}
+	assertState := func(wantRoles []auth.Role, wantPermissions []auth.Permission) {
+		t.Helper()
+		state, err := repo.ResolveActor(ctx, id)
+		if err != nil || !slices.Equal(state.Roles, wantRoles) || !slices.Equal(state.Permissions, wantPermissions) {
+			t.Fatalf("state=%+v, err=%v, want roles %v and permissions %v", state, err, wantRoles, wantPermissions)
+		}
+		access, err := repo.ListAccessForUsers(ctx, []int64{manager.UserID, id})
+		if err != nil || !slices.Equal(access[id].Roles, wantRoles) || !slices.Equal(access[id].Permissions, wantPermissions) || len(access[manager.UserID].Roles) != 0 {
+			t.Fatalf("list access mismatch: %+v, err=%v", access, err)
+		}
+	}
+	assertState([]auth.Role{role}, nil)
+	for _, permission := range []auth.Permission{authz.PermissionProblemCreate, authz.PermissionJudgeInspect} {
+		input := ReplaceRolePermissionsInput{Permissions: []string{string(permission)}, Reason: "update grants"}
+		if _, err := service.ReplaceRolePermissions(ctx, manager, role, input); err != nil {
+			t.Fatal(err)
+		}
+		assertState([]auth.Role{role}, []auth.Permission{permission})
+	}
+	if _, err := service.ReplaceRolePermissions(ctx, manager, "school_staff", ReplaceRolePermissionsInput{Permissions: []string{"contest.read"}, Reason: "scoped grant"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.ReplaceRolePermissions(ctx, manager, "school_staff", ReplaceRolePermissionsInput{Permissions: []string{"contest.manage_all"}, Reason: "invalid"}); codeOfUserError(err) != "role.permission_scope_mismatch" {
+		t.Fatalf("contest role received global grant: %v", err)
+	}
+	// A valid contest grant and malformed cross-scope rows must never add
+	// permissions to the actor returned by the global resolver.
+	var contestID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO contests(owner_user_id,title,visibility,start_at,freeze_at,end_at)
+		VALUES ($1,'Example',1,now(),now()+interval '1 hour',now()+interval '2 hours') RETURNING id`, manager.UserID).Scan(&contestID); err != nil {
+		t.Fatal(err)
+	}
+	execUserFixture(t, pool, `INSERT INTO role_assignments(user_id,role_id,contest_id)
+		SELECT $1,id,$2 FROM roles WHERE code IN ('school_staff','admin')`, id, contestID)
+	execUserFixture(t, pool, `INSERT INTO role_assignments(user_id,role_id)
+		SELECT $1,id FROM roles WHERE code='school_staff'`, id)
+	assertState([]auth.Role{role}, []auth.Permission{authz.PermissionJudgeInspect})
+	if err := service.RevokeRole(ctx, manager, id, role, RevokeRoleInput{Reason: "completed"}); err != nil {
+		t.Fatal(err)
+	}
+	assertState(nil, nil)
+	if err := service.RevokeRole(ctx, manager, id, role, RevokeRoleInput{Reason: "repeat"}); codeOfUserError(err) != "role.not_found" {
+		t.Fatalf("repeated removal: %v", err)
+	}
+	var actions []string
+	if err := pool.QueryRow(ctx, `SELECT array_agg(action ORDER BY id) FROM audit_events WHERE object_type=1 AND object_id=$1 AND actor_user_id=$2 AND metadata->>'role'=$3`, id, manager.UserID, role).Scan(&actions); err != nil || !slices.Equal(actions, []string{"user.role.granted", "user.role.revoked"}) {
+		t.Fatalf("role audits=%v err=%v", actions, err)
+	}
+	again, err := service.GrantRole(ctx, manager, id, grant)
+	if err != nil || again.ID == a.ID {
+		t.Fatalf("expected a fresh assignment after revoke, err=%v", err)
+	}
+}
+
+func TestIntegrationConcurrentRootRemovalKeepsAnActiveAccount(t *testing.T) {
+	pool := newUserIntegrationPool(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	service := integrationService(t, pool)
+	manager := auth.Actor{UserID: insertIntegrationUser(t, pool, "manager"), Permissions: []auth.Permission{authz.PermissionUserManage, authz.PermissionRoleRevoke}}
+	first := insertIntegrationUser(t, pool, "first")
+	second := insertIntegrationUser(t, pool, "second")
+	disabled := insertIntegrationUser(t, pool, "disabled")
+	deleted := insertIntegrationUser(t, pool, "deleted")
+	execUserFixture(t, pool, `UPDATE users SET status=0 WHERE id=$1`, disabled)
+	execUserFixture(t, pool, `UPDATE users SET deleted_at=now() WHERE id=$1`, deleted)
+	execUserFixture(t, pool, `INSERT INTO role_assignments(user_id,role_id)
+		SELECT u.id,r.id FROM users u CROSS JOIN roles r WHERE r.code='root' AND u.id<>$1`, manager.UserID)
+
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	go func() {
+		<-start
+		status := StatusDisabled
+		_, err := service.UpdateUser(ctx, manager, first, UpdateUserInput{Status: &status})
+		results <- err
+	}()
+	go func() {
+		<-start
+		results <- service.RevokeRole(ctx, manager, second, "root", RevokeRoleInput{Reason: "retire"})
+	}()
+	close(start)
+	var successes, conflicts int
+	for range 2 {
+		err := <-results
+		switch {
+		case err == nil:
+			successes++
+		case codeOfUserError(err) == "role.last_root" || codeOfUserError(err) == "user.last_root":
+			conflicts++
+		default:
+			t.Fatalf("unexpected removal error: %v", err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("successes=%d conflicts=%d", successes, conflicts)
+	}
+	var active []int64
+	if err := pool.QueryRow(ctx, `SELECT array_agg(u.id) FROM users u JOIN role_assignments a ON a.user_id=u.id
+		JOIN roles r ON r.id=a.role_id WHERE r.code='root' AND u.status=1 AND u.deleted_at IS NULL AND a.contest_id IS NULL`).Scan(&active); err != nil || len(active) != 1 {
+		t.Fatalf("active roots=%v err=%v", active, err)
+	}
+	for _, status := range []string{StatusDisabled, StatusDeleted} {
+		if _, err := service.UpdateUser(ctx, manager, active[0], UpdateUserInput{Status: &status}); codeOfUserError(err) != "user.last_root" {
+			t.Fatalf("last root %s: %v", status, err)
+		}
+	}
+	if err := service.RevokeRole(ctx, manager, active[0], "root", RevokeRoleInput{Reason: "last"}); codeOfUserError(err) != "role.last_root" {
+		t.Fatalf("last root revoke: %v", err)
+	}
+	var events int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_events`).Scan(&events); err != nil || events != 1 {
+		t.Fatalf("audit count=%d, err=%v", events, err)
 	}
 }

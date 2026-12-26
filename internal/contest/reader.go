@@ -3,6 +3,7 @@ package contest
 import (
 	"context"
 	"math"
+	"slices"
 	"time"
 
 	"SOJ/internal/apperror"
@@ -10,20 +11,29 @@ import (
 	"SOJ/internal/authz"
 )
 
+type contestClock interface {
+	ContestTime(context.Context) (time.Time, error)
+}
+
+type registrationReader interface {
+	GetRegistration(context.Context, int64, int64) (ContestRegistration, error)
+}
+
 type contestReaderStore interface {
+	registrationReader
+	contestProblemReader
 	GetContest(context.Context, int64) (ContestRecord, error)
+	GetContestForResultVisibility(context.Context, int64) (ContestRecord, error)
 	ListContests(context.Context, ListContestFilter) ([]ContestRecord, int64, error)
 	ListContestsByCursor(context.Context, ListContestFilter) ([]ContestRecord, error)
-	ListContestProblems(context.Context, int64) ([]ContestProblem, error)
-	GetRegistration(context.Context, int64, int64) (ContestRegistration, error)
-	ListRegistrations(context.Context, int64) ([]ContestRegistration, error)
+	HasContestProblem(context.Context, int64, int64) (bool, error)
 }
 
 // ContestReader serves contest catalog and access-controlled read workflows.
 type ContestReader struct {
 	store contestReaderStore
 	roles ContestRoleStore
-	now   func() time.Time
+	now   func(context.Context) (time.Time, error)
 }
 
 // NewContestReader builds a contest reader with its read store and clock.
@@ -38,7 +48,13 @@ func NewContestReader(store contestReaderStore, now func() time.Time, roleStore 
 	if len(roleStore) > 0 {
 		roles = roleStore[0]
 	}
-	return &ContestReader{store: store, roles: roles, now: now}
+	// PostgreSQL timestamps submissions and verdicts. Its clock also owns
+	// visibility and schedule decisions, including when the API host drifts.
+	readTime := func(context.Context) (time.Time, error) { return now().UTC(), nil }
+	if clock, ok := store.(contestClock); ok {
+		readTime = clock.ContestTime
+	}
+	return &ContestReader{store: store, roles: roles, now: readTime}
 }
 
 // GetContest returns a contest after applying viewer access and frontend fields.
@@ -54,7 +70,11 @@ func (r *ContestReader) GetContest(ctx context.Context, actor auth.Actor, id int
 	if err := r.canReadContest(ctx, actor, record); err != nil {
 		return ContestRecord{}, err
 	}
-	return r.withFrontendContract(ctx, actor, record)
+	now, err := r.now(ctx)
+	if err != nil {
+		return ContestRecord{}, err
+	}
+	return r.withFrontendContract(ctx, actor, record, now)
 }
 
 // ListContests returns a page of contests visible to the actor.
@@ -72,17 +92,8 @@ func (r *ContestReader) ListContests(ctx context.Context, actor auth.Actor, filt
 	if offset > math.MaxInt32 {
 		return ContestList{}, apperror.BadRequest("request.invalid", "page offset is too large")
 	}
-	if canManageAllContests(actor) {
-		filter.IncludePrivate = true
-	} else if actor.Authenticated() {
-		filter.VisibleToUserID = actor.UserID
-		if r.roles != nil {
-			ids, err := r.roles.ListContestIDs(ctx, actor.UserID)
-			if err != nil {
-				return ContestList{}, err
-			}
-			filter.VisibleToContestIDs = ids
-		}
+	if err := r.prepareFilter(ctx, actor, &filter); err != nil {
+		return ContestList{}, err
 	}
 	filter.Limit = filter.PageSize
 	filter.Offset = int32(offset)
@@ -91,7 +102,7 @@ func (r *ContestReader) ListContests(ctx context.Context, actor auth.Actor, filt
 		return ContestList{}, err
 	}
 	for i := range items {
-		withProblems, err := r.withFrontendContract(ctx, actor, items[i])
+		withProblems, err := r.withFrontendContract(ctx, actor, items[i], filter.asOf)
 		if err != nil {
 			return ContestList{}, err
 		}
@@ -108,17 +119,8 @@ func (r *ContestReader) ListContestsByCursor(ctx context.Context, actor auth.Act
 	if filter.PageSize <= 0 || filter.PageSize > 100 {
 		filter.PageSize = 20
 	}
-	if canManageAllContests(actor) {
-		filter.IncludePrivate = true
-	} else if actor.Authenticated() {
-		filter.VisibleToUserID = actor.UserID
-		if r.roles != nil {
-			ids, err := r.roles.ListContestIDs(ctx, actor.UserID)
-			if err != nil {
-				return ContestCursorPage{}, err
-			}
-			filter.VisibleToContestIDs = ids
-		}
+	if err := r.prepareFilter(ctx, actor, &filter); err != nil {
+		return ContestCursorPage{}, err
 	}
 	limit := filter.PageSize
 	cursor := ContestCursor{
@@ -143,7 +145,7 @@ func (r *ContestReader) ListContestsByCursor(ctx context.Context, actor auth.Act
 		items = items[:limit]
 	}
 	for i := range items {
-		withProblems, err := r.withFrontendContract(ctx, actor, items[i])
+		withProblems, err := r.withFrontendContract(ctx, actor, items[i], filter.asOf)
 		if err != nil {
 			return ContestCursorPage{}, err
 		}
@@ -161,108 +163,134 @@ func (r *ContestReader) getContest(ctx context.Context, id int64) (ContestRecord
 	return r.store.GetContest(ctx, id)
 }
 
-func (r *ContestReader) listContestProblems(ctx context.Context, contestID int64) ([]ContestProblem, error) {
-	return r.store.ListContestProblems(ctx, contestID)
+type contestProblemReader interface {
+	ListContestProblems(context.Context, int64) ([]ContestProblem, error)
 }
 
-func (r *ContestReader) listRegistrations(ctx context.Context, contestID int64) ([]ContestRegistration, error) {
-	return r.store.ListRegistrations(ctx, contestID)
+func isContestStaff(actor auth.Actor, contest ContestRecord) bool {
+	return canViewContestResults(actor, contest) || authz.Authorize(authz.NewSubject(actor), authz.PermissionContestRead) == nil
 }
 
-func (r *ContestReader) getRegistration(ctx context.Context, contestID, userID int64) (ContestRegistration, error) {
-	return r.store.GetRegistration(ctx, contestID, userID)
+// Even without titles, public problem IDs reveal the tasks before the start.
+// Scope the actor to this contest before calling from the catalog or scoreboard.
+func visibleContestProblems(ctx context.Context, store contestProblemReader, actor auth.Actor, contest ContestRecord, now time.Time) ([]ContestProblem, error) {
+	if (contest.Status != StatusPublished || now.Before(contest.StartAt)) && !isContestStaff(actor, contest) {
+		return []ContestProblem{}, nil
+	}
+	return store.ListContestProblems(ctx, contest.ID)
 }
 
-func (r *ContestReader) withFrontendContract(ctx context.Context, actor auth.Actor, record ContestRecord) (ContestRecord, error) {
-	problems, err := r.listContestProblems(ctx, record.ID)
+func (r *ContestReader) prepareFilter(ctx context.Context, actor auth.Actor, filter *ListContestFilter) error {
+	if filter.Status != "" && !validStatus(filter.Status) || filter.Visibility != "" && !validVisibility(filter.Visibility) {
+		return apperror.BadRequest("request.invalid", "invalid contest status or visibility")
+	}
+	now, err := r.now(ctx)
+	if err != nil {
+		return err
+	}
+	filter.asOf = now
+	filter.IncludePrivate = canManageAllContests(actor)
+	filter.VisibleToUserID = actor.UserID
+	filter.VisibleToContestIDs = nil
+	if !filter.IncludePrivate && r.roles != nil {
+		ids, err := r.roles.ListContestIDs(ctx, actor.UserID)
+		if err != nil {
+			return err
+		}
+		filter.VisibleToContestIDs = ids
+	}
+	return nil
+}
+
+func isRegistered(ctx context.Context, store registrationReader, contestID, userID int64) (bool, error) {
+	registration, err := store.GetRegistration(ctx, contestID, userID)
+	if appErr, ok := apperror.From(err); ok && appErr.Code == "contest.registration_not_found" {
+		return false, nil
+	}
+	return err == nil && registration.ContestID == contestID && registration.UserID == userID, err
+}
+
+func (r *ContestReader) withFrontendContract(ctx context.Context, actor auth.Actor, record ContestRecord, now time.Time) (ContestRecord, error) {
+	var err error
+	record.Registered, err = isRegistered(ctx, r.store, record.ID, actor.UserID)
 	if err != nil {
 		return ContestRecord{}, err
 	}
-	record.Problems = problems
-	record.Registered = r.actorRegisteredForContest(ctx, actor, record.ID)
-	record.CurrentUserRoles = r.currentUserRoles(ctx, actor, record.ID)
+	record.CurrentUserRoles = []auth.Role{}
+	record.CurrentUserPermissions = []authz.Permission{}
+	if r.roles != nil {
+		access, err := r.roles.ListContestAccess(ctx, record.ID, actor.UserID)
+		if err != nil {
+			return ContestRecord{}, err
+		}
+		if access.Roles != nil {
+			record.CurrentUserRoles = access.Roles
+		}
+		if access.Permissions != nil {
+			record.CurrentUserPermissions = access.Permissions
+		}
+	}
+	actor = withoutContestPermissions(actor)
+	actor.Permissions = append(actor.Permissions, record.CurrentUserPermissions...)
+	record.Problems, err = visibleContestProblems(ctx, r.store, actor, record, now)
+	if err != nil {
+		return ContestRecord{}, err
+	}
+	record.Status = record.phase(now)
 	return record, nil
 }
 
-func (r *ContestReader) actorRegisteredForContest(ctx context.Context, actor auth.Actor, contestID int64) bool {
-	if !actor.Authenticated() {
-		return false
-	}
-	registration, err := r.getRegistration(ctx, contestID, actor.UserID)
-	return err == nil && registration.Status == RegistrationActive
-}
-
-// currentUserRoles returns the viewer's active contest-scoped roles. It never
-// returns nil so the JSON contract always carries an array.
-func (r *ContestReader) currentUserRoles(ctx context.Context, actor auth.Actor, contestID int64) []auth.Role {
-	if r.roles == nil || !actor.Authenticated() || contestID <= 0 {
-		return []auth.Role{}
-	}
-	roles, err := r.roles.ListContestAccess(ctx, contestID, actor.UserID)
-	if err != nil || roles.Roles == nil {
-		return []auth.Role{}
-	}
-	return roles.Roles
-}
-
-// canManageAllContests is the permission-side view of "this actor can reach
-// every contest". It replaces the admin role check: full-access roles still
-// hold contest.manage_all, and a future contest-management role can too.
 func canManageAllContests(actor auth.Actor) bool {
 	return authz.Authorize(authz.NewSubject(actor), authz.PermissionContestManageAll) == nil
 }
 
 func (r *ContestReader) canReadContest(ctx context.Context, actor auth.Actor, contest ContestRecord) error {
-	if contest.Visibility == VisibilityPublic || canManageAllContests(actor) || actor.UserID == contest.OwnerUserID {
-		return nil
-	}
 	scoped, err := r.actorWithContestRoles(ctx, actor, contest.ID)
 	if err != nil {
 		return err
 	}
-	return r.canReadContestAs(ctx, scoped, contest)
+	return canReadContestAs(ctx, r.store, scoped, contest)
 }
 
-func (r *ContestReader) canReadContestAs(ctx context.Context, actor auth.Actor, contest ContestRecord) error {
-	if contest.Visibility == VisibilityPublic || canManageAllContests(actor) || actor.UserID == contest.OwnerUserID || authz.Authorize(authz.NewSubject(actor), authz.PermissionContestRead) == nil {
+func canReadContestAs(ctx context.Context, store registrationReader, actor auth.Actor, contest ContestRecord) error {
+	if contest.Status == StatusPublished && contest.Visibility == VisibilityPublic {
 		return nil
 	}
 	if !actor.Authenticated() {
 		return apperror.Unauthorized("auth_required", "authentication required")
 	}
-	registration, err := r.getRegistration(ctx, contest.ID, actor.UserID)
-	if err == nil && registration.Status == RegistrationActive {
+	if canManageAllContests(actor) || actor.UserID == contest.OwnerUserID || authz.Authorize(authz.NewSubject(actor), authz.PermissionContestRead) == nil {
 		return nil
+	}
+	if contest.Status == StatusPublished {
+		registered, err := isRegistered(ctx, store, contest.ID, actor.UserID)
+		if err != nil {
+			return err
+		}
+		if registered {
+			return nil
+		}
 	}
 	return apperror.Forbidden("contest.not_allowed", "contest access denied")
 }
 
+// Never retain another contest's permissions or mutate the request actor's slices.
+func withoutContestPermissions(actor auth.Actor) auth.Actor {
+	actor.Permissions = slices.DeleteFunc(slices.Clone(actor.Permissions), func(permission auth.Permission) bool {
+		return permission == authz.PermissionContestRead || permission == authz.PermissionContestManage || permission == authz.PermissionContestJudge
+	})
+	return actor
+}
+
 func (r *ContestReader) actorWithContestRoles(ctx context.Context, actor auth.Actor, contestID int64) (auth.Actor, error) {
-	if r.roles == nil || !actor.Authenticated() || contestID <= 0 {
+	actor = withoutContestPermissions(actor)
+	if !actor.Authenticated() || contestID <= 0 || r.roles == nil {
 		return actor, nil
 	}
 	access, err := r.roles.ListContestAccess(ctx, contestID, actor.UserID)
 	if err != nil {
 		return auth.Actor{}, err
 	}
-	for _, role := range access.Roles {
-		if !actor.HasRole(role) {
-			actor.Roles = append(actor.Roles, role)
-		}
-	}
-	for _, permission := range access.Permissions {
-		if !actorHasPermission(actor, permission) {
-			actor.Permissions = append(actor.Permissions, permission)
-		}
-	}
+	actor.Permissions = append(actor.Permissions, access.Permissions...)
 	return actor, nil
-}
-
-func actorHasPermission(actor auth.Actor, permission auth.Permission) bool {
-	for _, granted := range actor.Permissions {
-		if granted == permission {
-			return true
-		}
-	}
-	return false
 }

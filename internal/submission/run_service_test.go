@@ -1,727 +1,307 @@
 package submission
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
-	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
-
-	"github.com/gin-gonic/gin"
+	"unicode/utf8"
 
 	"SOJ/internal/apperror"
 	"SOJ/internal/auth"
-	"SOJ/internal/httpapi"
 	"SOJ/internal/judge"
-	"SOJ/internal/problem"
 )
 
-// recordingProblemReader remembers every problem it was asked about, so a test
-// can prove a playground run never consulted it. "We skip the check" has to be
-// observable, otherwise a later refactor can quietly make it unconditional.
-type recordingProblemReader struct {
+type runTestLanguages struct {
+	language LanguageRecord
+}
+
+func (s runTestLanguages) GetLanguage(_ context.Context, id int64) (LanguageRecord, error) {
+	if id != s.language.ID {
+		return LanguageRecord{}, apperror.NotFound("language.not_found", "language not found")
+	}
+	return s.language, nil
+}
+
+type runTestProblems struct {
 	seen []int64
 }
 
-func (r *recordingProblemReader) GetForJudge(_ context.Context, problemID int64) (problem.Problem, error) {
-	r.seen = append(r.seen, problemID)
-	return problem.Problem{ID: problemID, CurrentTestcaseSetID: 3}, nil
-}
-
-// unreadyProblemReader mimics the real reader refusing a problem that is not
-// published or has no ready testcase set.
-type unreadyProblemReader struct {
-	calls int
-}
-
-func (r *unreadyProblemReader) GetForJudge(_ context.Context, _ int64) (problem.Problem, error) {
-	r.calls++
-	return problem.Problem{}, apperror.NotFound("problem.not_ready", "problem is not ready for judge")
-}
-
-func runTestRepo() *memoryRepo {
-	repo := newMemoryRepo()
-	repo.languages[71] = LanguageRecord{ID: 71, EngineLanguageID: "go", Enabled: true, DefaultTimeLimit: time.Second, DefaultMemoryKB: 262144}
-	return repo
-}
-
-func TestCreateRunWithoutProblemSkipsProblemCheck(t *testing.T) {
-	repo := runTestRepo()
-	problems := &recordingProblemReader{}
-	service := newServiceForTest(serviceTestOptions{
-		Repository:    repo,
-		ProblemReader: problems,
-		SourceStore:   NewMemorySourceStore(),
-		Judge:         judge.NewFakeEngine(judge.Result{Verdict: judge.VerdictAccepted, Stdout: "42\n"}),
-		RunWait:       time.Second,
-	})
-
-	out, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{LanguageID: 71, Source: []byte("package main")})
-	if err != nil {
-		t.Fatalf("playground CreateRun returned error: %v", err)
+func (p *runTestProblems) ValidateRunProblem(_ context.Context, actor auth.Actor, id int64) error {
+	p.seen = append(p.seen, id)
+	if !actor.Authenticated() || id != 42 {
+		return apperror.NotFound("problem.not_ready", "problem is not ready")
 	}
-	if len(problems.seen) != 0 {
-		t.Fatalf("playground run consulted the problem reader for %v, want no problem check", problems.seen)
-	}
-	if out.Run.ProblemID != nil {
-		t.Fatalf("playground run problem id=%d, want nil", *out.Run.ProblemID)
-	}
-	if out.Run.Status != StatusAccepted {
-		t.Fatalf("playground run status=%s, want %s", out.Run.Status, StatusAccepted)
-	}
+	return nil
 }
 
-func TestCreateRunSurvivesRequestCancellation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		repo := runTestRepo()
-		engine := newBlockingRunJudge()
-		defer engine.unblock()
-		service := newServiceForTest(serviceTestOptions{
-			Repository: repo, ProblemReader: fakeProblemReader{}, SourceStore: NewMemorySourceStore(),
-			Judge: engine, RunWait: time.Minute, RunTimeout: time.Minute,
-		})
-		requestCtx, cancel := context.WithCancel(t.Context())
+type runTestExecutor func(context.Context, judge.RunRequest) (judge.Result, error)
+
+func (f runTestExecutor) Run(ctx context.Context, request judge.RunRequest) (judge.Result, error) {
+	return f(ctx, request)
+}
+
+func runTestLanguage() LanguageRecord {
+	return LanguageRecord{ID: 71, Slug: "cpp17", Enabled: true, TimeLimit: 1300 * time.Millisecond, MemoryKB: 262144}
+}
+
+func runTestInput() CreateRunInput {
+	return CreateRunInput{LanguageID: 71, Source: []byte("int main() {}"), Stdin: "21 21\n"}
+}
+
+func newTestRunService(t *testing.T, options RunServiceOptions) *RunService {
+	t.Helper()
+	service := NewRunService(options)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		response := make(chan error, 1)
-		go func() {
-			_, err := service.CreateRun(requestCtx, auth.Actor{UserID: 5, Role: auth.RoleUser},
-				CreateRunInput{LanguageID: 71, Source: []byte("package main")})
-			response <- err
-		}()
-
-		runCtx := engine.waitStarted(t)
-		cancel()
-		select {
-		case err := <-response:
-			if !errors.Is(err, context.Canceled) {
-				t.Fatalf("CreateRun returned %v, want context.Canceled", err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("CreateRun waited for the runner after the request was canceled")
-		}
-		if err := runCtx.Err(); err != nil {
-			t.Fatalf("canceling the caller canceled the admitted run: %v", err)
-		}
-		if len(repo.runs) != 1 {
-			t.Fatalf("admitted %d runs, want one", len(repo.runs))
-		}
-		var runID int64
-		for id := range repo.runs {
-			runID = id
-		}
-
-		engine.unblock()
-		synctest.Wait()
-		run, err := repo.GetRun(t.Context(), runID)
-		if err != nil || run.Status != StatusAccepted {
-			t.Fatalf("GetRun(%d) after release = %+v, %v; want accepted", runID, run, err)
+		if err := service.Close(ctx); err != nil {
+			t.Errorf("close run service: %v", err)
 		}
 	})
+	return service
 }
 
-func TestCreateRunWithProblemStillValidates(t *testing.T) {
-	repo := runTestRepo()
-	problems := &unreadyProblemReader{}
-	service := newServiceForTest(serviceTestOptions{
-		Repository:    repo,
-		ProblemReader: problems,
-		SourceStore:   NewMemorySourceStore(),
-		Judge:         judge.NewFakeEngine(),
-	})
-
-	_, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{ProblemID: int64Ptr(9), LanguageID: 71, Source: []byte("package main")})
-	if err == nil {
-		t.Fatal("problem-attached run with an unready problem returned no error")
-	}
-	if problems.calls != 1 {
-		t.Fatalf("problem reader calls=%d, want 1: a run with a problem must still validate it", problems.calls)
-	}
-	if len(repo.runs) != 0 {
-		t.Fatalf("rejected run created %d rows, want 0", len(repo.runs))
-	}
-}
-
-func TestCreateRunRejectsUserOverLimit(t *testing.T) {
-	repo := runTestRepo()
-	engine := newBlockingRunJudge()
-	defer engine.unblock()
-	service := newServiceForTest(serviceTestOptions{
-		Repository:     repo,
-		ProblemReader:  fakeProblemReader{},
-		SourceStore:    NewMemorySourceStore(),
-		Judge:          engine,
-		RunWait:        time.Millisecond,
-		RunTimeout:     time.Minute,
-		RunParallelism: 4,
-		RunPerUser:     2,
-	})
-
-	for i := 0; i < 2; i++ {
-		if _, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{ProblemID: int64Ptr(1), LanguageID: 71, Source: []byte("package main")}); err != nil {
-			t.Fatalf("run %d returned error: %v", i+1, err)
-		}
-		engine.waitStarted(t)
-	}
-
-	_, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{ProblemID: int64Ptr(1), LanguageID: 71, Source: []byte("package main")})
+func requireRunError(t *testing.T, err error, status int, code string) {
+	t.Helper()
 	appErr, ok := apperror.From(err)
-	if !ok || appErr.HTTPStatus != http.StatusTooManyRequests || appErr.Code != "run.user_limit_exceeded" {
-		t.Fatalf("third run error=%v, want 429 run.user_limit_exceeded", err)
-	}
-	if len(repo.runs) != 2 {
-		t.Fatalf("rejected run created runs=%d, want 2", len(repo.runs))
+	if !ok || appErr.HTTPStatus != status || appErr.Code != code {
+		t.Fatalf("error = %v, want %d %s", err, status, code)
 	}
 }
 
-func TestRunLimitIsPerUser(t *testing.T) {
-	repo := runTestRepo()
-	engine := newBlockingRunJudge()
-	defer engine.unblock()
-	service := newServiceForTest(serviceTestOptions{
-		Repository:     repo,
-		ProblemReader:  fakeProblemReader{},
-		SourceStore:    NewMemorySourceStore(),
-		Judge:          engine,
-		RunWait:        time.Millisecond,
-		RunTimeout:     time.Minute,
-		RunParallelism: 4,
-		RunPerUser:     1,
-	})
-
-	if _, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{ProblemID: int64Ptr(1), LanguageID: 71, Source: []byte("package main")}); err != nil {
-		t.Fatalf("user 5 first run returned error: %v", err)
-	}
-	engine.waitStarted(t)
-
-	// User 5 is at its cap. User 6 still has an untouched budget and the global
-	// pool has room, so this must be admitted.
-	if _, err := service.CreateRun(t.Context(), auth.Actor{UserID: 6, Role: auth.RoleUser}, CreateRunInput{ProblemID: int64Ptr(1), LanguageID: 71, Source: []byte("package main")}); err != nil {
-		t.Fatalf("user 6 run returned error: %v", err)
-	}
-	engine.waitStarted(t)
-
-	if _, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{ProblemID: int64Ptr(1), LanguageID: 71, Source: []byte("package main")}); err == nil {
-		t.Fatal("user 5 second run returned no error, want per-user limit")
-	}
-}
-
-func TestRunSlotReleasedAfterCompletion(t *testing.T) {
-	repo := runTestRepo()
-	engine := newBlockingRunJudge()
-	defer engine.unblock()
-	service := newServiceForTest(serviceTestOptions{
-		Repository:     repo,
-		ProblemReader:  fakeProblemReader{},
-		SourceStore:    NewMemorySourceStore(),
-		Judge:          engine,
-		RunWait:        time.Second,
-		RunTimeout:     time.Minute,
-		RunParallelism: 4,
-		RunPerUser:     1,
-	})
-
-	first, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{ProblemID: int64Ptr(1), LanguageID: 71, Source: []byte("package main")})
-	if err != nil {
-		t.Fatalf("first run returned error: %v", err)
-	}
-	engine.waitStarted(t)
-
-	engine.unblock()
-	waitForRunStatus(t, repo, first.Run.ID, StatusAccepted)
-
-	// If userID were not threaded through releaseExecution, the per-user count
-	// would never come back down and this user would be locked out for the
-	// lifetime of the process. The symptom would be intermittent, so pin it.
-	if _, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{ProblemID: int64Ptr(1), LanguageID: 71, Source: []byte("package main")}); err != nil {
-		t.Fatalf("run after completion returned error: %v, want the slot to be released", err)
-	}
-}
-
-// A queued run is not executed by the API at all: it becomes a judge task and
-// the judge-agent runs it. This is the production path, so it is pinned here
-// rather than only in an integration test.
-func TestQueuedRunEnqueuesTaskInsteadOfExecuting(t *testing.T) {
-	repo := runTestRepo()
-	problems := &recordingProblemReader{}
-	service := newServiceForTest(serviceTestOptions{
-		Repository:    repo,
-		ProblemReader: problems,
-		SourceStore:   NewMemorySourceStore(),
-		RunWait:       time.Millisecond,
-		RunQueued:     true,
-	})
-
-	out, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{LanguageID: 71, Source: []byte("package main"), Stdin: "7 8"})
-	if err != nil {
-		t.Fatalf("queued CreateRun returned error: %v", err)
-	}
-	if out.Run.Status != StatusQueued {
-		t.Fatalf("queued run status=%s, want %s: nothing has executed yet", out.Run.Status, StatusQueued)
-	}
-	if len(problems.seen) != 0 {
-		t.Fatalf("playground run consulted the problem reader for %v, want no problem check", problems.seen)
-	}
-	task, ok := repo.runTaskForRun(out.Run.ID)
-	if !ok {
-		t.Fatalf("queued run %d has no judge task, so nothing would ever execute it", out.Run.ID)
-	}
-	if task.Status != "pending" {
-		t.Fatalf("enqueued task status=%s, want pending", task.Status)
-	}
-	if out.Run.Stdin != "7 8" {
-		t.Fatalf("run stdin=%q, want %q: the agent executes with it", out.Run.Stdin, "7 8")
-	}
-}
-
-// The per-user cap counts runs the user is still waiting on, not requests in
-// progress. In queued mode the request is long gone while the run is still in
-// flight, so an in-process counter would measure the wrong thing entirely.
-func TestQueuedRunPerUserLimitCountsInFlightRuns(t *testing.T) {
-	repo := runTestRepo()
-	service := newServiceForTest(serviceTestOptions{
-		Repository:    repo,
-		ProblemReader: fakeProblemReader{},
-		SourceStore:   NewMemorySourceStore(),
-		RunWait:       time.Millisecond,
-		RunPerUser:    2,
-		RunQueued:     true,
-	})
-
-	for i := 0; i < 2; i++ {
-		if _, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{LanguageID: 71, Source: []byte("package main")}); err != nil {
-			t.Fatalf("queued run %d returned error: %v", i+1, err)
-		}
-	}
-	if _, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{LanguageID: 71, Source: []byte("package main")}); err == nil {
-		t.Fatal("third queued run returned no error, want per-user limit")
-	}
-	// The two in-flight runs are still queued, so the limit must lift as soon as
-	// they reach a terminal status.
-	first := repo.runIDsForUser(5)[0]
-	if _, err := repo.UpdateRunStatus(t.Context(), first, judge.Result{Verdict: judge.VerdictAccepted}); err != nil {
-		t.Fatalf("complete first run: %v", err)
-	}
-	if _, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{LanguageID: 71, Source: []byte("package main")}); err != nil {
-		t.Fatalf("run after completion returned error: %v, want the in-flight count to drop", err)
-	}
-}
-
-func TestUserLimitRejectionDoesNotConsumeGlobalSlot(t *testing.T) {
-	repo := runTestRepo()
-	engine := newBlockingRunJudge()
-	defer engine.unblock()
-	service := newServiceForTest(serviceTestOptions{
-		Repository:     repo,
-		ProblemReader:  fakeProblemReader{},
-		SourceStore:    NewMemorySourceStore(),
-		Judge:          engine,
-		RunWait:        time.Millisecond,
-		RunTimeout:     time.Minute,
-		RunParallelism: 4,
-		RunPerUser:     1,
-	})
-
-	if _, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{ProblemID: int64Ptr(1), LanguageID: 71, Source: []byte("package main")}); err != nil {
-		t.Fatalf("first run returned error: %v", err)
-	}
-	engine.waitStarted(t)
-
-	if _, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{ProblemID: int64Ptr(1), LanguageID: 71, Source: []byte("package main")}); err == nil {
-		t.Fatal("second run returned no error, want per-user limit")
-	}
-
-	// A rejected run must not hold onto a global slot. The per-user gate lives in
-	// the database now, so it is checked after the slot is taken -- which means
-	// only the deferred release stands between a rejection and a leaked slot.
-	// Without it other users would starve one slot at a time.
-	if used := len(service.runs.runSlots); used != 1 {
-		t.Fatalf("global slots in use=%d, want 1: a per-user rejection must not consume a global slot", used)
-	}
-}
-
-func TestHandlerCreateRunWithoutProblemReturnsNullProblemID(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	repo := runTestRepo()
-	problems := &recordingProblemReader{}
-	service := newServiceForTest(serviceTestOptions{
-		Repository:    repo,
-		ProblemReader: problems,
-		SourceStore:   NewMemorySourceStore(),
-		Judge:         judge.NewFakeEngine(judge.Result{Verdict: judge.VerdictAccepted, Stdout: "42\n"}),
-		RunWait:       time.Second,
-	})
-	router := httpapi.NewRouter(httpapi.RouterOptions{Modules: []httpapi.Module{NewModule(NewHandler(service))}})
-	rec := postRun(router, `{"language_id":71,"source_code":"package main"}`, "5")
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status=%d body=%s, want %d", rec.Code, rec.Body.String(), http.StatusOK)
-	}
-	var body struct {
-		Data struct {
-			ProblemID *int64 `json:"problem_id"`
-			Status    string `json:"status"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode response: %v", err)
-	}
-	if body.Data.ProblemID != nil {
-		t.Fatalf("response problem_id=%d, want null", *body.Data.ProblemID)
-	}
-	if len(problems.seen) != 0 {
-		t.Fatalf("playground run consulted the problem reader for %v, want no problem check", problems.seen)
-	}
-}
-
-func TestHandlerCreateRunReturnsTooManyRequestsOverUserLimit(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	repo := runTestRepo()
-	engine := newBlockingRunJudge()
-	defer engine.unblock()
-	service := newServiceForTest(serviceTestOptions{
-		Repository:     repo,
-		ProblemReader:  fakeProblemReader{},
-		SourceStore:    NewMemorySourceStore(),
-		Judge:          engine,
-		RunWait:        time.Millisecond,
-		RunTimeout:     time.Minute,
-		RunParallelism: 4,
-		RunPerUser:     1,
-	})
-	router := httpapi.NewRouter(httpapi.RouterOptions{Modules: []httpapi.Module{NewModule(NewHandler(service))}})
-
-	if rec := postRun(router, `{"language_id":71,"source_code":"package main"}`, "5"); rec.Code != http.StatusAccepted {
-		t.Fatalf("first run status=%d body=%s, want %d", rec.Code, rec.Body.String(), http.StatusAccepted)
-	}
-	engine.waitStarted(t)
-
-	rec := postRun(router, `{"language_id":71,"source_code":"package main"}`, "5")
-	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("second run status=%d body=%s, want %d", rec.Code, rec.Body.String(), http.StatusTooManyRequests)
-	}
-	if !strings.Contains(rec.Body.String(), "run.user_limit_exceeded") {
-		t.Fatalf("second run body=%s, want run.user_limit_exceeded", rec.Body.String())
-	}
-}
-
-func postRun(router http.Handler, body, userID string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/runs", bytes.NewBufferString(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-User-ID", userID)
-	req.Header.Set("X-User-Role", "user")
-	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-	return rec
-}
-
-// The per-user cap has to be a property of the row, not of a request: it is the
-// only way it can hold across API replicas, where an in-process counter would
-// silently be N times the configured value.
-func TestAdmitRunEnforcesLimitAcrossServiceInstances(t *testing.T) {
-	repo := runTestRepo()
-	options := serviceTestOptions{
-		Repository:    repo,
-		ProblemReader: fakeProblemReader{},
-		SourceStore:   NewMemorySourceStore(),
-		RunWait:       time.Millisecond,
-		RunPerUser:    1,
-		RunQueued:     true,
-	}
-	// Two services, one database: this is what two API replicas look like.
-	first := newServiceForTest(options)
-	second := newServiceForTest(options)
-
-	if _, err := first.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{LanguageID: 71, Source: []byte("package main")}); err != nil {
-		t.Fatalf("first replica CreateRun returned error: %v", err)
-	}
-	_, err := second.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{LanguageID: 71, Source: []byte("package main")})
-	if err == nil {
-		t.Fatal("second replica admitted a run the first replica had already filled the budget with")
-	}
-	appErr, ok := apperror.From(err)
-	if !ok || appErr.HTTPStatus != http.StatusTooManyRequests {
-		t.Fatalf("second replica error=%v, want 429", err)
-	}
-}
-
-// stdin is stored in the run row and placed on the request event, so it has to be
-// bounded. Without a bound one request can bloat both.
-func TestCreateRunRejectsOversizedStdin(t *testing.T) {
-	repo := runTestRepo()
-	service := newServiceForTest(serviceTestOptions{
-		Repository:    repo,
-		ProblemReader: fakeProblemReader{},
-		SourceStore:   NewMemorySourceStore(),
-		RunQueued:     true,
-	})
-
-	_, err := service.CreateRun(t.Context(), auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{
-		LanguageID: 71,
-		Source:     []byte("package main"),
-		Stdin:      strings.Repeat("x", defaultRunStdinMaxBytes+1),
-	})
-	appErr, ok := apperror.From(err)
-	if !ok || appErr.HTTPStatus != http.StatusUnprocessableEntity || appErr.Code != "run.stdin_too_large" {
-		t.Fatalf("oversized stdin error=%v, want 422 run.stdin_too_large", err)
-	}
-	if len(repo.runs) != 0 {
-		t.Fatalf("rejected run created %d rows, want 0", len(repo.runs))
-	}
-}
-
-// recordingSourceStore notes when an object is removed, so a test can assert it
-// happens before the row that points at it.
-type recordingSourceStore struct {
-	inner *MemorySourceStore
-	log   *[]string
-}
-
-func (s recordingSourceStore) Put(ctx context.Context, ownerType string, ownerID int64, source []byte) (SourceObject, error) {
-	return s.inner.Put(ctx, ownerType, ownerID, source)
-}
-
-func (s recordingSourceStore) Delete(ctx context.Context, key string) error {
-	*s.log = append(*s.log, "delete_object")
-	return s.inner.Delete(ctx, key)
-}
-
-func TestCreateRunDiscardsTheSourceWhenAdmissionRefuses(t *testing.T) {
-	repo := runTestRepo()
-	store := NewMemorySourceStore()
-	service := newServiceForTest(serviceTestOptions{
-		Repository:    repo,
-		ProblemReader: fakeProblemReader{},
-		SourceStore:   recordingSourceStore{inner: store, log: &repo.events},
-		RunWait:       time.Millisecond,
-		RunPerUser:    1,
-		RunQueued:     true,
-	})
-	actor := auth.Actor{UserID: 5, Role: auth.RoleUser}
-
-	if _, err := service.CreateRun(t.Context(), actor, CreateRunInput{LanguageID: 71, Source: []byte("package main")}); err != nil {
-		t.Fatalf("first run returned error: %v", err)
-	}
-	before := len(store.objects)
-	_, err := service.CreateRun(t.Context(), actor, CreateRunInput{LanguageID: 71, Source: []byte("package second")})
-	if err == nil {
-		t.Fatal("second run returned no error, want the per-user limit")
-	}
-	if got := len(store.objects); got != before {
-		t.Fatalf("objects after a refused run = %d, want %d: the upload has to be undone", got, before)
-	}
-	if len(repo.artifacts) != 1 {
-		t.Fatalf("artifacts = %d, want 1: the refused run's artifact row has to be removed too", len(repo.artifacts))
-	}
-	// Order, not just outcome: if the row went first and the object delete then
-	// failed, the object would be unreachable from every query in the system.
-	if len(repo.events) != 2 || repo.events[0] != "delete_object" || repo.events[1] != "delete_artifact" {
-		t.Fatalf("events = %v, want the object removed before the artifact row", repo.events)
-	}
-}
-
-// failingSourceStore fails every Delete, so a test can prove the artifact row
-// survives a failed cleanup for the orphan sweep to retry against.
-type failingSourceStore struct {
-	inner *MemorySourceStore
-	err   error
-}
-
-var errSourceStoreUnavailable = errors.New("source store unavailable")
-
-func (s failingSourceStore) Put(ctx context.Context, ownerType string, ownerID int64, source []byte) (SourceObject, error) {
-	return s.inner.Put(ctx, ownerType, ownerID, source)
-}
-
-func (s failingSourceStore) Delete(context.Context, string) error {
-	return s.err
-}
-
-func TestCreateRunKeepsTheArtifactRowWhenSourceCleanupFails(t *testing.T) {
-	repo := runTestRepo()
-	store := NewMemorySourceStore()
-	service := newServiceForTest(serviceTestOptions{
-		Repository:    repo,
-		ProblemReader: fakeProblemReader{},
-		SourceStore:   failingSourceStore{inner: store, err: errSourceStoreUnavailable},
-		RunWait:       time.Millisecond,
-		RunPerUser:    1,
-		RunQueued:     true,
-	})
-	actor := auth.Actor{UserID: 5, Role: auth.RoleUser}
-
-	if _, err := service.CreateRun(t.Context(), actor, CreateRunInput{LanguageID: 71, Source: []byte("package main")}); err != nil {
-		t.Fatalf("first run returned error: %v", err)
-	}
-	before := len(repo.artifacts)
-	_, err := service.CreateRun(t.Context(), actor, CreateRunInput{LanguageID: 71, Source: []byte("package second")})
-	// The refusal the caller sees stays the admission error: cleanup is
-	// best-effort and must not replace it with a storage error.
-	appErr, ok := apperror.From(err)
-	if !ok || appErr.Code != "run.user_limit_exceeded" {
-		t.Fatalf("second run error=%v, want the admission refusal run.user_limit_exceeded", err)
-	}
-	if got := len(repo.artifacts); got != before+1 {
-		t.Fatalf("artifacts after failed cleanup = %d, want %d: the refused run's row has to survive so the orphan sweep can retry the object delete", got, before+1)
-	}
-	for _, event := range repo.events {
-		if event == "delete_artifact" {
-			t.Fatalf("events = %v, want no artifact row delete after a failed object delete", repo.events)
-		}
-	}
-}
-
-// blockingLookupStore is a run store whose status lookup blocks until the
-// context it is given ends, which is how a slow database read behaves under a
-// caller deadline.
-type blockingLookupStore struct {
-	*memoryRepo
-	lookups *int
-}
-
-func (s blockingLookupStore) GetRun(ctx context.Context, _ int64) (RunRecord, error) {
-	*s.lookups++
-	<-ctx.Done()
-	return RunRecord{}, ctx.Err()
-}
-
-// failingLookupStore blocks the status lookup until its context ends, then
-// fails with a genuine store error rather than the context error.
-type failingLookupStore struct {
-	*memoryRepo
-	lookups *int
-	err     error
-}
-
-func (s failingLookupStore) GetRun(ctx context.Context, _ int64) (RunRecord, error) {
-	*s.lookups++
-	<-ctx.Done()
-	return RunRecord{}, s.err
-}
-
-// A store error that lands as the budget expires is not a budget end: the budget
-// must not turn it into a pending response.
-func TestAwaitRunReturnsStoreErrorAtBudgetExpiry(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var errRunStoreUnavailable = errors.New("run store unavailable")
-		lookups := 0
-		service := NewRunService(RunServiceOptions{
-			Store:         failingLookupStore{memoryRepo: runTestRepo(), lookups: &lookups, err: errRunStoreUnavailable},
-			ProblemReader: fakeProblemReader{},
-			SourceStore:   NewMemorySourceStore(),
-			Wait:          2 * runAwaitPollInterval,
-			Timeout:       time.Second,
+func TestRunValidatesAdmissionBeforeWriting(t *testing.T) {
+	actor := auth.Actor{UserID: 5}
+	for _, tc := range []struct {
+		name   string
+		edit   func(*CreateRunInput)
+		status int
+		code   string
+	}{
+		{"empty source", func(i *CreateRunInput) { i.Source = nil }, 400, "source_required"},
+		{"large source", func(i *CreateRunInput) { i.Source = make([]byte, maxSubmissionSourceBytes+1) }, 422, "run.source_too_large"},
+		{"invalid UTF-8", func(i *CreateRunInput) { i.Source = []byte{0xff} }, 400, "invalid_source"},
+		{"NUL", func(i *CreateRunInput) { i.Source = []byte{'a', 0} }, 400, "invalid_source"},
+		{"large stdin", func(i *CreateRunInput) { i.Stdin = strings.Repeat("字", defaultRunStdinMaxBytes/3+1) }, 422, "run.stdin_too_large"},
+		{"invalid language ID", func(i *CreateRunInput) { i.LanguageID = 0 }, 400, "invalid_request"},
+		{"missing language", func(i *CreateRunInput) { i.LanguageID = 80 }, 404, "language.not_found"},
+		{"invalid problem ID", func(i *CreateRunInput) { i.ProblemID = new(int64(-1)) }, 400, "invalid_request"},
+		{"unready problem", func(i *CreateRunInput) { i.ProblemID = new(int64(3)) }, 404, "problem.not_ready"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := runTestInput()
+			tc.edit(&input)
+			s := newTestRunService(t, RunServiceOptions{Store: runTestLanguages{runTestLanguage()}, ProblemReader: &runTestProblems{}})
+			_, err := s.CreateRun(t.Context(), actor, input)
+			requireRunError(t, err, tc.status, tc.code)
 		})
-		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-		defer cancel()
+	}
 
-		_, err := service.CreateRun(ctx, auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{LanguageID: 71, Source: []byte("package main")})
-		if lookups != 1 {
-			t.Fatalf("status lookups = %d, want 1 so the failing lookup ran", lookups)
-		}
-		if !errors.Is(err, errRunStoreUnavailable) {
-			t.Fatalf("CreateRun error = %v, want the store error %v", err, errRunStoreUnavailable)
-		}
-	})
+	language := runTestLanguage()
+	language.Enabled = false
+	s := newTestRunService(t, RunServiceOptions{Store: runTestLanguages{language}})
+	_, err := s.CreateRun(t.Context(), actor, runTestInput())
+	requireRunError(t, err, http.StatusConflict, "submission.language_disabled")
+	_, err = s.CreateRun(t.Context(), auth.Actor{}, runTestInput())
+	requireRunError(t, err, http.StatusUnauthorized, "auth_required")
+	_, err = s.GetRun(t.Context(), auth.Actor{}, 1)
+	requireRunError(t, err, http.StatusUnauthorized, "auth_required")
+
+	language.Enabled = true
+	language.TimeLimit = 0
+	s = newTestRunService(t, RunServiceOptions{Store: runTestLanguages{language}})
+	_, err = s.CreateRun(t.Context(), actor, runTestInput())
+	requireRunError(t, err, http.StatusServiceUnavailable, "service_unavailable")
 }
 
-func TestAwaitRunReturnsLastObservedStateForWrappedBudgetError(t *testing.T) {
+func TestRunAwaitShortBudgetAndCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		lookups := 0
-		service := NewRunService(RunServiceOptions{
-			Store:         failingLookupStore{memoryRepo: runTestRepo(), lookups: &lookups, err: fmt.Errorf("read run: %w", context.DeadlineExceeded)},
-			ProblemReader: fakeProblemReader{},
-			SourceStore:   NewMemorySourceStore(),
-			Wait:          2 * runAwaitPollInterval,
-			Timeout:       time.Second,
-		})
-		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-		defer cancel()
-
-		out, err := service.CreateRun(ctx, auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{LanguageID: 71, Source: []byte("package main")})
-		if lookups != 1 {
-			t.Fatalf("status lookups = %d, want 1 so the blocking lookup ran", lookups)
-		}
-		if err != nil {
-			t.Fatalf("CreateRun returned error: %v", err)
-		}
-		if out.Run.Status != StatusQueued {
-			t.Fatalf("run status = %s, want the last observed %s", out.Run.Status, StatusQueued)
-		}
-	})
-}
-
-// A budget shorter than one poll interval ends before the first tick, so no
-// status lookup may start.
-func TestAwaitRunBudgetShorterThanPollStartsNoLookup(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		lookups := 0
 		budget := runAwaitPollInterval / 2
-		service := NewRunService(RunServiceOptions{
-			Store:         blockingLookupStore{memoryRepo: runTestRepo(), lookups: &lookups},
-			ProblemReader: fakeProblemReader{},
-			SourceStore:   NewMemorySourceStore(),
-			Wait:          budget,
-			Timeout:       time.Second,
-		})
-		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-		defer cancel()
-
-		start := time.Now()
-		out, err := service.CreateRun(ctx, auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{LanguageID: 71, Source: []byte("package main")})
-		if elapsed := time.Since(start); elapsed > budget {
-			t.Fatalf("CreateRun waited %v, which exceeded the response budget %v", elapsed, budget)
+		s := newTestRunService(t, RunServiceOptions{Wait: budget})
+		started := time.Now()
+		pending := RunRecord{ID: 7, Status: StatusQueued}
+		out, err := s.awaitRun(t.Context(), pending)
+		if err != nil || out.Run != pending || time.Since(started) != budget {
+			t.Fatalf("short wait = %+v, %v after %s", out, err, time.Since(started))
 		}
-		if lookups != 0 {
-			t.Fatalf("status lookups = %d, want 0: the budget ended before the first poll", lookups)
-		}
-		if err != nil {
-			t.Fatalf("CreateRun returned error: %v", err)
-		}
-		if out.Run.Status != StatusQueued {
-			t.Fatalf("run status = %s, want the initial %s", out.Run.Status, StatusQueued)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if _, err := s.awaitRun(ctx, pending); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled wait = %v", err)
 		}
 	})
 }
 
-func TestAwaitRunHonorsResponseWaitBudget(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		repo := runTestRepo()
-		// The budget must outlast one poll interval, otherwise the budget ends
-		// before the first lookup and the blocking read is never exercised.
-		budget := 2 * runAwaitPollInterval
-		lookups := 0
-		service := NewRunService(RunServiceOptions{
-			Store:         blockingLookupStore{memoryRepo: repo, lookups: &lookups},
-			ProblemReader: fakeProblemReader{},
-			SourceStore:   NewMemorySourceStore(),
-			Wait:          budget,
-			Timeout:       time.Second,
-		})
-		// The caller's deadline is far longer than the response budget, so only
-		// the budget can end the wait.
-		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
-		defer cancel()
+func TestRunResultBoundsAndVerdicts(t *testing.T) {
+	output := strings.Repeat("x", runOutputMaxBytes-2)
+	got := runWithResult(RunRecord{}, judge.Result{
+		Verdict: judge.VerdictAccepted, Stdout: output, Stderr: "汉字",
+		CompileOutput: strings.Repeat("汉", 2000), ErrorMessage: strings.Repeat("文", 500),
+		TimeMS: -1, MemoryKB: 1 << 32,
+	})
+	if got.Status != StatusOutputLimit || got.Stdout != output || got.Stderr != "" || got.TimeMS != nil || got.MemoryKB != nil {
+		t.Fatalf("bounded result = %s, stdout=%d stderr=%d time=%v memory=%v", got.Status, len(got.Stdout), len(got.Stderr), got.TimeMS, got.MemoryKB)
+	}
+	if !utf8.ValidString(got.CompileOutput) || len(got.CompileOutput) != 4095 || got.ErrorMessage == nil || !utf8.ValidString(*got.ErrorMessage) || len(*got.ErrorMessage) != 498 {
+		t.Fatal("diagnostics should end on UTF-8 boundaries within the byte budget")
+	}
+	for verdict, status := range map[judge.Verdict]string{
+		judge.VerdictAccepted: StatusAccepted, judge.VerdictCompileError: StatusCompileErr,
+		judge.VerdictRuntimeError: StatusRuntimeErr, judge.VerdictTimeLimitExceeded: StatusTimeLimit,
+		judge.VerdictMemoryLimitExceeded: StatusMemoryLimit, judge.VerdictOutputLimit: StatusOutputLimit,
+		judge.VerdictSystemError: StatusSystemErr, "": StatusSystemErr,
+	} {
+		result := runWithResult(RunRecord{}, judge.Result{Verdict: verdict})
+		if result.Status != status || result.FinishedAt == nil || !result.FinishedAt.Equal(result.UpdatedAt) {
+			t.Errorf("verdict %q => %+v", verdict, result)
+		}
+	}
+}
 
-		start := time.Now()
-		out, err := service.CreateRun(ctx, auth.Actor{UserID: 5, Role: auth.RoleUser}, CreateRunInput{LanguageID: 71, Source: []byte("package main")})
-		elapsed := time.Since(start)
-		if elapsed > budget {
-			t.Fatalf("CreateRun waited %v, which exceeded the response budget %v", elapsed, budget)
+func TestRunInlineOutlivesRequestButDrainsOnShutdown(t *testing.T) {
+	opts := runRedisOptions(t)
+	opts.Wait = time.Minute
+	entered := make(chan context.Context, 1)
+	release := make(chan struct{})
+	opts.Runner = runTestExecutor(func(ctx context.Context, request judge.RunRequest) (judge.Result, error) {
+		if request.LanguageSlug != "cpp17" || request.Stdin != runTestInput().Stdin || string(request.Source) != string(runTestInput().Source) {
+			t.Error("inline request did not match admitted input")
 		}
-		if lookups != 1 {
-			t.Fatalf("status lookups = %d, want 1 so the blocking lookup ran", lookups)
-		}
-		if err != nil {
-			t.Fatalf("CreateRun returned error after budget expiry: %v", err)
-		}
-		if out.Run.Status != StatusQueued {
-			t.Fatalf("run status = %s, want the last observed %s", out.Run.Status, StatusQueued)
+		entered <- ctx
+		select {
+		case <-release:
+			return judge.Result{Verdict: judge.VerdictAccepted, Stdout: "42\n"}, nil
+		case <-ctx.Done():
+			return judge.Result{}, ctx.Err()
 		}
 	})
+	s := newTestRunService(t, opts)
+	actor := auth.Actor{UserID: 5}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	response := make(chan error, 1)
+	go func() {
+		_, err := s.CreateRun(ctx, actor, runTestInput())
+		response <- err
+	}()
+	var execCtx context.Context
+	select {
+	case execCtx = <-entered:
+	case err := <-response:
+		t.Fatalf("request ended before execution: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("inline executor never started")
+	}
+	cancel()
+	select {
+	case err := <-response:
+		if !errors.Is(err, context.Canceled) || execCtx.Err() != nil {
+			t.Fatalf("cancel: response=%v execution=%v", err, execCtx.Err())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("client waited for inline execution after cancellation")
+	}
+	ids, err := opts.Redis.ZRange(t.Context(), s.runs.slots(actor.UserID), 0, -1).Result()
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("active inline runs = %v, %v", ids, err)
+	}
+	id, err := strconv.ParseInt(ids[0], 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := opts.Redis.Exists(t.Context(), opts.Stream).Result(); err != nil || n != 0 {
+		t.Fatal("inline run enqueued a message")
+	}
+	if current, err := s.GetRun(t.Context(), actor, id); err != nil || current.Status != StatusRunning {
+		t.Fatalf("pending inline state = %+v, %v", current, err)
+	}
+	close(release)
+	s.runWG.Wait()
+	got, err := s.GetRun(t.Context(), actor, id)
+	if err != nil || got.Status != StatusAccepted || got.Stdout != "42\n" {
+		t.Fatalf("inline result = %+v, %v", got, err)
+	}
+	if next := createRedisRun(t, s, actor.UserID); next.Status != StatusAccepted {
+		t.Fatalf("short wait did not return the completed run: %+v", next)
+	}
+}
+
+func TestRunInlineCapacitySharedLimitAndClose(t *testing.T) {
+	ctx := t.Context()
+	opts := runRedisOptions(t)
+	queued := newTestRunService(t, opts)
+	createRedisRun(t, queued, 5)
+	opts.Parallelism = 1
+	started := make(chan struct{})
+	opts.Runner = runTestExecutor(func(ctx context.Context, _ judge.RunRequest) (judge.Result, error) {
+		close(started)
+		<-ctx.Done()
+		return judge.Result{}, ctx.Err()
+	})
+	inline := newTestRunService(t, opts)
+	_, err := inline.CreateRun(ctx, auth.Actor{UserID: 5}, runTestInput())
+	requireRunError(t, err, http.StatusTooManyRequests, "run.user_limit_exceeded")
+	// Refusal by Redis must return the only local slot.
+	run := createRedisRun(t, inline, 6)
+	if run.Status != StatusRunning {
+		t.Fatalf("inline status = %s", run.Status)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("runner did not start")
+	}
+	_, err = inline.CreateRun(ctx, auth.Actor{UserID: 7}, runTestInput())
+	requireRunError(t, err, http.StatusServiceUnavailable, "service_unavailable")
+	_, err = queued.CreateRun(ctx, auth.Actor{UserID: 6}, runTestInput())
+	requireRunError(t, err, http.StatusTooManyRequests, "run.user_limit_exceeded")
+	shutdown, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := inline.Close(shutdown); err != nil {
+		t.Fatal(err)
+	}
+	got, err := queued.GetRun(ctx, auth.Actor{UserID: 6}, run.ID)
+	if err != nil || got.Status != StatusSystemErr || got.ErrorMessage == nil || *got.ErrorMessage != context.Canceled.Error() {
+		t.Fatalf("shutdown result = %+v, %v", got, err)
+	}
+	_, err = inline.CreateRun(ctx, auth.Actor{UserID: 7}, runTestInput())
+	requireRunError(t, err, http.StatusServiceUnavailable, "service_unavailable")
+	createRedisRun(t, queued, 6)
+}
+
+func TestRunInlineOwnsAdmissionSnapshot(t *testing.T) {
+	opts := runRedisOptions(t)
+	release := make(chan struct{})
+	opts.Runner = runTestExecutor(func(ctx context.Context, request judge.RunRequest) (judge.Result, error) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return judge.Result{}, ctx.Err()
+		}
+		if string(request.Source) != string(runTestInput().Source) {
+			t.Error("executor saw caller's mutation")
+		}
+		return judge.Result{Verdict: judge.VerdictAccepted}, nil
+	})
+	s := newTestRunService(t, opts)
+	input := runTestInput()
+	input.ProblemID = int64Ptr(42)
+	actor := auth.Actor{UserID: 5}
+	out, err := s.CreateRun(t.Context(), actor, input)
+	if err != nil || out.Run.ProblemID == nil || out.Run.Status != StatusRunning {
+		t.Fatalf("inline admission: %+v, %v", out, err)
+	}
+	input.Source[0] = '!'
+	*input.ProblemID = 11
+	*out.Run.ProblemID = 12
+	close(release)
+	s.runWG.Wait()
+	got, err := s.GetRun(t.Context(), actor, out.Run.ID)
+	if err != nil || got.Status != StatusAccepted || got.ProblemID == nil || *got.ProblemID != 42 {
+		t.Fatalf("caller mutation changed persisted run: %+v, %v", got, err)
+	}
 }

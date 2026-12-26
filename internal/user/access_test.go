@@ -1,6 +1,7 @@
 package user
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,7 +29,7 @@ func TestAccessAccumulatorUnionsRolesAndPermissions(t *testing.T) {
 	}
 
 	access := accumulator.access()
-	if !equalRoles(access.Roles, []auth.Role{auth.RoleAuthor, auth.RoleReviewer}) {
+	if !equalRoles(access.Roles, []auth.Role{"author", "reviewer"}) {
 		t.Fatalf("roles = %v, want [author reviewer]", access.Roles)
 	}
 	want := []authz.Permission{
@@ -66,24 +67,27 @@ func TestAccessAccumulatorDeduplicatesOverlappingPermissions(t *testing.T) {
 	}
 }
 
-func TestAccessAccumulatorExpandsFullAccess(t *testing.T) {
-	for _, role := range []string{"admin", "root"} {
-		var accumulator accessAccumulator
-		// admin/root have no role_permissions rows, so the join yields a NULL
-		// permission; the full-access expansion happens on the role alone.
-		if err := accumulator.add(validText(role), pgtype.Text{}); err != nil {
-			t.Fatalf("add(%q) error = %v", role, err)
+func TestAccessAccumulatorUsesOnlyStoredPermissions(t *testing.T) {
+	for _, role := range []string{"admin", "root", "custom_21"} {
+		var a accessAccumulator
+		if err := a.add(validText(role), pgtype.Text{}); err != nil {
+			t.Fatal(err)
 		}
-		access := accumulator.access()
-		if !equalPermissionSet(access.Permissions, authz.AllPermissions()) {
-			t.Fatalf("%s permissions = %v, want the whole directory", role, access.Permissions)
+		if len(a.access().Permissions) != 0 {
+			t.Fatalf("role %s granted access without permission rows", role)
+		}
+		if err := a.add(validText(role), validText("audit.read")); err != nil {
+			t.Fatal(err)
+		}
+		if !equalPermissionSet(a.access().Permissions, []authz.Permission{authz.PermissionAuditRead}) {
+			t.Fatalf("unexpected grants for %s", role)
 		}
 	}
 }
 
 func TestAccessAccumulatorRejectsUnknownCodes(t *testing.T) {
 	var accumulator accessAccumulator
-	err := accumulator.add(validText("wizard"), pgtype.Text{})
+	err := accumulator.add(validText("invalid-role"), pgtype.Text{})
 	if err == nil || !strings.Contains(err.Error(), "invalid role assignment") {
 		t.Fatalf("unknown role error = %v, want invalid role assignment", err)
 	}
@@ -94,14 +98,22 @@ func TestAccessAccumulatorRejectsUnknownCodes(t *testing.T) {
 	}
 }
 
-func TestExpandFullAccessKeepsScopedSetSorted(t *testing.T) {
-	got := expandFullAccess(
-		[]auth.Role{auth.RoleAuthor},
-		[]authz.Permission{authz.PermissionProblemSubmitReview, authz.PermissionProblemCreate, authz.PermissionProblemCreate},
-	)
-	want := []authz.Permission{authz.PermissionProblemCreate, authz.PermissionProblemSubmitReview}
-	if !equalPermissionSet(got, want) {
-		t.Fatalf("expandFullAccess() = %v, want %v", got, want)
+func TestAccessAccumulatorRejectsOutOfScopePermissions(t *testing.T) {
+	var a accessAccumulator
+	if err := a.add(validText("custom"), validText("contest.manage")); err == nil {
+		t.Fatal("contest permission accepted in global resolution")
+	}
+	if err := a.add(pgtype.Text{}, validText("problem.create")); err == nil {
+		t.Fatal("permission without role accepted")
+	}
+}
+
+func TestAccessAccumulatorSortsPermissions(t *testing.T) {
+	a := accessAccumulator{permissions: []authz.Permission{
+		authz.PermissionProblemSubmitReview, authz.PermissionProblemCreate, authz.PermissionProblemCreate,
+	}}
+	if !slices.Equal(a.access().Permissions, []authz.Permission{authz.PermissionProblemCreate, authz.PermissionProblemSubmitReview}) {
+		t.Fatal("permissions were not sorted and deduplicated")
 	}
 }
 

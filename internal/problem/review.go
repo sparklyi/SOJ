@@ -14,6 +14,7 @@ const (
 	StatusInReview         = "in_review"
 	StatusChangesRequested = "changes_requested"
 
+	ReviewDecisionSubmit         = "submit"
 	ReviewDecisionApprove        = "approve"
 	ReviewDecisionRequestChanges = "request_changes"
 )
@@ -47,20 +48,18 @@ type ProblemReviewQueue struct {
 }
 
 type problemReviewStore interface {
-	GetProblem(context.Context, int64) (ProblemRecord, error)
+	problemCheckStore
+	problemProjectionStore
 	ListProblemsForReview(context.Context, ProblemReviewQueueFilter) ([]ProblemRecord, int64, error)
 	ListProblemReviewEvents(context.Context, int64) ([]ProblemReviewEvent, error)
 	WithProblemReviewTx(context.Context, func(context.Context, problemReviewTx) error) error
 }
 
 type problemReviewTx interface {
-	LockProblemForUpdate(context.Context, int64) (ProblemRecord, error)
+	testcaseSetStore
+	LockProblemForReview(context.Context, int64) (ProblemRecord, error)
 	SetProblemStatus(context.Context, int64, string) (ProblemRecord, error)
-	CreateProblemReviewEvent(context.Context, ProblemReviewEvent) (ProblemReviewEvent, error)
-}
-
-type problemReviewReadiness interface {
-	problemPublishReadStore
+	CreateProblemReviewEvent(context.Context, ProblemReviewEvent) error
 }
 
 type ProblemReviewPolicy interface {
@@ -71,10 +70,10 @@ type ProblemReviewPolicy interface {
 }
 
 type ProblemReviewService struct {
-	store     problemReviewStore
-	readiness problemReviewReadiness
-	policy    ProblemReviewPolicy
-	stats     statsRefresher
+	store    problemReviewStore
+	archives testcaseArchiveReader
+	policy   ProblemReviewPolicy
+	stats    statsRefresher
 }
 
 // statsRefresher 让题目发布后刷新站级聚合缓存；接口留在本包，
@@ -91,39 +90,46 @@ func WithStatsRefresher(refresher statsRefresher) ProblemReviewOption {
 	return func(s *ProblemReviewService) { s.stats = refresher }
 }
 
-func NewProblemReviewService(store problemReviewStore, readiness problemReviewReadiness, policy ProblemReviewPolicy, options ...ProblemReviewOption) *ProblemReviewService {
+func NewProblemReviewService(store problemReviewStore, archives testcaseArchiveReader, policy ProblemReviewPolicy, options ...ProblemReviewOption) *ProblemReviewService {
 	if store == nil {
 		panic("problem review store is required")
-	}
-	if readiness == nil {
-		panic("problem review readiness is required")
 	}
 	if policy == nil {
 		panic("problem review policy is required")
 	}
-	return &ProblemReviewService{store: store, readiness: readiness, policy: policy, stats: applyProblemReviewOptions(options)}
-}
-
-func applyProblemReviewOptions(options []ProblemReviewOption) statsRefresher {
-	service := &ProblemReviewService{}
+	service := &ProblemReviewService{store: store, archives: archives, policy: policy}
 	for _, option := range options {
 		option(service)
 	}
-	return service.stats
+	return service
 }
 
 func (s *ProblemReviewService) Submit(ctx context.Context, actor auth.Actor, problemID int64) (ProblemRecord, error) {
-	problem, err := s.store.GetProblem(ctx, problemID)
+	var updated ProblemRecord
+	err := s.store.WithProblemReviewTx(ctx, func(ctx context.Context, tx problemReviewTx) error {
+		p, err := tx.LockProblemForReview(ctx, problemID)
+		if err != nil {
+			return err
+		}
+		if !p.DeletedAt.IsZero() {
+			return problemNotFound()
+		}
+		if err := s.policy.CanSubmitReview(actor, p); err != nil {
+			return err
+		}
+		if p.Status != StatusDraft && p.Status != StatusChangesRequested {
+			return apperror.Conflict("problem.review_invalid_state", "only draft or changes-requested problems can be submitted for review")
+		}
+		if _, err := requireReady(ctx, tx, p); err != nil {
+			return err
+		}
+		updated, err = recordReview(ctx, tx, actor, p, ReviewDecisionSubmit, "")
+		return err
+	})
 	if err != nil {
 		return ProblemRecord{}, err
 	}
-	if err := s.policy.CanSubmitReview(actor, problem); err != nil {
-		return ProblemRecord{}, err
-	}
-	if problem.Status != StatusDraft && problem.Status != StatusChangesRequested {
-		return ProblemRecord{}, apperror.Conflict("problem.review_invalid_state", "only draft or changes-requested problems can be submitted for review")
-	}
-	return s.transition(ctx, actor, problemID, problem.Status, StatusInReview, "submit", "")
+	return updated, nil
 }
 
 func (s *ProblemReviewService) Decide(ctx context.Context, actor auth.Actor, problemID int64, input ProblemReviewDecisionInput) (ProblemRecord, error) {
@@ -135,35 +141,87 @@ func (s *ProblemReviewService) Decide(ctx context.Context, actor auth.Actor, pro
 	if input.Decision == ReviewDecisionRequestChanges && input.Comment == "" {
 		return ProblemRecord{}, apperror.BadRequest("problem.review_comment_required", "comment is required when requesting changes")
 	}
-
-	problem, err := s.store.GetProblem(ctx, problemID)
+	if !validText(input.Comment, 1000) {
+		return ProblemRecord{}, apperror.BadRequest("problem.review_comment_invalid", "comment must be at most 1000 characters")
+	}
+	pending, err := s.store.GetProblem(ctx, problemID)
 	if err != nil {
 		return ProblemRecord{}, err
 	}
-	if err := s.policy.CanDecideReview(actor, problem); err != nil {
+	if !pending.DeletedAt.IsZero() {
+		return ProblemRecord{}, problemNotFound()
+	}
+	if err := s.policy.CanDecideReview(actor, pending); err != nil {
 		return ProblemRecord{}, err
 	}
-	if problem.Status != StatusInReview {
-		return ProblemRecord{}, apperror.Conflict("problem.review_invalid_state", "only problems in review can be decided")
+	if pending.Status != StatusInReview || pending.PendingReviewID <= 0 {
+		return ProblemRecord{}, apperror.Conflict("problem.review_invalid_state", "a pending review submission is required")
 	}
 	if input.Decision == ReviewDecisionApprove {
-		if err := ensurePublishable(ctx, s.readiness, problemID); err != nil {
+		set, err := requireReady(ctx, s.store, pending)
+		if err != nil {
 			return ProblemRecord{}, err
 		}
-		updated, err := s.transition(ctx, actor, problemID, problem.Status, StatusPublished, input.Decision, input.Comment)
-		if err == nil {
-			// 发布已落库，刷新首页聚合（先 PG 后 Redis 的顺序在这里兑现）。
-			s.refreshStats(ctx)
+		archive := verifyStoredArchive(ctx, s.archives, set, ArchiveOptions{})
+		if HasErrorFindings(archive.findings) {
+			return ProblemRecord{}, apperror.Unprocessable("problem.check_failed", "the current testcase archive failed verification").
+				WithDetails(map[string]any{"findings": archive.findings})
 		}
-		return updated, err
 	}
-	return s.transition(ctx, actor, problemID, problem.Status, StatusChangesRequested, input.Decision, input.Comment)
-}
 
-func (s *ProblemReviewService) refreshStats(ctx context.Context) {
-	if s.stats != nil {
+	var updated ProblemRecord
+	err = s.store.WithProblemReviewTx(ctx, func(ctx context.Context, tx problemReviewTx) error {
+		current, err := tx.LockProblemForReview(ctx, problemID)
+		if err != nil {
+			return err
+		}
+		if !current.DeletedAt.IsZero() {
+			return problemNotFound()
+		}
+		if err := s.policy.CanDecideReview(actor, current); err != nil {
+			return err
+		}
+		// An edit and resubmission can leave the status and even the
+		// package unchanged while the reviewed statement has changed.
+		if current.Status != StatusInReview || current.PendingReviewID != pending.PendingReviewID ||
+			current.CurrentTestcaseSetID != pending.CurrentTestcaseSetID || !current.UpdatedAt.Equal(pending.UpdatedAt) {
+			return apperror.Conflict("problem.review_invalid_state", "the review submission changed before the decision completed")
+		}
+		updated, err = recordReview(ctx, tx, actor, current, input.Decision, input.Comment)
+		return err
+	})
+	if err != nil {
+		return ProblemRecord{}, err
+	}
+	if isPublicProblem(updated) && s.stats != nil {
 		s.stats.Refresh(ctx)
 	}
+	return updated, nil
+}
+
+func reviewTarget(action string) string {
+	switch action {
+	case ReviewDecisionSubmit:
+		return StatusInReview
+	case ReviewDecisionApprove:
+		return StatusPublished
+	case ReviewDecisionRequestChanges:
+		return StatusChangesRequested
+	default:
+		return ""
+	}
+}
+
+func recordReview(ctx context.Context, tx problemReviewTx, actor auth.Actor, p ProblemRecord, action, comment string) (ProblemRecord, error) {
+	target := reviewTarget(action)
+	updated, err := tx.SetProblemStatus(ctx, p.ID, target)
+	if err != nil {
+		return ProblemRecord{}, err
+	}
+	err = tx.CreateProblemReviewEvent(ctx, ProblemReviewEvent{
+		ProblemID: p.ID, ActorUserID: actor.UserID, FromStatus: p.Status, ToStatus: target, Decision: action, Comment: comment,
+	})
+	return updated, err
 }
 
 func (s *ProblemReviewService) Queue(ctx context.Context, actor auth.Actor, filter ProblemReviewQueueFilter) (ProblemReviewQueue, error) {
@@ -183,9 +241,9 @@ func (s *ProblemReviewService) Queue(ctx context.Context, actor auth.Actor, filt
 	if err != nil {
 		return ProblemReviewQueue{}, err
 	}
-	responses := make([]ProblemResponse, 0, len(items))
-	for _, item := range items {
-		responses = append(responses, problemResponseWithoutStore(item))
+	responses, err := problemResponses(ctx, s.store, items)
+	if err != nil {
+		return ProblemReviewQueue{}, err
 	}
 	return ProblemReviewQueue{Items: responses, Total: total, Page: filter.Page, PageSize: filter.PageSize}, nil
 }
@@ -199,51 +257,4 @@ func (s *ProblemReviewService) Events(ctx context.Context, actor auth.Actor, pro
 		return nil, err
 	}
 	return s.store.ListProblemReviewEvents(ctx, problemID)
-}
-
-func (s *ProblemReviewService) transition(ctx context.Context, actor auth.Actor, problemID int64, fromStatus, toStatus, decision, comment string) (ProblemRecord, error) {
-	var updated ProblemRecord
-	err := s.store.WithProblemReviewTx(ctx, func(ctx context.Context, tx problemReviewTx) error {
-		current, err := tx.LockProblemForUpdate(ctx, problemID)
-		if err != nil {
-			return err
-		}
-		if current.Status != fromStatus {
-			return apperror.Conflict("problem.review_invalid_state", "problem state changed before the review action completed")
-		}
-		updated, err = tx.SetProblemStatus(ctx, problemID, toStatus)
-		if err != nil {
-			return err
-		}
-		_, err = tx.CreateProblemReviewEvent(ctx, ProblemReviewEvent{
-			ProblemID:   problemID,
-			ActorUserID: actor.UserID,
-			FromStatus:  current.Status,
-			ToStatus:    toStatus,
-			Decision:    decision,
-			Comment:     comment,
-		})
-		return err
-	})
-	return updated, err
-}
-
-func problemResponseWithoutStore(p ProblemRecord) ProblemResponse {
-	return ProblemResponse{
-		ID:          p.ID,
-		Title:       p.Title,
-		Slug:        p.Slug,
-		Difficulty:  p.Difficulty,
-		Visibility:  p.Visibility,
-		Status:      p.Status,
-		OwnerUserID: p.OwnerUserID,
-		Limits: ProblemLimits{
-			TimeLimitMS:   p.TimeLimitMS,
-			MemoryLimitKB: p.MemoryLimitKB,
-		},
-		CreatedAt:   p.CreatedAt,
-		UpdatedAt:   p.UpdatedAt,
-		PublishedAt: p.PublishedAt,
-		Tags:        []string{},
-	}
 }

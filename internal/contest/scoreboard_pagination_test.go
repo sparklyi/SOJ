@@ -22,16 +22,16 @@ func TestScoreboardPaginatesAndPreservesTieRanks(t *testing.T) {
 		ID: 1, OwnerUserID: 10, Visibility: VisibilityPublic, Status: StatusPublished,
 		StartAt: start, EndAt: start.Add(3 * time.Hour), FreezeAt: start.Add(2 * time.Hour),
 	}
-	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
+	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1}}
 	repo.registrations[1] = []ContestRegistration{
-		{ID: 1, ContestID: 1, UserID: 20, DisplayName: "alice", Status: RegistrationActive, AcceptedCount: 1, PenaltyMinutes: 10},
-		{ID: 2, ContestID: 1, UserID: 21, DisplayName: "bob", Status: RegistrationActive, AcceptedCount: 1, PenaltyMinutes: 10},
-		{ID: 3, ContestID: 1, UserID: 22, DisplayName: "cara", Status: RegistrationActive},
+		{ContestID: 1, UserID: 20, DisplayName: "alice", SolvedCount: 1, PenaltyMinutes: 10},
+		{ContestID: 1, UserID: 21, DisplayName: "bob", SolvedCount: 1, PenaltyMinutes: 10},
+		{ContestID: 1, UserID: 22, DisplayName: "cara"},
 	}
-	repo.results[1] = []ContestProblemResult{
-		{ContestID: 1, UserID: 20, ProblemID: 101, Status: CellAccepted, Attempts: 1, PenaltyMinutes: 10},
-		{ContestID: 1, UserID: 21, ProblemID: 101, Status: CellAccepted, Attempts: 1, PenaltyMinutes: 10},
-		{ContestID: 1, UserID: 22, ProblemID: 101, Status: CellAttempted, Attempts: 1},
+	repo.submissions[1] = []testSubmission{
+		{ID: 1, UserID: 20, ProblemID: 101, Status: CellAccepted, SubmittedAt: start.Add(10 * time.Minute)},
+		{ID: 2, UserID: 21, ProblemID: 101, Status: CellAccepted, SubmittedAt: start.Add(10 * time.Minute)},
+		{ID: 3, UserID: 22, ProblemID: 101, Status: CellAttempted, SubmittedAt: start.Add(5 * time.Minute)},
 	}
 	service := newContestService(repo, func() time.Time { return start.Add(time.Hour) })
 
@@ -66,10 +66,10 @@ func TestScoreboardRejectsCursorFromAnotherContest(t *testing.T) {
 			ID: id, OwnerUserID: 10, Visibility: VisibilityPublic, Status: StatusPublished,
 			StartAt: start, EndAt: start.Add(3 * time.Hour), FreezeAt: start.Add(2 * time.Hour),
 		}
-		repo.problems[id] = []ContestProblem{{ContestID: id, ProblemID: 101, Alias: "A", SortOrder: 1}}
+		repo.problems[id] = []ContestProblem{{ContestID: id, ProblemID: 101, Label: "A", DisplayOrder: 1}}
 		repo.registrations[id] = []ContestRegistration{
-			{ID: id * 10, ContestID: id, UserID: 20, DisplayName: "alice", Status: RegistrationActive},
-			{ID: id*10 + 1, ContestID: id, UserID: 21, DisplayName: "bob", Status: RegistrationActive},
+			{ContestID: id, UserID: 20, DisplayName: "alice"},
+			{ContestID: id, UserID: 21, DisplayName: "bob"},
 		}
 	}
 	service := newContestService(repo, func() time.Time { return start.Add(time.Hour) })
@@ -86,42 +86,53 @@ func TestScoreboardRejectsCursorFromAnotherContest(t *testing.T) {
 	}
 }
 
-func TestSnapshotScoreboardRejectsCursorAfterNewSnapshot(t *testing.T) {
+func TestFinalScoreboardRejectsCursorAfterRejudge(t *testing.T) {
 	start := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
 	repo := newMemoryRepository()
+	now := start.Add(3 * time.Hour)
 	repo.contests[1] = ContestRecord{
-		ID: 1, OwnerUserID: 10, Visibility: VisibilityPublic, Status: StatusEnded,
+		ID: 1, OwnerUserID: 10, Visibility: VisibilityPublic, Status: StatusPublished,
 		StartAt: start, EndAt: start.Add(2 * time.Hour), FreezeAt: start.Add(time.Hour),
-		ScoreRevision: 2,
 	}
-	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
-	rows := []ScoreboardRow{
-		{Rank: 1, UserID: 20, DisplayName: "alice", Cells: []ScoreboardCell{{ProblemID: 101, Alias: "A", Status: CellAccepted}}},
-		{Rank: 2, UserID: 21, DisplayName: "bob", Cells: []ScoreboardCell{{ProblemID: 101, Alias: "A", Status: CellAttempted}}},
+	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1}}
+	repo.registrations[1] = []ContestRegistration{
+		{ContestID: 1, UserID: 20, DisplayName: "alice"},
+		{ContestID: 1, UserID: 21, DisplayName: "bob"},
 	}
-	_, err := repo.CreateScoreSnapshot(context.Background(), ScoreboardSnapshot{
-		ContestID: 1, View: ScoreboardViewFinal, Problems: repo.problems[1], Rows: rows,
-		Board: ScoreboardResponse{ContestID: 1, View: ScoreboardViewFinal, Problems: repo.problems[1], Rows: rows},
-	})
-	if err != nil {
-		t.Fatalf("create initial snapshot: %v", err)
+	service := newContestService(repo, func() time.Time { return now })
+	ctx := t.Context()
+	if result, err := service.GenerateDueScoreSnapshots(ctx, 10); err != nil || result.Final != 1 || result.Frozen != 1 {
+		t.Fatalf("first publication = %+v, err=%v", result, err)
 	}
-	service := newContestService(repo, func() time.Time { return start.Add(3 * time.Hour) })
-	first, err := service.Scoreboard(context.Background(), auth.Anonymous("request"), 1, ScoreboardQuery{View: ScoreboardViewFinal, PageSize: 1})
+	actor := auth.Anonymous("request")
+	first, err := service.Scoreboard(ctx, actor, 1, ScoreboardQuery{View: ScoreboardViewFinal, PageSize: 1})
 	if err != nil || first.NextCursor == nil {
-		t.Fatalf("first snapshot page = %+v, err=%v", first, err)
+		t.Fatalf("first final page = %+v, err=%v", first, err)
 	}
-	_, err = repo.CreateScoreSnapshot(context.Background(), ScoreboardSnapshot{
-		ContestID: 1, View: ScoreboardViewFinal, Problems: repo.problems[1], Rows: rows,
-		Board:          ScoreboardResponse{ContestID: 1, View: ScoreboardViewFinal, Problems: repo.problems[1], Rows: rows},
-		SourceRevision: 1,
-	})
-	if err != nil {
-		t.Fatalf("create replacement snapshot: %v", err)
+	contest := repo.contests[1]
+	contest.StandingsFinalizedAt = nil
+	repo.contests[1] = contest
+	if _, err = service.Scoreboard(ctx, actor, 1, ScoreboardQuery{PageSize: 1}); codeOf(err) != "contest.scoreboard_not_ready" {
+		t.Fatalf("final during rejudge = %v", err)
 	}
-	_, err = service.Scoreboard(context.Background(), auth.Anonymous("request"), 1, ScoreboardQuery{View: ScoreboardViewFinal, PageSize: 1, Cursor: *first.NextCursor})
-	if code := codeOf(err); code != "invalid_cursor" {
-		t.Fatalf("stale snapshot cursor error code = %q, want invalid_cursor", code)
+	now = now.Add(time.Minute)
+	repo.registrations[1][1].SolvedCount = 1
+	repo.registrations[1][1].PenaltyMinutes = 10
+	repo.submissions[1] = []testSubmission{{ID: 1, UserID: 21, ProblemID: 101, Status: CellAccepted, SubmittedAt: start.Add(10 * time.Minute), JudgedAt: now}}
+	if result, err := service.GenerateDueScoreSnapshots(ctx, 10); err != nil || result.Final != 1 || result.Frozen != 0 {
+		t.Fatalf("second publication = %+v, err=%v", result, err)
+	}
+	_, err = service.Scoreboard(ctx, actor, 1, ScoreboardQuery{View: ScoreboardViewFinal, PageSize: 1, Cursor: *first.NextCursor})
+	if codeOf(err) != "invalid_cursor" {
+		t.Fatalf("stale final cursor error = %v", err)
+	}
+	refreshed, err := service.Scoreboard(ctx, actor, 1, ScoreboardQuery{PageSize: 1})
+	if err != nil || refreshed.Rows[0].UserID != 21 || refreshed.Rows[0].SolvedCount != 1 || !refreshed.GeneratedAt.Equal(now) {
+		t.Fatalf("rejudged final = %+v, err=%v", refreshed, err)
+	}
+	frozen, err := service.Scoreboard(ctx, actor, 1, ScoreboardQuery{View: ScoreboardViewFrozen, PageSize: 1})
+	if err != nil || frozen.Rows[0].UserID != 20 || !frozen.GeneratedAt.Equal(first.GeneratedAt) {
+		t.Fatalf("freeze changed = %+v, err=%v", frozen, err)
 	}
 }
 
@@ -129,10 +140,10 @@ func TestSnapshotScoreboardReportsNotReadyWithoutSnapshot(t *testing.T) {
 	start := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
 	repo := newMemoryRepository()
 	repo.contests[1] = ContestRecord{
-		ID: 1, OwnerUserID: 10, Visibility: VisibilityPublic, Status: StatusEnded,
+		ID: 1, OwnerUserID: 10, Visibility: VisibilityPublic, Status: StatusPublished,
 		StartAt: start, EndAt: start.Add(2 * time.Hour), FreezeAt: start.Add(time.Hour),
 	}
-	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
+	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1}}
 	service := newContestService(repo, func() time.Time { return start.Add(3 * time.Hour) })
 	_, err := service.Scoreboard(context.Background(), auth.Anonymous("request"), 1, ScoreboardQuery{View: ScoreboardViewFinal, PageSize: 1})
 	if code := codeOf(err); code != "contest.scoreboard_not_ready" {
@@ -144,12 +155,12 @@ func TestFinalSnapshotWaitsForPendingSubmission(t *testing.T) {
 	start := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
 	repo := newMemoryRepository()
 	repo.contests[1] = ContestRecord{
-		ID: 1, OwnerUserID: 10, Visibility: VisibilityPublic, Status: StatusEnded,
+		ID: 1, OwnerUserID: 10, Visibility: VisibilityPublic, Status: StatusPublished,
 		StartAt: start, EndAt: start.Add(2 * time.Hour), FreezeAt: start.Add(time.Hour),
 	}
-	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
-	repo.registrations[1] = []ContestRegistration{{ID: 1, ContestID: 1, UserID: 20, DisplayName: "alice", Status: RegistrationActive}}
-	repo.submissions[1] = []ContestSubmissionResult{{ID: 1, ContestID: 1, UserID: 20, ProblemID: 101, Status: "queued", SubmittedAt: start.Add(time.Minute)}}
+	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1}}
+	repo.registrations[1] = []ContestRegistration{{ContestID: 1, UserID: 20, DisplayName: "alice"}}
+	repo.submissions[1] = []testSubmission{{ID: 1, UserID: 20, ProblemID: 101, Status: "queued", SubmittedAt: start.Add(time.Minute)}}
 	service := newContestService(repo, func() time.Time { return start.Add(3 * time.Hour) })
 	created, err := service.GenerateDueScoreSnapshots(context.Background(), 10)
 	if err != nil {
@@ -160,50 +171,27 @@ func TestFinalSnapshotWaitsForPendingSubmission(t *testing.T) {
 	}
 }
 
-func TestSnapshotCreationIsIdempotentForSourceRevision(t *testing.T) {
-	repo := newMemoryRepository()
-	snapshot := ScoreboardSnapshot{ContestID: 1, View: ScoreboardViewFinal, SourceRevision: 7}
-	first, err := repo.CreateScoreSnapshot(context.Background(), snapshot)
-	if err != nil {
-		t.Fatalf("first snapshot create returned error: %v", err)
-	}
-	second, err := repo.CreateScoreSnapshot(context.Background(), snapshot)
-	if err != nil {
-		t.Fatalf("duplicate snapshot create returned error: %v", err)
-	}
-	if !first.Created || second.Created || first.ID != second.ID {
-		t.Fatalf("first=%+v second=%+v, want one created row", first, second)
-	}
-}
-
-func TestFinalSnapshotRefreshesWhenContestRevisionAdvances(t *testing.T) {
+func TestEmptyFrozenAndFinalStandingsPublishOnlyOnce(t *testing.T) {
 	start := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
 	repo := newMemoryRepository()
-	repo.contests[1] = ContestRecord{
-		ID: 1, OwnerUserID: 10, Visibility: VisibilityPublic, Status: StatusEnded,
-		StartAt: start, EndAt: start.Add(2 * time.Hour), FreezeAt: start.Add(time.Hour),
-		ScoreRevision: 5,
+	repo.contests[1] = ContestRecord{ID: 1, OwnerUserID: 10, Visibility: VisibilityPublic, Status: StatusPublished, StartAt: start, FreezeAt: start.Add(time.Hour), EndAt: start.Add(time.Hour)}
+	now := start.Add(time.Hour)
+	service := newContestService(repo, func() time.Time { return now })
+	ctx := t.Context()
+	first, err := service.GenerateDueScoreSnapshots(ctx, 1)
+	if err != nil || first.Frozen != 1 || first.Final != 1 {
+		t.Fatalf("first generation = %+v, err=%v", first, err)
 	}
-	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
-	repo.registrations[1] = []ContestRegistration{
-		{ID: 1, ContestID: 1, UserID: 20, DisplayName: "alice", Status: RegistrationActive},
-		{ID: 2, ContestID: 1, UserID: 21, DisplayName: "bob", Status: RegistrationActive},
+	now = now.Add(time.Minute)
+	second, err := service.GenerateDueScoreSnapshots(ctx, 1)
+	if err != nil || second != (ScoreSnapshotGenerationResult{}) {
+		t.Fatalf("second generation = %+v, err=%v", second, err)
 	}
-	repo.results[1] = []ContestProblemResult{{ContestID: 1, UserID: 21, ProblemID: 101, Status: CellAccepted, Attempts: 1, PenaltyMinutes: 10}}
-	_, err := repo.CreateScoreSnapshot(context.Background(), ScoreboardSnapshot{ContestID: 1, View: ScoreboardViewFinal, SourceRevision: 5})
-	if err != nil {
-		t.Fatalf("create baseline snapshot: %v", err)
-	}
-	if _, err := repo.UpsertProblemResult(context.Background(), repo.results[1][0]); err != nil {
-		t.Fatalf("advance contest projection revision: %v", err)
-	}
-	service := newContestService(repo, func() time.Time { return start.Add(3 * time.Hour) })
-	created, err := service.GenerateDueScoreSnapshots(context.Background(), 10)
-	if err != nil {
-		t.Fatalf("GenerateDueScoreSnapshots returned error: %v", err)
-	}
-	if created.Final != 1 {
-		t.Fatalf("created final snapshots = %d, want 1 after revision advance", created.Final)
+	for _, view := range []ScoreboardView{ScoreboardViewFrozen, ScoreboardViewFinal} {
+		board, err := service.Scoreboard(ctx, auth.Anonymous("request"), 1, ScoreboardQuery{PageSize: 10, View: view})
+		if err != nil || board.Rows == nil || len(board.Rows) != 0 || !board.GeneratedAt.Equal(start.Add(time.Hour)) {
+			t.Fatalf("empty %s board = %+v, err=%v", view, board, err)
+		}
 	}
 }
 
@@ -214,13 +202,13 @@ func TestScoreboardTieAcrossPages(t *testing.T) {
 		ID: 1, OwnerUserID: 10, Visibility: VisibilityPublic, Status: StatusPublished,
 		StartAt: start, EndAt: start.Add(3 * time.Hour), FreezeAt: start.Add(2 * time.Hour),
 	}
-	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
+	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1}}
 	// Two equally ranked contestants (same score, same penalty, same display
 	// name; tie broken by user ID) and one lower-ranked contestant.
 	repo.registrations[1] = []ContestRegistration{
-		{ID: 1, ContestID: 1, UserID: 20, DisplayName: "alice", Status: RegistrationActive, AcceptedCount: 1, PenaltyMinutes: 10},
-		{ID: 2, ContestID: 1, UserID: 21, DisplayName: "alice", Status: RegistrationActive, AcceptedCount: 1, PenaltyMinutes: 10},
-		{ID: 3, ContestID: 1, UserID: 22, DisplayName: "cara", Status: RegistrationActive},
+		{ContestID: 1, UserID: 20, DisplayName: "alice", SolvedCount: 1, PenaltyMinutes: 10},
+		{ContestID: 1, UserID: 21, DisplayName: "alice", SolvedCount: 1, PenaltyMinutes: 10},
+		{ContestID: 1, UserID: 22, DisplayName: "cara"},
 	}
 	service := newContestService(repo, func() time.Time { return start.Add(time.Hour) })
 
@@ -290,11 +278,11 @@ func TestScoreboardTieAcrossPagesCursorFields(t *testing.T) {
 		ID: 1, OwnerUserID: 10, Visibility: VisibilityPublic, Status: StatusPublished,
 		StartAt: start, EndAt: start.Add(3 * time.Hour), FreezeAt: start.Add(2 * time.Hour),
 	}
-	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
+	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1}}
 	repo.registrations[1] = []ContestRegistration{
-		{ID: 1, ContestID: 1, UserID: 20, DisplayName: "alice", Status: RegistrationActive, AcceptedCount: 1, PenaltyMinutes: 10},
-		{ID: 2, ContestID: 1, UserID: 21, DisplayName: "alice", Status: RegistrationActive, AcceptedCount: 1, PenaltyMinutes: 10},
-		{ID: 3, ContestID: 1, UserID: 22, DisplayName: "cara", Status: RegistrationActive},
+		{ContestID: 1, UserID: 20, DisplayName: "alice", SolvedCount: 1, PenaltyMinutes: 10},
+		{ContestID: 1, UserID: 21, DisplayName: "alice", SolvedCount: 1, PenaltyMinutes: 10},
+		{ContestID: 1, UserID: 22, DisplayName: "cara"},
 	}
 	service := newContestService(repo, func() time.Time { return start.Add(time.Hour) })
 
@@ -308,7 +296,7 @@ func TestScoreboardTieAcrossPagesCursorFields(t *testing.T) {
 	}
 	// The cursor must carry the tie key (score + penalty) plus the last rank so
 	// the next page can resume the tie instead of restarting it.
-	if firstCursor.ContestID != 1 || firstCursor.AfterAcceptedCount != 1 || firstCursor.AfterPenalty != 10 ||
+	if firstCursor.ContestID != 1 || firstCursor.AfterSolvedCount != 1 || firstCursor.AfterPenalty != 10 ||
 		firstCursor.AfterDisplayName != "alice" || firstCursor.AfterUserID != 20 ||
 		firstCursor.RowsSeen != 1 || firstCursor.LastRank != 1 {
 		t.Fatalf("first cursor = %+v, want tie key (1,10,alice,20) with RowsSeen=1 LastRank=1", firstCursor)

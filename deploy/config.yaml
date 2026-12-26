@@ -37,7 +37,6 @@ database:
 redis:
   addr: redis:6379
   stream: soj:judge:tasks
-  group: judge-workers
   batch_size: 16
   block: 5s
   stream_max_len: 100000
@@ -71,6 +70,7 @@ judge:
   max_batch: ${SOJ_JUDGE_MAX_BATCH:-16}
   run_parallelism: ${SOJ_JUDGE_RUN_PARALLELISM:-1}
   run_per_user: ${SOJ_JUDGE_RUN_PER_USER:-2}
+  run_result_ttl: ${SOJ_JUDGE_RUN_RESULT_TTL:-10m}
   run_stdin_max_bytes: ${SOJ_JUDGE_RUN_STDIN_MAX_BYTES:-65536}
 
 agent:
@@ -82,17 +82,9 @@ agent:
     workdir: ${SOJ_DOCKER_RUNNER_WORKDIR:-}
     user: ${SOJ_DOCKER_RUNNER_USER:-}
 
-retention:
-  # Self-runs are drafts: after run_days the worker removes the source object
-  # and then the rows. 0 turns the sweep off.
-  run_days: ${SOJ_RUN_RETENTION_DAYS:-7}
-  run_interval: ${SOJ_RUN_RETENTION_INTERVAL:-10m}
-  run_batch: ${SOJ_RUN_RETENTION_BATCH:-200}
-
 auth:
   jwt_secret: ${SOJ_JWT_SECRET:-}
-  access_token_ttl: 15m
-  refresh_token_ttl: 720h
+  access_token_ttl: ${SOJ_ACCESS_TOKEN_TTL:-15m}
 
 migrations:
   dir: internal/migrations

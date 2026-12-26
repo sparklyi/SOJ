@@ -7,12 +7,14 @@ package db
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const countProblemsForReview = `-- name: CountProblemsForReview :one
 SELECT count(*)::bigint
 FROM problems
-WHERE status = 'in_review'
+WHERE status = 1 AND deleted_at IS NULL
 `
 
 func (q *Queries) CountProblemsForReview(ctx context.Context) (int64, error) {
@@ -23,35 +25,26 @@ func (q *Queries) CountProblemsForReview(ctx context.Context) (int64, error) {
 }
 
 const createProblemReviewEvent = `-- name: CreateProblemReviewEvent :one
-
-INSERT INTO problem_review_events (
-    problem_id,
-    actor_user_id,
-    from_status,
-    to_status,
-    decision,
-    comment
-) VALUES ($1, $2, $3, $4, $5, $6)
-RETURNING id, problem_id, actor_user_id, from_status, to_status, decision, comment, created_at
+INSERT INTO problem_review_events (problem_id, actor_user_id, action, from_status, comment, created_at)
+VALUES ($1, $2, $3, $4, $5, clock_timestamp())
+RETURNING id, problem_id, actor_user_id, action, from_status, comment, created_at
 `
 
 type CreateProblemReviewEventParams struct {
-	ProblemID   int64  `db:"problem_id" json:"problem_id"`
-	ActorUserID int64  `db:"actor_user_id" json:"actor_user_id"`
-	FromStatus  string `db:"from_status" json:"from_status"`
-	ToStatus    string `db:"to_status" json:"to_status"`
-	Decision    string `db:"decision" json:"decision"`
-	Comment     string `db:"comment" json:"comment"`
+	ProblemID   int64       `db:"problem_id" json:"problem_id"`
+	ActorUserID int64       `db:"actor_user_id" json:"actor_user_id"`
+	Action      int16       `db:"action" json:"action"`
+	FromStatus  int16       `db:"from_status" json:"from_status"`
+	Comment     pgtype.Text `db:"comment" json:"comment"`
 }
 
-// Problem review workflow.
+// Use event time after taking the row lock, even if the transaction waited.
 func (q *Queries) CreateProblemReviewEvent(ctx context.Context, arg CreateProblemReviewEventParams) (ProblemReviewEvent, error) {
 	row := q.db.QueryRow(ctx, createProblemReviewEvent,
 		arg.ProblemID,
 		arg.ActorUserID,
+		arg.Action,
 		arg.FromStatus,
-		arg.ToStatus,
-		arg.Decision,
 		arg.Comment,
 	)
 	var i ProblemReviewEvent
@@ -59,9 +52,8 @@ func (q *Queries) CreateProblemReviewEvent(ctx context.Context, arg CreateProble
 		&i.ID,
 		&i.ProblemID,
 		&i.ActorUserID,
+		&i.Action,
 		&i.FromStatus,
-		&i.ToStatus,
-		&i.Decision,
 		&i.Comment,
 		&i.CreatedAt,
 	)
@@ -69,8 +61,7 @@ func (q *Queries) CreateProblemReviewEvent(ctx context.Context, arg CreateProble
 }
 
 const listProblemReviewEvents = `-- name: ListProblemReviewEvents :many
-SELECT id, problem_id, actor_user_id, from_status, to_status, decision, comment, created_at
-FROM problem_review_events
+SELECT id, problem_id, actor_user_id, action, from_status, comment, created_at FROM problem_review_events
 WHERE problem_id = $1
 ORDER BY created_at DESC, id DESC
 `
@@ -88,9 +79,8 @@ func (q *Queries) ListProblemReviewEvents(ctx context.Context, problemID int64) 
 			&i.ID,
 			&i.ProblemID,
 			&i.ActorUserID,
+			&i.Action,
 			&i.FromStatus,
-			&i.ToStatus,
-			&i.Decision,
 			&i.Comment,
 			&i.CreatedAt,
 		); err != nil {
@@ -105,10 +95,11 @@ func (q *Queries) ListProblemReviewEvents(ctx context.Context, problemID int64) 
 }
 
 const listProblemsForReview = `-- name: ListProblemsForReview :many
-SELECT p.id, p.owner_user_id, p.title, p.slug, p.difficulty, p.visibility, p.status, p.time_limit_ms, p.memory_limit_kb, p.created_at, p.updated_at, p.published_at, p.archived_from_status
+SELECT p.id, p.owner_user_id, p.title, p.difficulty, p.visibility, p.status,
+       p.time_limit_ms, p.memory_limit_kb, p.created_at, p.updated_at, p.deleted_at
 FROM problems p
-WHERE p.status = 'in_review'
-ORDER BY p.updated_at ASC, p.id ASC
+WHERE p.status = 1 AND p.deleted_at IS NULL
+ORDER BY p.updated_at, p.id
 LIMIT $1 OFFSET $2
 `
 
@@ -117,20 +108,33 @@ type ListProblemsForReviewParams struct {
 	Offset int32 `db:"offset" json:"offset"`
 }
 
-func (q *Queries) ListProblemsForReview(ctx context.Context, arg ListProblemsForReviewParams) ([]Problem, error) {
+type ListProblemsForReviewRow struct {
+	ID            int64              `db:"id" json:"id"`
+	OwnerUserID   int64              `db:"owner_user_id" json:"owner_user_id"`
+	Title         string             `db:"title" json:"title"`
+	Difficulty    int16              `db:"difficulty" json:"difficulty"`
+	Visibility    int16              `db:"visibility" json:"visibility"`
+	Status        int16              `db:"status" json:"status"`
+	TimeLimitMs   int32              `db:"time_limit_ms" json:"time_limit_ms"`
+	MemoryLimitKb int32              `db:"memory_limit_kb" json:"memory_limit_kb"`
+	CreatedAt     pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	UpdatedAt     pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	DeletedAt     pgtype.Timestamptz `db:"deleted_at" json:"deleted_at"`
+}
+
+func (q *Queries) ListProblemsForReview(ctx context.Context, arg ListProblemsForReviewParams) ([]ListProblemsForReviewRow, error) {
 	rows, err := q.db.Query(ctx, listProblemsForReview, arg.Limit, arg.Offset)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []Problem
+	var items []ListProblemsForReviewRow
 	for rows.Next() {
-		var i Problem
+		var i ListProblemsForReviewRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.OwnerUserID,
 			&i.Title,
-			&i.Slug,
 			&i.Difficulty,
 			&i.Visibility,
 			&i.Status,
@@ -138,8 +142,7 @@ func (q *Queries) ListProblemsForReview(ctx context.Context, arg ListProblemsFor
 			&i.MemoryLimitKb,
 			&i.CreatedAt,
 			&i.UpdatedAt,
-			&i.PublishedAt,
-			&i.ArchivedFromStatus,
+			&i.DeletedAt,
 		); err != nil {
 			return nil, err
 		}

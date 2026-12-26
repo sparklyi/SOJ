@@ -142,7 +142,7 @@ func (q *RedisStreamQueue) Consume(ctx context.Context, limit int, block time.Du
 	if err != nil {
 		return nil, err
 	}
-	return redisMessages(streams)
+	return redisMessages(streams), nil
 }
 
 func (q *RedisStreamQueue) ClaimStale(ctx context.Context, minIdle time.Duration, limit int) ([]Message, error) {
@@ -170,21 +170,39 @@ func (q *RedisStreamQueue) ClaimStale(ctx context.Context, minIdle time.Duration
 		// Keep the previous cursor so a failed scan retries the same range.
 		return nil, err
 	}
-	converted, err := xMessages(messages)
-	if err != nil {
-		return nil, err
-	}
-	// A successfully converted page, even an empty one, advances the scan.
-	// "0-0" means the scan finished, so the next pass starts again from the
-	// beginning. Keep the previous cursor if conversion fails.
+	// Advance past the entire page, even when it contains a bad entry.
 	q.claimCursor = next
-	return converted, nil
+	return xMessages(messages), nil
 }
+
+// Reset idle time only if this consumer still owns the delivery. A delayed
+// heartbeat must never steal a message from the replacement agent or revive
+// an acknowledged message. JUSTID avoids re-reading source or incrementing
+// the delivery count.
+const refreshPending = `
+local entries = redis.call("XPENDING", KEYS[1], ARGV[1], ARGV[3], ARGV[3], 1)
+if #entries == 0 or entries[1][2] ~= ARGV[2] then return 0 end
+return #redis.call("XCLAIM", KEYS[1], ARGV[1], ARGV[2], 0, ARGV[3], "JUSTID")`
+
+func (q *RedisStreamQueue) RefreshPending(ctx context.Context, id string) (bool, error) {
+	n, err := q.client.Eval(ctx, refreshPending, []string{q.cfg.Stream}, q.cfg.Group, q.cfg.Consumer, id).Int64()
+	return n != 0, err
+}
+
+// Each stream has a single consumer group. Remove consumed payloads (including
+// source code) at the same time as acknowledgement, even if the consumer exits
+// immediately afterwards. A late duplicate ACK is a no-op.
+const ackAndRemove = `
+if redis.call("XACK", KEYS[1], ARGV[1], ARGV[2]) == 1 then
+    return redis.call("XDEL", KEYS[1], ARGV[2])
+end
+return 0`
 
 func (q *RedisStreamQueue) Ack(ctx context.Context, messageID string) error {
-	return q.client.XAck(ctx, q.cfg.Stream, q.cfg.Group, messageID).Err()
+	return q.client.Eval(ctx, ackAndRemove, []string{q.cfg.Stream}, q.cfg.Group, messageID).Err()
 }
 
+// Keep identifiers for diagnosis without copying private request or result data.
 func (q *RedisStreamQueue) DeadLetter(ctx context.Context, message Message, reason string) error {
 	_, err := q.client.XAdd(ctx, &redis.XAddArgs{
 		Stream: q.cfg.Stream + ":dead",
@@ -193,7 +211,6 @@ func (q *RedisStreamQueue) DeadLetter(ctx context.Context, message Message, reas
 		Values: map[string]any{
 			"original_id": message.ID,
 			"task_id":     strconv.FormatInt(message.TaskID, 10),
-			"payload":     string(message.Payload),
 			"attempts":    strconv.Itoa(message.Attempts),
 			"reason":      reason,
 		},
@@ -205,39 +222,32 @@ func (q *RedisStreamQueue) Close() error {
 	return q.client.Close()
 }
 
-func redisMessages(streams []redis.XStream) ([]Message, error) {
-	if len(streams) == 0 {
-		return nil, nil
-	}
-
+func redisMessages(streams []redis.XStream) []Message {
 	if len(streams) == 1 {
-		if len(streams[0].Messages) == 0 {
-			return nil, nil
-		}
 		return xMessages(streams[0].Messages)
 	}
-
 	var messages []Message
 	for _, stream := range streams {
-		items, err := xMessages(stream.Messages)
-		if err != nil {
-			return nil, err
-		}
-		messages = append(messages, items...)
+		messages = append(messages, xMessages(stream.Messages)...)
 	}
-	return messages, nil
+	return messages
 }
 
-func xMessages(items []redis.XMessage) ([]Message, error) {
-	messages := make([]Message, 0, len(items))
-	for _, item := range items {
+func xMessages(items []redis.XMessage) []Message {
+	if len(items) == 0 {
+		return nil
+	}
+	messages := make([]Message, len(items))
+	for i, item := range items {
 		message, err := xMessage(item)
 		if err != nil {
-			return nil, err
+			// Preserve only the ID for rejection by the consumer. Do not
+			// drop valid neighbors or replay the same broken page forever.
+			message = Message{ID: item.ID}
 		}
-		messages = append(messages, message)
+		messages[i] = message
 	}
-	return messages, nil
+	return messages
 }
 
 func xMessage(item redis.XMessage) (Message, error) {

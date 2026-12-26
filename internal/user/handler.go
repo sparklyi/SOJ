@@ -15,10 +15,8 @@ import (
 const ActorContextKey = "actor"
 
 type HandlerService interface {
-	Register(context.Context, auth.Actor, RegisterInput) (AuthSession, error)
-	Login(context.Context, auth.Actor, LoginInput) (AuthSession, error)
-	Refresh(context.Context, auth.Actor, RefreshInput) (AuthSession, error)
-	Logout(context.Context, auth.Actor, LogoutInput) error
+	Register(context.Context, auth.Actor, RegisterInput) (AuthResponse, error)
+	Login(context.Context, auth.Actor, LoginInput) (AuthResponse, error)
 	Me(context.Context, auth.Actor) (User, error)
 	ListUsers(context.Context, auth.Actor, ListUsersInput) (UserList, error)
 	ListUsersByCursor(context.Context, auth.Actor, ListUsersInput) (UserCursorPage, error)
@@ -42,12 +40,12 @@ func (h *Handler) Register(c *gin.Context) {
 	if !bindJSON(c, &input) {
 		return
 	}
-	session, err := h.service.Register(c.Request.Context(), actorFromGin(c), input)
+	response, err := h.service.Register(c.Request.Context(), actorFromGin(c), input)
 	if err != nil {
 		httpapi.Error(c, err)
 		return
 	}
-	httpapi.Created(c, session)
+	httpapi.Created(c, response)
 }
 
 func (h *Handler) Login(c *gin.Context) {
@@ -55,39 +53,12 @@ func (h *Handler) Login(c *gin.Context) {
 	if !bindJSON(c, &input) {
 		return
 	}
-	session, err := h.service.Login(c.Request.Context(), actorFromGin(c), input)
+	response, err := h.service.Login(c.Request.Context(), actorFromGin(c), input)
 	if err != nil {
 		httpapi.Error(c, err)
 		return
 	}
-	httpapi.OK(c, session)
-}
-
-func (h *Handler) Refresh(c *gin.Context) {
-	var input RefreshInput
-	if !bindJSON(c, &input) {
-		return
-	}
-	session, err := h.service.Refresh(c.Request.Context(), actorFromGin(c), input)
-	if err != nil {
-		httpapi.Error(c, err)
-		return
-	}
-	httpapi.OK(c, session)
-}
-
-func (h *Handler) Logout(c *gin.Context) {
-	var input LogoutInput
-	if c.Request.Body != nil && c.Request.ContentLength != 0 {
-		if !bindJSON(c, &input) {
-			return
-		}
-	}
-	if err := h.service.Logout(c.Request.Context(), actorFromGin(c), input); err != nil {
-		httpapi.Error(c, err)
-		return
-	}
-	httpapi.NoContent(c)
+	httpapi.OK(c, response)
 }
 
 func (h *Handler) Me(c *gin.Context) {
@@ -139,7 +110,7 @@ func (h *Handler) ListUsersByCursor(c *gin.Context) {
 		httpapi.Error(c, err)
 		return
 	}
-	data := gin.H{"items": page.Items}
+	data := gin.H{"available_roles": page.AvailableRoles, "items": page.Items}
 	if page.NextCursor != nil {
 		token, err := httpapi.EncodeCursor(page.NextCursor)
 		if err != nil {
@@ -152,9 +123,9 @@ func (h *Handler) ListUsersByCursor(c *gin.Context) {
 }
 
 func (h *Handler) UpdateUser(c *gin.Context) {
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-	if err != nil || id <= 0 {
-		httpapi.Error(c, apperror.BadRequest("user.invalid_id", "invalid user id"))
+	id, err := parseUserID(c)
+	if err != nil {
+		httpapi.Error(c, err)
 		return
 	}
 	var input UpdateUserInput
@@ -228,7 +199,7 @@ func actorFromGin(c *gin.Context) auth.Actor {
 			return actor
 		}
 	}
-	if value, ok := c.Get("auth.Actor"); ok {
+	if value, ok := c.Get("auth.actor"); ok {
 		if actor, ok := value.(auth.Actor); ok {
 			return actor
 		}

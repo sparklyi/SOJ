@@ -10,27 +10,6 @@ import (
 	"SOJ/internal/judgecore/sandbox"
 )
 
-func TestWorkerJudgeEngineIsUnavailableForTheAgentPath(t *testing.T) {
-	engine := workerJudgeEngine(config.JudgeConfig{})
-
-	_, err := engine.Judge(context.Background(), judge.Request{LanguageSlug: "go", Source: []byte("package main")})
-	if err == nil {
-		t.Fatal("Judge returned nil error, want the agent path to have no in-process engine")
-	}
-}
-
-func TestWorkerJudgeEngineFakeAcceptedJudges(t *testing.T) {
-	engine := workerJudgeEngine(config.JudgeConfig{Endpoint: "fake://accepted"})
-
-	result, err := engine.Judge(context.Background(), judge.Request{LanguageSlug: "go", Source: []byte("package main")})
-	if err != nil {
-		t.Fatalf("Judge returned error: %v", err)
-	}
-	if result.Verdict != judge.VerdictAccepted {
-		t.Fatalf("verdict = %q, want accepted", result.Verdict)
-	}
-}
-
 func TestNewRunEngineRejectsLegacyHTTPJudgeEndpoint(t *testing.T) {
 	engine, err := newRunEngine(config.Config{Judge: config.JudgeConfig{Endpoint: "http://legacy-judge:2358"}}, nil, nil)
 	if err != nil {
@@ -46,8 +25,8 @@ func TestNewRunEngineRejectsLegacyHTTPJudgeEndpoint(t *testing.T) {
 	}
 }
 
-func TestNewWorkerObjectStorageAcceptsHTTPEndpoint(t *testing.T) {
-	_, err := newWorkerObjectStorage(config.StorageConfig{
+func TestNewJudgeAgentObjectStorageAcceptsHTTPEndpoint(t *testing.T) {
+	_, err := newJudgeAgentObjectStorage(config.StorageConfig{
 		Endpoint:     "http://minio:9000",
 		Bucket:       "soj",
 		AccessKey:    "minioadmin",
@@ -55,7 +34,7 @@ func TestNewWorkerObjectStorageAcceptsHTTPEndpoint(t *testing.T) {
 		UsePathStyle: true,
 	})
 	if err != nil {
-		t.Fatalf("newWorkerObjectStorage returned error: %v", err)
+		t.Fatalf("newJudgeAgentObjectStorage returned error: %v", err)
 	}
 }
 

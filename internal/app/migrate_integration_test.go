@@ -26,8 +26,8 @@ func TestPostgresBaselineRejectsInitializedSchemasAndIsRepeatable(t *testing.T) 
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
 
-	for _, legacy := range []bool{false, true} {
-		t.Run(fmt.Sprintf("existing_schema_%t", legacy), func(t *testing.T) {
+	for _, initial := range []string{"fresh", "existing_table", "existing_migration"} {
+		t.Run(initial, func(t *testing.T) {
 			schema := pgx.Identifier{fmt.Sprintf("migrate_baseline_%d", time.Now().UnixNano())}.Sanitize()
 			exec := func(sql string) {
 				t.Helper()
@@ -46,8 +46,13 @@ func TestPostgresBaselineRejectsInitializedSchemasAndIsRepeatable(t *testing.T) 
 			exec("SET search_path TO " + schema + ", public")
 			dir := filepath.Join("..", "migrations")
 			var output bytes.Buffer
-			if legacy {
-				exec("CREATE TABLE legacy_marker (id int PRIMARY KEY)")
+			if initial != "fresh" {
+				if initial == "existing_table" {
+					exec("CREATE TABLE legacy_marker (id int PRIMARY KEY)")
+				} else {
+					exec("CREATE TABLE schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
+					exec("INSERT INTO schema_migrations(version) VALUES ('000001_baseline')")
+				}
 				if err := migrateUp(ctx, conn, dir, &output); err == nil || !strings.Contains(err.Error(), "database already has tables or migration history") {
 					t.Fatalf("legacy migrate returned %v", err)
 				}
@@ -62,6 +67,17 @@ func TestPostgresBaselineRejectsInitializedSchemasAndIsRepeatable(t *testing.T) 
 			}
 			if got := output.String(); got != "applied "+baselineVersion+".up.sql\n" {
 				t.Fatalf("first migration output = %q", got)
+			}
+			var tables, columns, checks, grants int
+			err := conn.QueryRow(ctx, `
+                SELECT count(DISTINCT table_name), count(*),
+                  (SELECT count(*) FROM pg_constraint
+                   WHERE connamespace=current_schema()::regnamespace AND contype='c'),
+                  (SELECT count(*) FROM role_permissions)
+                FROM information_schema.columns WHERE table_schema=current_schema() AND table_name <> 'schema_migrations'`).
+				Scan(&tables, &columns, &checks, &grants)
+			if err != nil || tables != 19 || columns != 142 || checks != 0 || grants != 44 {
+				t.Fatalf("fresh schema tables=%d columns=%d checks=%d grants=%d err=%v", tables, columns, checks, grants, err)
 			}
 			output.Reset()
 			if err := migrateUp(ctx, conn, dir, &output); err != nil || output.Len() != 0 {

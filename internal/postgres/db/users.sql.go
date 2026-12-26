@@ -7,20 +7,44 @@ package db
 
 import (
 	"context"
-	"net/netip"
 
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const addRolePermissions = `-- name: AddRolePermissions :exec
+INSERT INTO role_permissions (role_id, permission_code)
+SELECT $1::bigint, unnest($2::text[])
+`
+
+type AddRolePermissionsParams struct {
+	RoleID int64    `db:"role_id" json:"role_id"`
+	Codes  []string `db:"codes" json:"codes"`
+}
+
+func (q *Queries) AddRolePermissions(ctx context.Context, arg AddRolePermissionsParams) error {
+	_, err := q.db.Exec(ctx, addRolePermissions, arg.RoleID, arg.Codes)
+	return err
+}
+
+const clearRolePermissions = `-- name: ClearRolePermissions :exec
+DELETE FROM role_permissions WHERE role_id = $1
+`
+
+func (q *Queries) ClearRolePermissions(ctx context.Context, roleID int64) error {
+	_, err := q.db.Exec(ctx, clearRolePermissions, roleID)
+	return err
+}
+
 const countUsers = `-- name: CountUsers :one
 SELECT count(*)::bigint
 FROM users
-WHERE ($1::text IS NULL OR status = $1::text)
-  AND (
-      $2::text IS NULL
-      OR email ILIKE '%' || $2::text || '%'
-      OR username ILIKE '%' || $2::text || '%'
-  )
+WHERE ($1::text IS NULL
+       OR ($1::text = 'active' AND status = 1 AND deleted_at IS NULL)
+       OR ($1::text = 'disabled' AND status = 0 AND deleted_at IS NULL)
+       OR ($1::text = 'deleted' AND deleted_at IS NOT NULL))
+  AND ($2::text IS NULL
+       OR email ILIKE '%' || $2::text || '%'
+       OR username ILIKE '%' || $2::text || '%')
 `
 
 type CountUsersParams struct {
@@ -35,129 +59,49 @@ func (q *Queries) CountUsers(ctx context.Context, arg CountUsersParams) (int64, 
 	return column_1, err
 }
 
-const createRefreshToken = `-- name: CreateRefreshToken :one
-INSERT INTO refresh_tokens (
-    user_id,
-    token_hash,
-    device_id,
-    user_agent,
-    ip,
-    expires_at
-) VALUES (
-    $1, $2, $3, $4, $5, $6
-)
-RETURNING id, user_id, token_hash, device_id, user_agent, ip, expires_at, revoked_at, created_at
-`
-
-type CreateRefreshTokenParams struct {
-	UserID    int64              `db:"user_id" json:"user_id"`
-	TokenHash string             `db:"token_hash" json:"token_hash"`
-	DeviceID  string             `db:"device_id" json:"device_id"`
-	UserAgent pgtype.Text        `db:"user_agent" json:"user_agent"`
-	Ip        *netip.Addr        `db:"ip" json:"ip"`
-	ExpiresAt pgtype.Timestamptz `db:"expires_at" json:"expires_at"`
-}
-
-func (q *Queries) CreateRefreshToken(ctx context.Context, arg CreateRefreshTokenParams) (RefreshToken, error) {
-	row := q.db.QueryRow(ctx, createRefreshToken,
-		arg.UserID,
-		arg.TokenHash,
-		arg.DeviceID,
-		arg.UserAgent,
-		arg.Ip,
-		arg.ExpiresAt,
-	)
-	var i RefreshToken
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.TokenHash,
-		&i.DeviceID,
-		&i.UserAgent,
-		&i.Ip,
-		&i.ExpiresAt,
-		&i.RevokedAt,
-		&i.CreatedAt,
-	)
-	return i, err
-}
-
 const createUser = `-- name: CreateUser :one
-
-INSERT INTO users (
-    email,
-    password_hash,
-    username,
-    avatar_url,
-    bio,
-    status
-) VALUES (
-    $1, $2, $3, $4, $5, $6
-)
-RETURNING id, email, password_hash, username, avatar_url, bio, status, created_at, updated_at
+INSERT INTO users (email, password_hash, username)
+VALUES ($1, $2, $3)
+RETURNING id, email, username, bio, status, created_at, updated_at, deleted_at
 `
 
 type CreateUserParams struct {
-	Email        string      `db:"email" json:"email"`
-	PasswordHash string      `db:"password_hash" json:"password_hash"`
-	Username     string      `db:"username" json:"username"`
-	AvatarUrl    pgtype.Text `db:"avatar_url" json:"avatar_url"`
-	Bio          pgtype.Text `db:"bio" json:"bio"`
-	Status       string      `db:"status" json:"status"`
+	Email        string `db:"email" json:"email"`
+	PasswordHash string `db:"password_hash" json:"password_hash"`
+	Username     string `db:"username" json:"username"`
 }
 
-// Owner: WP2 Auth/User
-func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, error) {
-	row := q.db.QueryRow(ctx, createUser,
-		arg.Email,
-		arg.PasswordHash,
-		arg.Username,
-		arg.AvatarUrl,
-		arg.Bio,
-		arg.Status,
-	)
-	var i User
+type CreateUserRow struct {
+	ID        int64              `db:"id" json:"id"`
+	Email     string             `db:"email" json:"email"`
+	Username  string             `db:"username" json:"username"`
+	Bio       pgtype.Text        `db:"bio" json:"bio"`
+	Status    int16              `db:"status" json:"status"`
+	CreatedAt pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	DeletedAt pgtype.Timestamptz `db:"deleted_at" json:"deleted_at"`
+}
+
+func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (CreateUserRow, error) {
+	row := q.db.QueryRow(ctx, createUser, arg.Email, arg.PasswordHash, arg.Username)
+	var i CreateUserRow
 	err := row.Scan(
 		&i.ID,
 		&i.Email,
-		&i.PasswordHash,
 		&i.Username,
-		&i.AvatarUrl,
 		&i.Bio,
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
-	)
-	return i, err
-}
-
-const getRefreshTokenByHash = `-- name: GetRefreshTokenByHash :one
-SELECT id, user_id, token_hash, device_id, user_agent, ip, expires_at, revoked_at, created_at
-FROM refresh_tokens
-WHERE token_hash = $1
-`
-
-func (q *Queries) GetRefreshTokenByHash(ctx context.Context, tokenHash string) (RefreshToken, error) {
-	row := q.db.QueryRow(ctx, getRefreshTokenByHash, tokenHash)
-	var i RefreshToken
-	err := row.Scan(
-		&i.ID,
-		&i.UserID,
-		&i.TokenHash,
-		&i.DeviceID,
-		&i.UserAgent,
-		&i.Ip,
-		&i.ExpiresAt,
-		&i.RevokedAt,
-		&i.CreatedAt,
+		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const getUserByEmail = `-- name: GetUserByEmail :one
-SELECT id, email, password_hash, username, avatar_url, bio, status, created_at, updated_at
+SELECT id, email, password_hash, username, bio, status, created_at, updated_at, deleted_at
 FROM users
-WHERE lower(email) = lower($1)
+WHERE lower(email) = lower($1) AND status = 1 AND deleted_at IS NULL
 `
 
 func (q *Queries) GetUserByEmail(ctx context.Context, lower string) (User, error) {
@@ -168,82 +112,127 @@ func (q *Queries) GetUserByEmail(ctx context.Context, lower string) (User, error
 		&i.Email,
 		&i.PasswordHash,
 		&i.Username,
-		&i.AvatarUrl,
 		&i.Bio,
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeletedAt,
 	)
 	return i, err
 }
 
 const getUserByID = `-- name: GetUserByID :one
-SELECT id, email, password_hash, username, avatar_url, bio, status, created_at, updated_at
+SELECT id, email, username, bio, status, created_at, updated_at, deleted_at
 FROM users
 WHERE id = $1
 `
 
-func (q *Queries) GetUserByID(ctx context.Context, id int64) (User, error) {
+type GetUserByIDRow struct {
+	ID        int64              `db:"id" json:"id"`
+	Email     string             `db:"email" json:"email"`
+	Username  string             `db:"username" json:"username"`
+	Bio       pgtype.Text        `db:"bio" json:"bio"`
+	Status    int16              `db:"status" json:"status"`
+	CreatedAt pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	DeletedAt pgtype.Timestamptz `db:"deleted_at" json:"deleted_at"`
+}
+
+func (q *Queries) GetUserByID(ctx context.Context, id int64) (GetUserByIDRow, error) {
 	row := q.db.QueryRow(ctx, getUserByID, id)
-	var i User
+	var i GetUserByIDRow
 	err := row.Scan(
 		&i.ID,
 		&i.Email,
-		&i.PasswordHash,
 		&i.Username,
-		&i.AvatarUrl,
 		&i.Bio,
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeletedAt,
 	)
 	return i, err
 }
 
-const listUsers = `-- name: ListUsers :many
-SELECT id, email, password_hash, username, avatar_url, bio, status, created_at, updated_at
-FROM users
-WHERE ($1::text IS NULL OR status = $1::text)
-  AND (
-      $2::text IS NULL
-      OR email ILIKE '%' || $2::text || '%'
-      OR username ILIKE '%' || $2::text || '%'
-  )
-ORDER BY created_at DESC, id DESC
-LIMIT $4 OFFSET $3
+const grantGlobalRole = `-- name: GrantGlobalRole :one
+INSERT INTO role_assignments (user_id, role_id, granted_by_user_id)
+VALUES ($1, $2, $3)
+RETURNING id, user_id, role_id, contest_id, granted_by_user_id, granted_at
 `
 
-type ListUsersParams struct {
-	Status  pgtype.Text `db:"status" json:"status"`
-	Keyword pgtype.Text `db:"keyword" json:"keyword"`
-	Offset  int32       `db:"offset" json:"offset"`
-	Limit   int32       `db:"limit" json:"limit"`
+type GrantGlobalRoleParams struct {
+	UserID          int64       `db:"user_id" json:"user_id"`
+	RoleID          int64       `db:"role_id" json:"role_id"`
+	GrantedByUserID pgtype.Int8 `db:"granted_by_user_id" json:"granted_by_user_id"`
 }
 
-func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]User, error) {
-	rows, err := q.db.Query(ctx, listUsers,
-		arg.Status,
-		arg.Keyword,
-		arg.Offset,
-		arg.Limit,
+func (q *Queries) GrantGlobalRole(ctx context.Context, arg GrantGlobalRoleParams) (RoleAssignment, error) {
+	row := q.db.QueryRow(ctx, grantGlobalRole, arg.UserID, arg.RoleID, arg.GrantedByUserID)
+	var i RoleAssignment
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.RoleID,
+		&i.ContestID,
+		&i.GrantedByUserID,
+		&i.GrantedAt,
 	)
+	return i, err
+}
+
+const isOnlyActiveRoleHolder = `-- name: IsOnlyActiveRoleHolder :one
+SELECT count(*) = 1 AND count(*) FILTER (WHERE u.id = $1) = 1 AS only_holder
+FROM role_assignments AS a
+JOIN users AS u ON a.user_id = u.id
+WHERE a.role_id = $2 AND a.contest_id IS NULL
+  AND u.status = 1 AND u.deleted_at IS NULL
+`
+
+type IsOnlyActiveRoleHolderParams struct {
+	UserID int64 `db:"user_id" json:"user_id"`
+	RoleID int64 `db:"role_id" json:"role_id"`
+}
+
+func (q *Queries) IsOnlyActiveRoleHolder(ctx context.Context, arg IsOnlyActiveRoleHolderParams) (pgtype.Bool, error) {
+	row := q.db.QueryRow(ctx, isOnlyActiveRoleHolder, arg.UserID, arg.RoleID)
+	var only_holder pgtype.Bool
+	err := row.Scan(&only_holder)
+	return only_holder, err
+}
+
+const listGlobalUserAccess = `-- name: ListGlobalUserAccess :many
+SELECT u.id, u.status, u.deleted_at, r.code AS role_code, rp.permission_code
+FROM users AS u
+LEFT JOIN role_assignments AS a ON a.user_id = u.id AND a.contest_id IS NULL
+LEFT JOIN roles AS r ON r.id = a.role_id AND r.scope = 1
+LEFT JOIN role_permissions AS rp ON rp.role_id = r.id
+WHERE u.id = ANY($1::bigint[])
+ORDER BY u.id, r.code, rp.permission_code
+`
+
+type ListGlobalUserAccessRow struct {
+	ID             int64              `db:"id" json:"id"`
+	Status         int16              `db:"status" json:"status"`
+	DeletedAt      pgtype.Timestamptz `db:"deleted_at" json:"deleted_at"`
+	RoleCode       pgtype.Text        `db:"role_code" json:"role_code"`
+	PermissionCode pgtype.Text        `db:"permission_code" json:"permission_code"`
+}
+
+func (q *Queries) ListGlobalUserAccess(ctx context.Context, userIds []int64) ([]ListGlobalUserAccessRow, error) {
+	rows, err := q.db.Query(ctx, listGlobalUserAccess, userIds)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []User
+	var items []ListGlobalUserAccessRow
 	for rows.Next() {
-		var i User
+		var i ListGlobalUserAccessRow
 		if err := rows.Scan(
 			&i.ID,
-			&i.Email,
-			&i.PasswordHash,
-			&i.Username,
-			&i.AvatarUrl,
-			&i.Bio,
 			&i.Status,
-			&i.CreatedAt,
-			&i.UpdatedAt,
+			&i.DeletedAt,
+			&i.RoleCode,
+			&i.PermissionCode,
 		); err != nil {
 			return nil, err
 		}
@@ -255,71 +244,255 @@ func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]User, e
 	return items, nil
 }
 
-const revokeRefreshToken = `-- name: RevokeRefreshToken :exec
-UPDATE refresh_tokens
-SET revoked_at = now()
-WHERE token_hash = $1
-  AND revoked_at IS NULL
+const listRolePermissionCodes = `-- name: ListRolePermissionCodes :many
+SELECT permission_code
+FROM role_permissions
+WHERE role_id = $1
+ORDER BY permission_code
 `
 
-func (q *Queries) RevokeRefreshToken(ctx context.Context, tokenHash string) error {
-	_, err := q.db.Exec(ctx, revokeRefreshToken, tokenHash)
-	return err
+func (q *Queries) ListRolePermissionCodes(ctx context.Context, roleID int64) ([]string, error) {
+	rows, err := q.db.Query(ctx, listRolePermissionCodes, roleID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var permission_code string
+		if err := rows.Scan(&permission_code); err != nil {
+			return nil, err
+		}
+		items = append(items, permission_code)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
-const revokeUserDeviceRefreshTokens = `-- name: RevokeUserDeviceRefreshTokens :exec
-UPDATE refresh_tokens
-SET revoked_at = now()
-WHERE user_id = $1
-  AND device_id = $2
-  AND revoked_at IS NULL
+const listRolesWithPermissions = `-- name: ListRolesWithPermissions :many
+SELECT r.id, r.code, r.display_name, r.scope, r.is_system, rp.permission_code
+FROM roles AS r
+LEFT JOIN role_permissions AS rp ON rp.role_id = r.id
+ORDER BY r.code, rp.permission_code
 `
 
-type RevokeUserDeviceRefreshTokensParams struct {
-	UserID   int64  `db:"user_id" json:"user_id"`
-	DeviceID string `db:"device_id" json:"device_id"`
+type ListRolesWithPermissionsRow struct {
+	Role           Role        `db:"role" json:"role"`
+	PermissionCode pgtype.Text `db:"permission_code" json:"permission_code"`
 }
 
-func (q *Queries) RevokeUserDeviceRefreshTokens(ctx context.Context, arg RevokeUserDeviceRefreshTokensParams) error {
-	_, err := q.db.Exec(ctx, revokeUserDeviceRefreshTokens, arg.UserID, arg.DeviceID)
-	return err
+func (q *Queries) ListRolesWithPermissions(ctx context.Context) ([]ListRolesWithPermissionsRow, error) {
+	rows, err := q.db.Query(ctx, listRolesWithPermissions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListRolesWithPermissionsRow
+	for rows.Next() {
+		var i ListRolesWithPermissionsRow
+		if err := rows.Scan(
+			&i.Role.ID,
+			&i.Role.Code,
+			&i.Role.DisplayName,
+			&i.Role.Scope,
+			&i.Role.IsSystem,
+			&i.PermissionCode,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
-const updateUserAdminFields = `-- name: UpdateUserAdminFields :one
-UPDATE users
-SET username = coalesce($1, username),
-    bio = coalesce($2, bio),
-    status = coalesce($3, status),
-    updated_at = now()
-WHERE id = $4
-RETURNING id, email, password_hash, username, avatar_url, bio, status, created_at, updated_at
+const listUsers = `-- name: ListUsers :many
+SELECT id, email, username, bio, status, created_at, updated_at, deleted_at
+FROM users
+WHERE ($1::text IS NULL
+       OR ($1::text = 'active' AND status = 1 AND deleted_at IS NULL)
+       OR ($1::text = 'disabled' AND status = 0 AND deleted_at IS NULL)
+       OR ($1::text = 'deleted' AND deleted_at IS NOT NULL))
+  AND ($2::text IS NULL
+       OR email ILIKE '%' || $2::text || '%'
+       OR username ILIKE '%' || $2::text || '%')
+ORDER BY created_at DESC, id DESC
+LIMIT $4 OFFSET $3::bigint
 `
 
-type UpdateUserAdminFieldsParams struct {
-	Username pgtype.Text `db:"username" json:"username"`
-	Bio      pgtype.Text `db:"bio" json:"bio"`
-	Status   pgtype.Text `db:"status" json:"status"`
-	ID       int64       `db:"id" json:"id"`
+type ListUsersParams struct {
+	Status  pgtype.Text `db:"status" json:"status"`
+	Keyword pgtype.Text `db:"keyword" json:"keyword"`
+	Offset  int64       `db:"offset" json:"offset"`
+	Limit   int32       `db:"limit" json:"limit"`
 }
 
-func (q *Queries) UpdateUserAdminFields(ctx context.Context, arg UpdateUserAdminFieldsParams) (User, error) {
-	row := q.db.QueryRow(ctx, updateUserAdminFields,
-		arg.Username,
-		arg.Bio,
+type ListUsersRow struct {
+	ID        int64              `db:"id" json:"id"`
+	Email     string             `db:"email" json:"email"`
+	Username  string             `db:"username" json:"username"`
+	Bio       pgtype.Text        `db:"bio" json:"bio"`
+	Status    int16              `db:"status" json:"status"`
+	CreatedAt pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	DeletedAt pgtype.Timestamptz `db:"deleted_at" json:"deleted_at"`
+}
+
+func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]ListUsersRow, error) {
+	rows, err := q.db.Query(ctx, listUsers,
 		arg.Status,
-		arg.ID,
+		arg.Keyword,
+		arg.Offset,
+		arg.Limit,
 	)
-	var i User
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListUsersRow
+	for rows.Next() {
+		var i ListUsersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Email,
+			&i.Username,
+			&i.Bio,
+			&i.Status,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const lockUserAccount = `-- name: LockUserAccount :one
+SELECT id, email, username, bio, status, created_at, updated_at, deleted_at
+FROM users
+WHERE id = $1
+FOR NO KEY UPDATE
+`
+
+type LockUserAccountRow struct {
+	ID        int64              `db:"id" json:"id"`
+	Email     string             `db:"email" json:"email"`
+	Username  string             `db:"username" json:"username"`
+	Bio       pgtype.Text        `db:"bio" json:"bio"`
+	Status    int16              `db:"status" json:"status"`
+	CreatedAt pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	DeletedAt pgtype.Timestamptz `db:"deleted_at" json:"deleted_at"`
+}
+
+func (q *Queries) LockUserAccount(ctx context.Context, id int64) (LockUserAccountRow, error) {
+	row := q.db.QueryRow(ctx, lockUserAccount, id)
+	var i LockUserAccountRow
 	err := row.Scan(
 		&i.ID,
 		&i.Email,
-		&i.PasswordHash,
 		&i.Username,
-		&i.AvatarUrl,
 		&i.Bio,
 		&i.Status,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.DeletedAt,
+	)
+	return i, err
+}
+
+const lockUserRoleByCode = `-- name: LockUserRoleByCode :one
+SELECT id, code, display_name, scope, is_system FROM roles WHERE code = $1 FOR UPDATE
+`
+
+func (q *Queries) LockUserRoleByCode(ctx context.Context, code string) (Role, error) {
+	row := q.db.QueryRow(ctx, lockUserRoleByCode, code)
+	var i Role
+	err := row.Scan(
+		&i.ID,
+		&i.Code,
+		&i.DisplayName,
+		&i.Scope,
+		&i.IsSystem,
+	)
+	return i, err
+}
+
+const revokeGlobalRole = `-- name: RevokeGlobalRole :execrows
+DELETE FROM role_assignments
+WHERE user_id = $1 AND role_id = $2 AND contest_id IS NULL
+`
+
+type RevokeGlobalRoleParams struct {
+	UserID int64 `db:"user_id" json:"user_id"`
+	RoleID int64 `db:"role_id" json:"role_id"`
+}
+
+func (q *Queries) RevokeGlobalRole(ctx context.Context, arg RevokeGlobalRoleParams) (int64, error) {
+	result, err := q.db.Exec(ctx, revokeGlobalRole, arg.UserID, arg.RoleID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updateUserAdminFields = `-- name: UpdateUserAdminFields :one
+UPDATE users
+SET username = $2,
+    bio = $3,
+    status = $4,
+    deleted_at = CASE WHEN $5::boolean THEN coalesce(deleted_at, now()) ELSE NULL END,
+    updated_at = now()
+WHERE id = $1
+RETURNING id, email, username, bio, status, created_at, updated_at, deleted_at
+`
+
+type UpdateUserAdminFieldsParams struct {
+	ID       int64       `db:"id" json:"id"`
+	Username string      `db:"username" json:"username"`
+	Bio      pgtype.Text `db:"bio" json:"bio"`
+	Status   int16       `db:"status" json:"status"`
+	Deleted  bool        `db:"deleted" json:"deleted"`
+}
+
+type UpdateUserAdminFieldsRow struct {
+	ID        int64              `db:"id" json:"id"`
+	Email     string             `db:"email" json:"email"`
+	Username  string             `db:"username" json:"username"`
+	Bio       pgtype.Text        `db:"bio" json:"bio"`
+	Status    int16              `db:"status" json:"status"`
+	CreatedAt pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	UpdatedAt pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	DeletedAt pgtype.Timestamptz `db:"deleted_at" json:"deleted_at"`
+}
+
+func (q *Queries) UpdateUserAdminFields(ctx context.Context, arg UpdateUserAdminFieldsParams) (UpdateUserAdminFieldsRow, error) {
+	row := q.db.QueryRow(ctx, updateUserAdminFields,
+		arg.ID,
+		arg.Username,
+		arg.Bio,
+		arg.Status,
+		arg.Deleted,
+	)
+	var i UpdateUserAdminFieldsRow
+	err := row.Scan(
+		&i.ID,
+		&i.Email,
+		&i.Username,
+		&i.Bio,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.DeletedAt,
 	)
 	return i, err
 }

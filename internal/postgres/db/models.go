@@ -5,373 +5,194 @@
 package db
 
 import (
-	"net/netip"
-
 	"github.com/jackc/pgx/v5/pgtype"
 )
-
-type Artifact struct {
-	ID             int64              `db:"id" json:"id"`
-	OwnerType      string             `db:"owner_type" json:"owner_type"`
-	OwnerID        int64              `db:"owner_id" json:"owner_id"`
-	Kind           string             `db:"kind" json:"kind"`
-	StorageKey     string             `db:"storage_key" json:"storage_key"`
-	ChecksumSha256 string             `db:"checksum_sha256" json:"checksum_sha256"`
-	SizeBytes      int64              `db:"size_bytes" json:"size_bytes"`
-	ContentType    string             `db:"content_type" json:"content_type"`
-	CreatedAt      pgtype.Timestamptz `db:"created_at" json:"created_at"`
-}
 
 type AuditEvent struct {
 	ID          int64              `db:"id" json:"id"`
 	ActorUserID pgtype.Int8        `db:"actor_user_id" json:"actor_user_id"`
 	Action      string             `db:"action" json:"action"`
-	ObjectType  string             `db:"object_type" json:"object_type"`
-	ObjectID    pgtype.Int8        `db:"object_id" json:"object_id"`
-	Reason      string             `db:"reason" json:"reason"`
+	ObjectType  int16              `db:"object_type" json:"object_type"`
+	ObjectID    int64              `db:"object_id" json:"object_id"`
+	Reason      pgtype.Text        `db:"reason" json:"reason"`
 	Metadata    []byte             `db:"metadata" json:"metadata"`
 	CreatedAt   pgtype.Timestamptz `db:"created_at" json:"created_at"`
 }
 
 type Contest struct {
-	ID             int64              `db:"id" json:"id"`
-	OwnerUserID    int64              `db:"owner_user_id" json:"owner_user_id"`
-	Title          string             `db:"title" json:"title"`
-	Description    pgtype.Text        `db:"description" json:"description"`
-	Visibility     string             `db:"visibility" json:"visibility"`
-	Status         string             `db:"status" json:"status"`
-	StartAt        pgtype.Timestamptz `db:"start_at" json:"start_at"`
-	EndAt          pgtype.Timestamptz `db:"end_at" json:"end_at"`
-	FreezeAt       pgtype.Timestamptz `db:"freeze_at" json:"freeze_at"`
-	InviteCodeHash pgtype.Text        `db:"invite_code_hash" json:"invite_code_hash"`
-	ScoreRevision  int64              `db:"score_revision" json:"score_revision"`
-	CreatedAt      pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	ID                         int64              `db:"id" json:"id"`
+	OwnerUserID                int64              `db:"owner_user_id" json:"owner_user_id"`
+	Title                      string             `db:"title" json:"title"`
+	Description                pgtype.Text        `db:"description" json:"description"`
+	Visibility                 int16              `db:"visibility" json:"visibility"`
+	InviteCodeHash             pgtype.Text        `db:"invite_code_hash" json:"invite_code_hash"`
+	Status                     int16              `db:"status" json:"status"`
+	StartAt                    pgtype.Timestamptz `db:"start_at" json:"start_at"`
+	FreezeAt                   pgtype.Timestamptz `db:"freeze_at" json:"freeze_at"`
+	EndAt                      pgtype.Timestamptz `db:"end_at" json:"end_at"`
+	FrozenStandingsPublishedAt pgtype.Timestamptz `db:"frozen_standings_published_at" json:"frozen_standings_published_at"`
+	StandingsFinalizedAt       pgtype.Timestamptz `db:"standings_finalized_at" json:"standings_finalized_at"`
+	CreatedAt                  pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	UpdatedAt                  pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	DeletedAt                  pgtype.Timestamptz `db:"deleted_at" json:"deleted_at"`
 }
 
-type ContestProblem struct {
-	ContestID int64  `db:"contest_id" json:"contest_id"`
-	ProblemID int64  `db:"problem_id" json:"problem_id"`
-	Alias     string `db:"alias" json:"alias"`
-	SortOrder int32  `db:"sort_order" json:"sort_order"`
+type ContestFrozenStanding struct {
+	ContestID      int64  `db:"contest_id" json:"contest_id"`
+	UserID         int64  `db:"user_id" json:"user_id"`
+	Rank           int32  `db:"rank" json:"rank"`
+	DisplayOrder   int32  `db:"display_order" json:"display_order"`
+	SolvedCount    int32  `db:"solved_count" json:"solved_count"`
+	PenaltyMinutes int32  `db:"penalty_minutes" json:"penalty_minutes"`
+	ProblemResults []byte `db:"problem_results" json:"problem_results"`
 }
 
-type ContestProblemResult struct {
-	ContestID        int64              `db:"contest_id" json:"contest_id"`
-	UserID           int64              `db:"user_id" json:"user_id"`
-	ProblemID        int64              `db:"problem_id" json:"problem_id"`
-	Status           string             `db:"status" json:"status"`
-	Attempts         int32              `db:"attempts" json:"attempts"`
-	AcceptedAt       pgtype.Timestamptz `db:"accepted_at" json:"accepted_at"`
-	PenaltyMinutes   int32              `db:"penalty_minutes" json:"penalty_minutes"`
-	LastSubmissionID pgtype.Int8        `db:"last_submission_id" json:"last_submission_id"`
-	UpdatedAt        pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-}
-
-type ContestRegistration struct {
-	ID             int64              `db:"id" json:"id"`
+type ContestParticipant struct {
 	ContestID      int64              `db:"contest_id" json:"contest_id"`
 	UserID         int64              `db:"user_id" json:"user_id"`
 	DisplayName    string             `db:"display_name" json:"display_name"`
-	Email          string             `db:"email" json:"email"`
-	Status         string             `db:"status" json:"status"`
 	RegisteredAt   pgtype.Timestamptz `db:"registered_at" json:"registered_at"`
-	AcceptedCount  int32              `db:"accepted_count" json:"accepted_count"`
+	SolvedCount    int32              `db:"solved_count" json:"solved_count"`
 	PenaltyMinutes int32              `db:"penalty_minutes" json:"penalty_minutes"`
 }
 
-type ContestRoleAssignment struct {
-	ID        int64              `db:"id" json:"id"`
-	ContestID int64              `db:"contest_id" json:"contest_id"`
-	UserID    int64              `db:"user_id" json:"user_id"`
-	RoleCode  string             `db:"role_code" json:"role_code"`
-	GrantedBy pgtype.Int8        `db:"granted_by" json:"granted_by"`
-	GrantedAt pgtype.Timestamptz `db:"granted_at" json:"granted_at"`
-	RevokedAt pgtype.Timestamptz `db:"revoked_at" json:"revoked_at"`
-}
-
-type ContestScoreSnapshot struct {
-	ID             int64              `db:"id" json:"id"`
-	ContestID      int64              `db:"contest_id" json:"contest_id"`
-	Kind           string             `db:"kind" json:"kind"`
-	Problems       []byte             `db:"problems" json:"problems"`
-	SourceRevision int64              `db:"source_revision" json:"source_revision"`
-	GeneratedAt    pgtype.Timestamptz `db:"generated_at" json:"generated_at"`
-}
-
-type ContestScoreSnapshotRow struct {
-	SnapshotID     int64  `db:"snapshot_id" json:"snapshot_id"`
-	Ordinal        int32  `db:"ordinal" json:"ordinal"`
-	Rank           int32  `db:"rank" json:"rank"`
-	UserID         int64  `db:"user_id" json:"user_id"`
-	DisplayName    string `db:"display_name" json:"display_name"`
-	AcceptedCount  int32  `db:"accepted_count" json:"accepted_count"`
-	PenaltyMinutes int32  `db:"penalty_minutes" json:"penalty_minutes"`
-	Cells          []byte `db:"cells" json:"cells"`
+type ContestProblem struct {
+	ContestID    int64  `db:"contest_id" json:"contest_id"`
+	ProblemID    int64  `db:"problem_id" json:"problem_id"`
+	Label        string `db:"label" json:"label"`
+	DisplayOrder int32  `db:"display_order" json:"display_order"`
 }
 
 type JudgeAttempt struct {
-	ID                   int64              `db:"id" json:"id"`
-	SubmissionID         pgtype.Int8        `db:"submission_id" json:"submission_id"`
-	RunID                pgtype.Int8        `db:"run_id" json:"run_id"`
-	TaskID               pgtype.Int8        `db:"task_id" json:"task_id"`
-	RejudgeBatchID       pgtype.Int8        `db:"rejudge_batch_id" json:"rejudge_batch_id"`
-	AttemptNo            int32              `db:"attempt_no" json:"attempt_no"`
-	ProtocolVersion      string             `db:"protocol_version" json:"protocol_version"`
-	JudgeCoreVersion     string             `db:"judge_core_version" json:"judge_core_version"`
-	JudgeEngine          string             `db:"judge_engine" json:"judge_engine"`
-	JudgeAgentID         pgtype.Text        `db:"judge_agent_id" json:"judge_agent_id"`
-	LanguageID           int64              `db:"language_id" json:"language_id"`
-	LanguageRuntime      pgtype.Text        `db:"language_runtime" json:"language_runtime"`
-	SandboxBackend       pgtype.Text        `db:"sandbox_backend" json:"sandbox_backend"`
-	SandboxProfile       pgtype.Text        `db:"sandbox_profile" json:"sandbox_profile"`
-	TestcaseSetID        pgtype.Int8        `db:"testcase_set_id" json:"testcase_set_id"`
-	TestcaseSetHash      pgtype.Text        `db:"testcase_set_hash" json:"testcase_set_hash"`
-	CheckerHash          pgtype.Text        `db:"checker_hash" json:"checker_hash"`
-	ValidatorHash        pgtype.Text        `db:"validator_hash" json:"validator_hash"`
-	Status               string             `db:"status" json:"status"`
-	TimeMs               pgtype.Int4        `db:"time_ms" json:"time_ms"`
-	MemoryKb             pgtype.Int4        `db:"memory_kb" json:"memory_kb"`
-	FirstFailedCaseIndex pgtype.Int4        `db:"first_failed_case_index" json:"first_failed_case_index"`
-	FirstFailedGroup     pgtype.Text        `db:"first_failed_group" json:"first_failed_group"`
-	CompileOutputSummary pgtype.Text        `db:"compile_output_summary" json:"compile_output_summary"`
-	StderrSummary        pgtype.Text        `db:"stderr_summary" json:"stderr_summary"`
-	CheckerMessage       pgtype.Text        `db:"checker_message" json:"checker_message"`
-	ErrorClass           pgtype.Text        `db:"error_class" json:"error_class"`
-	ErrorMessage         pgtype.Text        `db:"error_message" json:"error_message"`
-	Manifest             []byte             `db:"manifest" json:"manifest"`
-	TraceID              pgtype.Text        `db:"trace_id" json:"trace_id"`
-	StartedAt            pgtype.Timestamptz `db:"started_at" json:"started_at"`
-	FinishedAt           pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
-	CreatedAt            pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt            pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-}
-
-type JudgeCaseResult struct {
-	ID                int64              `db:"id" json:"id"`
-	AttemptID         int64              `db:"attempt_id" json:"attempt_id"`
-	CaseIndex         int32              `db:"case_index" json:"case_index"`
-	GroupName         pgtype.Text        `db:"group_name" json:"group_name"`
-	TestcaseKey       pgtype.Text        `db:"testcase_key" json:"testcase_key"`
-	Status            string             `db:"status" json:"status"`
-	Score             int32              `db:"score" json:"score"`
-	TimeMs            pgtype.Int4        `db:"time_ms" json:"time_ms"`
-	MemoryKb          pgtype.Int4        `db:"memory_kb" json:"memory_kb"`
-	ExitCode          pgtype.Int4        `db:"exit_code" json:"exit_code"`
-	Signal            pgtype.Text        `db:"signal" json:"signal"`
-	CheckerMessage    pgtype.Text        `db:"checker_message" json:"checker_message"`
-	OutputDiffSummary pgtype.Text        `db:"output_diff_summary" json:"output_diff_summary"`
-	CreatedAt         pgtype.Timestamptz `db:"created_at" json:"created_at"`
-}
-
-type JudgeTask struct {
-	ID           int64              `db:"id" json:"id"`
-	SubmissionID pgtype.Int8        `db:"submission_id" json:"submission_id"`
-	StreamID     pgtype.Text        `db:"stream_id" json:"stream_id"`
-	Status       string             `db:"status" json:"status"`
-	Attempts     int32              `db:"attempts" json:"attempts"`
-	NextRunAt    pgtype.Timestamptz `db:"next_run_at" json:"next_run_at"`
-	LastError    pgtype.Text        `db:"last_error" json:"last_error"`
-	CreatedAt    pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt    pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-	RunID        pgtype.Int8        `db:"run_id" json:"run_id"`
+	ID              int64              `db:"id" json:"id"`
+	SubmissionID    int64              `db:"submission_id" json:"submission_id"`
+	ProblemID       int64              `db:"problem_id" json:"problem_id"`
+	TestCaseSetID   int64              `db:"test_case_set_id" json:"test_case_set_id"`
+	RejudgeBatchID  pgtype.Int8        `db:"rejudge_batch_id" json:"rejudge_batch_id"`
+	TimeLimitMs     int32              `db:"time_limit_ms" json:"time_limit_ms"`
+	MemoryLimitKb   int32              `db:"memory_limit_kb" json:"memory_limit_kb"`
+	Status          int16              `db:"status" json:"status"`
+	Verdict         pgtype.Int2        `db:"verdict" json:"verdict"`
+	RetryCount      int16              `db:"retry_count" json:"retry_count"`
+	RetryAt         pgtype.Timestamptz `db:"retry_at" json:"retry_at"`
+	CompileOutput   pgtype.Text        `db:"compile_output" json:"compile_output"`
+	ErrorMessage    pgtype.Text        `db:"error_message" json:"error_message"`
+	LanguageRuntime pgtype.Text        `db:"language_runtime" json:"language_runtime"`
+	TraceID         pgtype.Text        `db:"trace_id" json:"trace_id"`
+	CreatedAt       pgtype.Timestamptz `db:"created_at" json:"created_at"`
+	DispatchedAt    pgtype.Timestamptz `db:"dispatched_at" json:"dispatched_at"`
+	FinishedAt      pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
+	UpdatedAt       pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
 }
 
 type Language struct {
-	ID                   int64              `db:"id" json:"id"`
-	Engine               string             `db:"engine" json:"engine"`
-	EngineLanguageID     string             `db:"engine_language_id" json:"engine_language_id"`
-	Name                 string             `db:"name" json:"name"`
-	DefaultTimeLimitMs   int32              `db:"default_time_limit_ms" json:"default_time_limit_ms"`
-	DefaultMemoryLimitKb int32              `db:"default_memory_limit_kb" json:"default_memory_limit_kb"`
-	Enabled              bool               `db:"enabled" json:"enabled"`
-	CreatedAt            pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt            pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	ID            int64  `db:"id" json:"id"`
+	Slug          string `db:"slug" json:"slug"`
+	Name          string `db:"name" json:"name"`
+	IsEnabled     bool   `db:"is_enabled" json:"is_enabled"`
+	TimeLimitMs   int32  `db:"time_limit_ms" json:"time_limit_ms"`
+	MemoryLimitKb int32  `db:"memory_limit_kb" json:"memory_limit_kb"`
 }
 
 type Problem struct {
-	ID                 int64              `db:"id" json:"id"`
-	OwnerUserID        int64              `db:"owner_user_id" json:"owner_user_id"`
-	Title              string             `db:"title" json:"title"`
-	Slug               string             `db:"slug" json:"slug"`
-	Difficulty         string             `db:"difficulty" json:"difficulty"`
-	Visibility         string             `db:"visibility" json:"visibility"`
-	Status             string             `db:"status" json:"status"`
-	TimeLimitMs        int32              `db:"time_limit_ms" json:"time_limit_ms"`
-	MemoryLimitKb      int32              `db:"memory_limit_kb" json:"memory_limit_kb"`
-	CreatedAt          pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt          pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-	PublishedAt        pgtype.Timestamptz `db:"published_at" json:"published_at"`
-	ArchivedFromStatus pgtype.Text        `db:"archived_from_status" json:"archived_from_status"`
-}
-
-type ProblemCheckFinding struct {
-	ID          int64              `db:"id" json:"id"`
-	RunID       int64              `db:"run_id" json:"run_id"`
-	Severity    string             `db:"severity" json:"severity"`
-	Code        string             `db:"code" json:"code"`
-	Message     string             `db:"message" json:"message"`
-	CaseIndex   pgtype.Int4        `db:"case_index" json:"case_index"`
-	TestcaseKey pgtype.Text        `db:"testcase_key" json:"testcase_key"`
-	Details     []byte             `db:"details" json:"details"`
-	CreatedAt   pgtype.Timestamptz `db:"created_at" json:"created_at"`
-}
-
-type ProblemCheckRun struct {
 	ID            int64              `db:"id" json:"id"`
-	ProblemID     int64              `db:"problem_id" json:"problem_id"`
-	TestcaseSetID pgtype.Int8        `db:"testcase_set_id" json:"testcase_set_id"`
-	RequestedBy   pgtype.Int8        `db:"requested_by" json:"requested_by"`
-	Status        string             `db:"status" json:"status"`
-	Summary       []byte             `db:"summary" json:"summary"`
-	ErrorMessage  pgtype.Text        `db:"error_message" json:"error_message"`
-	StartedAt     pgtype.Timestamptz `db:"started_at" json:"started_at"`
-	FinishedAt    pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
+	OwnerUserID   int64              `db:"owner_user_id" json:"owner_user_id"`
+	Title         string             `db:"title" json:"title"`
+	Difficulty    int16              `db:"difficulty" json:"difficulty"`
+	Visibility    int16              `db:"visibility" json:"visibility"`
+	Status        int16              `db:"status" json:"status"`
+	Content       pgtype.Text        `db:"content" json:"content"`
+	Samples       []byte             `db:"samples" json:"samples"`
+	Source        pgtype.Text        `db:"source" json:"source"`
+	TimeLimitMs   int32              `db:"time_limit_ms" json:"time_limit_ms"`
+	MemoryLimitKb int32              `db:"memory_limit_kb" json:"memory_limit_kb"`
 	CreatedAt     pgtype.Timestamptz `db:"created_at" json:"created_at"`
 	UpdatedAt     pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-	StatementID   pgtype.Int8        `db:"statement_id" json:"statement_id"`
+	DeletedAt     pgtype.Timestamptz `db:"deleted_at" json:"deleted_at"`
 }
 
 type ProblemReviewEvent struct {
 	ID          int64              `db:"id" json:"id"`
 	ProblemID   int64              `db:"problem_id" json:"problem_id"`
 	ActorUserID int64              `db:"actor_user_id" json:"actor_user_id"`
-	FromStatus  string             `db:"from_status" json:"from_status"`
-	ToStatus    string             `db:"to_status" json:"to_status"`
-	Decision    string             `db:"decision" json:"decision"`
-	Comment     string             `db:"comment" json:"comment"`
+	Action      int16              `db:"action" json:"action"`
+	FromStatus  int16              `db:"from_status" json:"from_status"`
+	Comment     pgtype.Text        `db:"comment" json:"comment"`
 	CreatedAt   pgtype.Timestamptz `db:"created_at" json:"created_at"`
 }
 
-type ProblemStatement struct {
-	ID                int64              `db:"id" json:"id"`
-	ProblemID         int64              `db:"problem_id" json:"problem_id"`
-	Version           int32              `db:"version" json:"version"`
-	Title             string             `db:"title" json:"title"`
-	Description       string             `db:"description" json:"description"`
-	InputDescription  pgtype.Text        `db:"input_description" json:"input_description"`
-	OutputDescription pgtype.Text        `db:"output_description" json:"output_description"`
-	Samples           []byte             `db:"samples" json:"samples"`
-	Hint              pgtype.Text        `db:"hint" json:"hint"`
-	Source            pgtype.Text        `db:"source" json:"source"`
-	IsCurrent         bool               `db:"is_current" json:"is_current"`
-	CreatedAt         pgtype.Timestamptz `db:"created_at" json:"created_at"`
-}
-
 type ProblemTag struct {
-	ID   int64  `db:"id" json:"id"`
-	Name string `db:"name" json:"name"`
-	Slug string `db:"slug" json:"slug"`
-}
-
-type ProblemTagLink struct {
 	ProblemID int64 `db:"problem_id" json:"problem_id"`
 	TagID     int64 `db:"tag_id" json:"tag_id"`
 }
 
-type RefreshToken struct {
-	ID        int64              `db:"id" json:"id"`
-	UserID    int64              `db:"user_id" json:"user_id"`
-	TokenHash string             `db:"token_hash" json:"token_hash"`
-	DeviceID  string             `db:"device_id" json:"device_id"`
-	UserAgent pgtype.Text        `db:"user_agent" json:"user_agent"`
-	Ip        *netip.Addr        `db:"ip" json:"ip"`
-	ExpiresAt pgtype.Timestamptz `db:"expires_at" json:"expires_at"`
-	RevokedAt pgtype.Timestamptz `db:"revoked_at" json:"revoked_at"`
-	CreatedAt pgtype.Timestamptz `db:"created_at" json:"created_at"`
-}
-
 type RejudgeBatch struct {
-	ID             int64              `db:"id" json:"id"`
-	ProblemID      pgtype.Int8        `db:"problem_id" json:"problem_id"`
-	ContestID      pgtype.Int8        `db:"contest_id" json:"contest_id"`
-	RequestedBy    int64              `db:"requested_by" json:"requested_by"`
-	Status         string             `db:"status" json:"status"`
-	Reason         string             `db:"reason" json:"reason"`
-	Filters        []byte             `db:"filters" json:"filters"`
-	TotalCount     int32              `db:"total_count" json:"total_count"`
-	CompletedCount int32              `db:"completed_count" json:"completed_count"`
-	FailedCount    int32              `db:"failed_count" json:"failed_count"`
-	CanceledCount  int32              `db:"canceled_count" json:"canceled_count"`
-	ErrorMessage   pgtype.Text        `db:"error_message" json:"error_message"`
-	StartedAt      pgtype.Timestamptz `db:"started_at" json:"started_at"`
-	FinishedAt     pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
-	CreatedAt      pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-}
-
-type RejudgeBatchItem struct {
-	ID           int64              `db:"id" json:"id"`
-	BatchID      int64              `db:"batch_id" json:"batch_id"`
-	SubmissionID int64              `db:"submission_id" json:"submission_id"`
-	TaskID       int64              `db:"task_id" json:"task_id"`
-	AttemptID    pgtype.Int8        `db:"attempt_id" json:"attempt_id"`
-	Status       string             `db:"status" json:"status"`
-	ErrorMessage pgtype.Text        `db:"error_message" json:"error_message"`
-	StartedAt    pgtype.Timestamptz `db:"started_at" json:"started_at"`
-	FinishedAt   pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
-	CreatedAt    pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	UpdatedAt    pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
+	ID                int64              `db:"id" json:"id"`
+	ProblemID         pgtype.Int8        `db:"problem_id" json:"problem_id"`
+	ContestID         pgtype.Int8        `db:"contest_id" json:"contest_id"`
+	RequestedByUserID int64              `db:"requested_by_user_id" json:"requested_by_user_id"`
+	RequestReason     string             `db:"request_reason" json:"request_reason"`
+	RequestedAt       pgtype.Timestamptz `db:"requested_at" json:"requested_at"`
+	CanceledByUserID  pgtype.Int8        `db:"canceled_by_user_id" json:"canceled_by_user_id"`
+	CancelReason      pgtype.Text        `db:"cancel_reason" json:"cancel_reason"`
+	CanceledAt        pgtype.Timestamptz `db:"canceled_at" json:"canceled_at"`
 }
 
 type Role struct {
+	ID          int64  `db:"id" json:"id"`
 	Code        string `db:"code" json:"code"`
 	DisplayName string `db:"display_name" json:"display_name"`
-	Scope       string `db:"scope" json:"scope"`
-	SystemRole  bool   `db:"system_role" json:"system_role"`
+	Scope       int16  `db:"scope" json:"scope"`
+	IsSystem    bool   `db:"is_system" json:"is_system"`
+}
+
+type RoleAssignment struct {
+	ID              int64              `db:"id" json:"id"`
+	UserID          int64              `db:"user_id" json:"user_id"`
+	RoleID          int64              `db:"role_id" json:"role_id"`
+	ContestID       pgtype.Int8        `db:"contest_id" json:"contest_id"`
+	GrantedByUserID pgtype.Int8        `db:"granted_by_user_id" json:"granted_by_user_id"`
+	GrantedAt       pgtype.Timestamptz `db:"granted_at" json:"granted_at"`
 }
 
 type RolePermission struct {
-	RoleCode       string `db:"role_code" json:"role_code"`
+	RoleID         int64  `db:"role_id" json:"role_id"`
 	PermissionCode string `db:"permission_code" json:"permission_code"`
 }
 
-type Run struct {
-	ID               int64              `db:"id" json:"id"`
-	UserID           int64              `db:"user_id" json:"user_id"`
-	ProblemID        pgtype.Int8        `db:"problem_id" json:"problem_id"`
-	LanguageID       int64              `db:"language_id" json:"language_id"`
-	Status           string             `db:"status" json:"status"`
-	SourceArtifactID pgtype.Int8        `db:"source_artifact_id" json:"source_artifact_id"`
-	Stdin            pgtype.Text        `db:"stdin" json:"stdin"`
-	Stdout           pgtype.Text        `db:"stdout" json:"stdout"`
-	Stderr           pgtype.Text        `db:"stderr" json:"stderr"`
-	CompileOutput    pgtype.Text        `db:"compile_output" json:"compile_output"`
-	TimeMs           pgtype.Int4        `db:"time_ms" json:"time_ms"`
-	MemoryKb         pgtype.Int4        `db:"memory_kb" json:"memory_kb"`
-	ErrorMessage     pgtype.Text        `db:"error_message" json:"error_message"`
-	CreatedAt        pgtype.Timestamptz `db:"created_at" json:"created_at"`
-	FinishedAt       pgtype.Timestamptz `db:"finished_at" json:"finished_at"`
-	UpdatedAt        pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-}
-
 type Submission struct {
-	ID                 int64              `db:"id" json:"id"`
-	UserID             int64              `db:"user_id" json:"user_id"`
-	ProblemID          int64              `db:"problem_id" json:"problem_id"`
-	ContestID          pgtype.Int8        `db:"contest_id" json:"contest_id"`
-	LanguageID         int64              `db:"language_id" json:"language_id"`
-	TestcaseSetID      int64              `db:"testcase_set_id" json:"testcase_set_id"`
-	Status             string             `db:"status" json:"status"`
-	SourceArtifactID   pgtype.Int8        `db:"source_artifact_id" json:"source_artifact_id"`
-	SubmittedAt        pgtype.Timestamptz `db:"submitted_at" json:"submitted_at"`
-	JudgedAt           pgtype.Timestamptz `db:"judged_at" json:"judged_at"`
-	FirstJudgedAt      pgtype.Timestamptz `db:"first_judged_at" json:"first_judged_at"`
-	UpdatedAt          pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-	EffectiveAttemptID pgtype.Int8        `db:"effective_attempt_id" json:"effective_attempt_id"`
+	ID          int64              `db:"id" json:"id"`
+	UserID      int64              `db:"user_id" json:"user_id"`
+	ProblemID   int64              `db:"problem_id" json:"problem_id"`
+	ContestID   pgtype.Int8        `db:"contest_id" json:"contest_id"`
+	LanguageID  int64              `db:"language_id" json:"language_id"`
+	SourceCode  string             `db:"source_code" json:"source_code"`
+	SubmittedAt pgtype.Timestamptz `db:"submitted_at" json:"submitted_at"`
 }
 
-type TestcaseSet struct {
-	ID             int64              `db:"id" json:"id"`
-	ProblemID      int64              `db:"problem_id" json:"problem_id"`
-	Version        int32              `db:"version" json:"version"`
-	StorageKey     string             `db:"storage_key" json:"storage_key"`
-	ChecksumSha256 string             `db:"checksum_sha256" json:"checksum_sha256"`
-	SizeBytes      int64              `db:"size_bytes" json:"size_bytes"`
-	CaseCount      int32              `db:"case_count" json:"case_count"`
-	IsCurrent      bool               `db:"is_current" json:"is_current"`
-	CreatedBy      int64              `db:"created_by" json:"created_by"`
-	CreatedAt      pgtype.Timestamptz `db:"created_at" json:"created_at"`
+type Tag struct {
+	ID   int64  `db:"id" json:"id"`
+	Name string `db:"name" json:"name"`
+}
+
+type TestCaseResult struct {
+	JudgeAttemptID int64       `db:"judge_attempt_id" json:"judge_attempt_id"`
+	CaseIndex      int32       `db:"case_index" json:"case_index"`
+	Verdict        int16       `db:"verdict" json:"verdict"`
+	TimeMs         int32       `db:"time_ms" json:"time_ms"`
+	MemoryKb       pgtype.Int4 `db:"memory_kb" json:"memory_kb"`
+}
+
+type TestCaseSet struct {
+	ID               int64              `db:"id" json:"id"`
+	ProblemID        int64              `db:"problem_id" json:"problem_id"`
+	StorageKey       string             `db:"storage_key" json:"storage_key"`
+	ChecksumSha256   string             `db:"checksum_sha256" json:"checksum_sha256"`
+	SizeBytes        int64              `db:"size_bytes" json:"size_bytes"`
+	CaseCount        int32              `db:"case_count" json:"case_count"`
+	IsCurrent        bool               `db:"is_current" json:"is_current"`
+	UploadedByUserID int64              `db:"uploaded_by_user_id" json:"uploaded_by_user_id"`
+	UploadedAt       pgtype.Timestamptz `db:"uploaded_at" json:"uploaded_at"`
 }
 
 type User struct {
@@ -379,18 +200,9 @@ type User struct {
 	Email        string             `db:"email" json:"email"`
 	PasswordHash string             `db:"password_hash" json:"password_hash"`
 	Username     string             `db:"username" json:"username"`
-	AvatarUrl    pgtype.Text        `db:"avatar_url" json:"avatar_url"`
 	Bio          pgtype.Text        `db:"bio" json:"bio"`
-	Status       string             `db:"status" json:"status"`
+	Status       int16              `db:"status" json:"status"`
 	CreatedAt    pgtype.Timestamptz `db:"created_at" json:"created_at"`
 	UpdatedAt    pgtype.Timestamptz `db:"updated_at" json:"updated_at"`
-}
-
-type UserRoleAssignment struct {
-	ID        int64              `db:"id" json:"id"`
-	UserID    int64              `db:"user_id" json:"user_id"`
-	RoleCode  string             `db:"role_code" json:"role_code"`
-	GrantedBy pgtype.Int8        `db:"granted_by" json:"granted_by"`
-	GrantedAt pgtype.Timestamptz `db:"granted_at" json:"granted_at"`
-	RevokedAt pgtype.Timestamptz `db:"revoked_at" json:"revoked_at"`
+	DeletedAt    pgtype.Timestamptz `db:"deleted_at" json:"deleted_at"`
 }

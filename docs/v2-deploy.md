@@ -8,9 +8,7 @@ docker compose -f deploy/docker-compose.yaml up --build -d
 ./deploy/smoke.sh
 ```
 
-The Compose stack starts PostgreSQL, Redis, MinIO, a one-shot migration job, a local seed job, API, worker, judge-agent, and Prometheus. Local development uses the internal `fake://accepted` engine and seeds one enabled fake language so the submit/worker/agent/result-consumer smoke flow can run before a privileged judge sandbox is available.
-
-Production should run `soj-judge-agent` behind the async judge event boundary. Do not reuse the local fake language seed as production language data.
+The stack starts PostgreSQL, Redis, MinIO, a one-shot [fresh installation](schema-cutover.md), the API, worker, judge agent and Prometheus. The API imports language profiles at startup. Local development defaults to a fake judge. CI queues self-runs to exercise the Redis path.
 
 For a local real-code smoke path, use the development-only process backend:
 
@@ -27,11 +25,9 @@ This mode runs real Go/C++ toolchains in the judge-agent container, but it is no
 
 ## Judge Event Flow
 
-The worker process has two production loops: a dispatcher that claims `judge_tasks` and publishes `judge.request.v2` references to the `redis.stream`, and a result consumer that reads `judge.result.v1` from `redis.result_stream`. The result consumer acknowledges Redis only after the PostgreSQL transaction updates `judge_attempts`, the submission’s effective-attempt pointer, `judge_tasks`, and contest projections.
+The worker claims queued `judge_attempts`, publishes source and a pinned test archive reference, and persists judge results. The agent consumes requests without a database connection. Self-runs use a dedicated stream and temporary Redis keys. See [worker and recovery](v2-worker.md).
 
-`soj-judge-agent` consumes requests from `redis.stream` and publishes results to `redis.result_stream`. The agent does not receive business database credentials. The result consumer group is created from Redis stream ID `0` so already-published result events are not skipped during first startup or recovery.
-
-Every request and result `XADD` uses approximate `MAXLEN` retention. `redis.stream_max_len` defaults to `100000` entries per stream and `redis.dead_stream_max_len` defaults to `10000` entries per dead-letter stream; both must be positive. Size these limits above the expected outage backlog and recovery window, then use the queue depth and pending-age metrics to alert before trimming is reached. PostgreSQL remains the source of truth for task recovery.
+Redis keeps one consumer group per stream. The first consumer group starts at ID `0`. Acknowledging a message removes its payload. Size `redis.stream_max_len` (default 100000) to cover the expected outage backlog. `redis.dead_stream_max_len` defaults to 10000 entries without source payloads.
 
 ## Files
 
@@ -99,7 +95,7 @@ Do not commit production DSNs, JWT secrets, or object storage credentials.
 
 Use `deploy/docker-compose.prod.yaml` together with the base Compose file for
 a single-node production deployment. The production overlay keeps PostgreSQL,
-Redis, and MinIO private, disables the fake language seed, requires real
+Redis, and MinIO private, requires real
 credentials, and runs the judge-agent with Docker plus gVisor/runsc.
 
 Set these values in a mode `0600` `.env` file outside Git:
@@ -142,7 +138,7 @@ environment to `NEXT_PUBLIC_SOJ_API_MODE=http` and
 
 ## Judge Agent Credential Boundary
 
-`soj-judge-agent` consumes Redis request events, reads source/testcase artifacts from object storage, and publishes Redis result events. It must not receive business PostgreSQL credentials. The worker result consumer owns all business database writes for attempts, case results, submission projections, and contest projections.
+Only the API and formal judge agent need object storage credentials. Only the API, worker and migrator use PostgreSQL. Keep the signing key in the API. Redis handles private source in transit and requires restricted network access.
 
 ## Health Checks
 
@@ -156,10 +152,10 @@ environment to `NEXT_PUBLIC_SOJ_API_MODE=http` and
 Current readiness checks:
 
 - API readiness checks PostgreSQL.
-- Worker readiness checks PostgreSQL, Redis request stream, Redis result stream, and object storage.
-- Judge-agent readiness checks Redis request stream, Redis result stream, object storage, and the configured sandbox backend probe.
+- Worker readiness checks PostgreSQL, Redis request stream and Redis result stream.
+- Judge-agent readiness checks configured streams and the sandbox probe. Only agents processing formal submissions need the result stream and object storage.
 
-See `docs/judge-runtime-readiness.md` for the operational checklist, recovery command, metrics, and local validation environment.
+See `docs/judge-runtime-readiness.md` for the operational checklist, recovery procedure, metrics, and local validation environment.
 
 ## Metrics
 
@@ -168,9 +164,9 @@ See `docs/judge-runtime-readiness.md` for the operational checklist, recovery co
 - Judge agent metrics: `GET http://localhost:8082/metrics`
 - Prometheus UI: `http://localhost:9090`
 
-The local Prometheus service scrapes `api:8080`, `worker:8081`, and `judge-agent:8082`. Current application metrics include HTTP request counts and latency, judge task dispatch counts, result-consumer outcomes, logical Redis queue depth and pending age, judge-agent slot usage, sandbox phase duration, sandbox backend errors, and sandbox cleanup failures. Keep `/metrics` on a private network in production or protect it at the ingress layer.
+The local Prometheus service scrapes `api:8080`, `worker:8081` and `judge-agent:8082`.
 
-Prometheus loads trial alert rules from `deploy/prometheus-rules/soj-alerts.yml`. The rules cover readiness failures, elevated HTTP 5xx/latency, dispatch and result-consumer failures, dead/recovered task activity, queue backlog, judge-agent slot saturation, sandbox backend errors, and cleanup failures. They do not require Alertmanager or any CI workflow.
+Prometheus loads [alert rules](../deploy/prometheus-rules/soj-alerts.yml) for service health, stalled attempts, agent capacity and sandbox failures.
 
 Judge-agent runner metrics to watch during Docker/gVisor rollout:
 
@@ -237,11 +233,11 @@ The process backend exists only for development tests and local real-code smoke.
 ## Troubleshooting
 
 - Queue backlog: check Redis stream length for `redis.stream`, worker logs, and `soj_worker_judge_task_dispatch_total`.
-- Queue backlog in Prometheus: check `soj_queue_depth` (stream length, which includes retained entries), `soj_queue_pending_messages` (delivered but unacknowledged entries), and `soj_queue_oldest_pending_age_seconds` (age of the oldest pending entry) by logical queue (`request`, `run_request` for playground self-run backlog, or `result`). None of these is the number of entries still waiting to be delivered.
+- Queue backlog in Prometheus: check `soj_queue_depth` (unacknowledged stream entries), `soj_queue_pending_messages` (delivered but unacknowledged entries), and `soj_queue_oldest_pending_age_seconds` (age of the oldest pending entry) by logical queue (`request`, `run_request` for playground self-run backlog, or `result`). None of these is the number of entries still waiting to be delivered.
 - No result events: check judge-agent readiness, `redis.stream`, `redis.result_stream`, and object storage credentials.
 - Result events not persisted: check `soj_worker_result_consumer_messages_total{result="error"}`, PostgreSQL readiness, and worker logs.
 - Agent startup failure: verify `redis.addr`, object storage credentials, Docker socket access, runner images, `judge.sandbox_backend`, and `agent.runner.runtime` safety rules.
-- Sandbox verdict anomalies: compare the attempt manifest fields for judge core version, sandbox backend/profile, language runtime, testcase set hash, and trace id.
+- For sandbox anomalies, use `trace_id`, the recorded runtime and the pinned test case set to locate runner logs.
 - Traced submission diagnosis: when tracing is enabled, pivot from an alert time window to `request_id`, persisted `trace_id`, and the corresponding API/worker/judge-agent spans.
 - Local Docker runner smoke fails with wrong answers on input-reading programs: confirm Docker run uses the current code and `--interactive` is present in the runner args.
 - Local real smoke fails with compile errors: confirm the language images exist with `make runner-images-pull`, or use `RUNNER_IMAGES_PREPARE=build` while developing Dockerfiles locally.
@@ -257,4 +253,4 @@ docker compose -f deploy/docker-compose.yaml up --build -d
 ./deploy/smoke.sh
 ```
 
-Schema initialization and existing database cutover are described in [Schema cutover](schema-cutover.md).
+See [fresh database setup](schema-cutover.md).
