@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"SOJ/internal/judge"
@@ -219,45 +218,18 @@ func (s *DockerSandbox) Compile(ctx context.Context, workspace Workspace, profil
 	}
 	compileLimits := Limits{TimeLimit: 30 * time.Second, MemoryKB: workspace.Limits.MemoryKB, OutputLimitBytes: workspace.Limits.OutputLimitBytes}
 	output, err := s.runContainer(ctx, workspace, profile, "compile", "rw", "", compileLimits, render(profile.Compile, dockerWorkspace(workspace)))
-	combined := output.stdout + output.stderr
-	if err == nil {
-		return CompileResult{Verdict: judge.VerdictAccepted, Output: combined}, nil
-	}
-	if errors.Is(err, errOutputLimit) {
-		return CompileResult{Verdict: judge.VerdictCompileError, Output: combined, ErrorMessage: "compile output limit exceeded"}, nil
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return CompileResult{Verdict: judge.VerdictSystemError, Output: combined, ErrorMessage: "compile timeout"}, nil
-	}
-	return CompileResult{Verdict: judge.VerdictCompileError, Output: combined, ErrorMessage: strings.TrimSpace(output.stderr)}, nil
+	return compileResult(ctx, output, err)
 }
 
 func (s *DockerSandbox) Run(ctx context.Context, workspace Workspace, profile language.Profile, request RunRequest) (RunResult, error) {
 	started := time.Now()
 	output, err := s.runContainer(ctx, workspace, profile, "run", "ro", request.Stdin, request.Limits, render(profile.Run, dockerWorkspace(workspace)))
-	elapsed := int(time.Since(started).Milliseconds())
-	result := RunResult{Verdict: judge.VerdictAccepted, Stdout: output.stdout, Stderr: output.stderr, TimeMS: elapsed, ExitCode: output.exitCode, Signal: output.signal}
-	if err == nil {
-		return result, nil
-	}
-	if errors.Is(err, errOutputLimit) {
-		result.Verdict = judge.VerdictOutputLimit
-		result.ErrorMessage = "output limit exceeded"
-		return result, nil
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		result.Verdict = judge.VerdictTimeLimit
-		result.ErrorMessage = "time limit exceeded"
-		return result, nil
-	}
-	if output.exitCode != nil && *output.exitCode == 137 {
+	result, err := runResult(ctx, output, err, time.Since(started))
+	if result.Verdict == judge.VerdictRuntimeError && result.ExitCode != nil && *result.ExitCode == 137 {
 		result.Verdict = judge.VerdictMemoryLimit
 		result.ErrorMessage = "memory limit exceeded"
-		return result, nil
 	}
-	result.Verdict = judge.VerdictRuntimeError
-	result.ErrorMessage = strings.TrimSpace(output.stderr)
-	return result, nil
+	return result, err
 }
 
 func (s *DockerSandbox) Cleanup(ctx context.Context, workspace Workspace) error {
@@ -315,11 +287,38 @@ func (s *DockerSandbox) runContainer(ctx context.Context, workspace Workspace, p
 	}
 	if s.observer != nil {
 		s.observer.ObserveSandboxPhase(BackendDocker, phase, result, time.Since(started))
-		if err != nil && output.exitCode == nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, errOutputLimit) {
+	}
+	if backendErr := dockerBackendError(output, err); backendErr != nil {
+		if s.observer != nil {
 			s.observer.RecordSandboxBackendError(BackendDocker, phase, "docker_error")
 		}
+		return commandOutput{}, fmt.Errorf("docker %s: %w", phase, backendErr)
 	}
 	return output, err
+}
+
+func dockerBackendError(output commandOutput, err error) error {
+	if err == nil {
+		return nil
+	}
+	// docker run reserves 125–127 for daemon and command startup errors.
+	// Even a truncated startup diagnostic belongs to Docker.
+	code := output.exitCode
+	limit := errors.Is(err, errOutputLimit) || errors.Is(err, context.DeadlineExceeded)
+	if code != nil && *code >= 125 && *code <= 127 {
+		if limit {
+			return fmt.Errorf("command failed to start (exit %d)", *code)
+		}
+		return err
+	}
+	if limit {
+		return nil
+	}
+	// A signal to the CLI itself says nothing about the program.
+	if code == nil || *code <= 0 || errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
 }
 
 func (s *DockerSandbox) runSpec(workspace Workspace, profile language.Profile, phase, mountMode, stdin string, limits Limits, command []string) (DockerRunSpec, error) {
@@ -407,7 +406,53 @@ type dockerCLIClient struct {
 }
 
 func (c dockerCLIClient) Run(ctx context.Context, spec DockerRunSpec) (commandOutput, error) {
-	return runDockerCLI(ctx, c.binary, dockerRunArgs(spec), spec.Stdin, spec.TimeLimit, spec.OutputLimitBytes)
+	// A failed daemon ping can exit 1, just like a compiler. Keep Docker's
+	// creation record outside the workspace so the program cannot forge it.
+	dir, err := os.MkdirTemp("", "soj-cid-*")
+	if err != nil {
+		return commandOutput{}, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	cidFile := filepath.Join(dir, "cid")
+	args := append([]string{c.binary}, dockerRunArgs(spec, cidFile)...)
+	output, err := runCommand(ctx, "", args, spec.Stdin, Limits{TimeLimit: spec.TimeLimit, OutputLimitBytes: spec.OutputLimitBytes})
+	if err == nil || ctx.Err() != nil {
+		return output, err
+	}
+	cid, readErr := os.ReadFile(cidFile)
+	if readErr != nil || len(cid) == 0 {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return commandOutput{}, errors.New("docker timed out creating container")
+		}
+		if errors.Is(err, errOutputLimit) {
+			return commandOutput{}, errors.New("docker output limit exceeded creating container")
+		}
+		return commandOutput{}, fmt.Errorf("create container: %w", err)
+	}
+	if output.exitCode != nil && *output.exitCode == 1 {
+		if err := c.confirmRemoval(ctx, string(cid)); err != nil {
+			return commandOutput{}, err
+		}
+	}
+	return output, err
+}
+
+// docker run --rm waits for removal before reporting the program's exit.
+// A failed attach can instead return 1 while the container is still present.
+func (c dockerCLIClient) confirmRemoval(ctx context.Context, id string) error {
+	ctx, cancel := context.WithTimeout(ctx, DefaultCleanupTimeout)
+	defer cancel()
+	remaining, err := exec.CommandContext(ctx, c.binary, "ps", "--all", "--quiet", "--filter", "id="+id).Output()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errors.New("docker timed out confirming container removal")
+	}
+	if err != nil {
+		return fmt.Errorf("confirm container removal: %w", err)
+	}
+	if len(remaining) != 0 {
+		return errors.New("docker exited before the container was removed")
+	}
+	return nil
 }
 
 func (c dockerCLIClient) RemoveContainer(ctx context.Context, name string) error {
@@ -449,8 +494,8 @@ func (c dockerCLIClient) RuntimeAvailable(ctx context.Context, runtime string) (
 	return strings.Contains(string(output), strconv.Quote(runtime)), nil
 }
 
-func dockerRunArgs(spec DockerRunSpec) []string {
-	args := []string{"run", "--rm", "--name", spec.Name}
+func dockerRunArgs(spec DockerRunSpec, cidFile string) []string {
+	args := []string{"run", "--cidfile", cidFile, "--rm", "--name", spec.Name}
 	if spec.Stdin != "" {
 		args = append(args, "--interactive")
 	}
@@ -501,40 +546,4 @@ func dockerRunArgs(spec DockerRunSpec) []string {
 	args = append(args, spec.Image)
 	args = append(args, spec.Command...)
 	return args
-}
-
-func runDockerCLI(parent context.Context, binary string, args []string, stdin string, timeout time.Duration, outputLimitBytes int64) (commandOutput, error) {
-	ctx := parent
-	cancel := func() {}
-	if timeout > 0 {
-		ctx, cancel = context.WithTimeout(parent, timeout)
-	}
-	defer cancel()
-	cmd := exec.CommandContext(ctx, binary, args...)
-	cmd.Stdin = strings.NewReader(stdin)
-	limiter := &outputLimiter{limit: outputLimit(outputLimitBytes)}
-	var stdout, stderr limitedBuffer
-	stdout.limiter = limiter
-	stderr.limiter = limiter
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	output := commandOutput{stdout: stdout.String(), stderr: stderr.String()}
-	if exitErr := new(exec.ExitError); errors.As(err, &exitErr) {
-		code := int32(exitErr.ExitCode())
-		output.exitCode = &code
-		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-			output.signal = status.Signal().String()
-		}
-	}
-	if limiter.exceeded {
-		return output, errOutputLimit
-	}
-	if outputSizeExceeded(output, outputLimitBytes) {
-		return output, errOutputLimit
-	}
-	if ctx.Err() != nil {
-		return output, ctx.Err()
-	}
-	return output, err
 }
