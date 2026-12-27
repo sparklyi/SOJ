@@ -68,7 +68,7 @@ func NewPostgresStore(pool *pgxpool.Pool) *PostgresStore {
 // CountPublishedProblems 数的是**访客可见**的题目：已发布且公开，
 // 与题目列表页匿名口径一致（多一道草稿都不算「这个站有多大」）。
 func (s *PostgresStore) CountPublishedProblems(ctx context.Context) (int64, error) {
-	return queryInt64(ctx, s.pool, `SELECT count(*) FROM problems WHERE status = 'published' AND visibility = 'public'`)
+	return queryInt64(ctx, s.pool, `SELECT count(*) FROM problems WHERE status = 3 AND visibility = 1 AND deleted_at IS NULL`)
 }
 
 func (s *PostgresStore) CountSubmissions(ctx context.Context) (int64, error) {
@@ -76,7 +76,7 @@ func (s *PostgresStore) CountSubmissions(ctx context.Context) (int64, error) {
 }
 
 func (s *PostgresStore) CountEnabledLanguages(ctx context.Context) (int64, error) {
-	return queryInt64(ctx, s.pool, `SELECT count(*) FROM languages WHERE enabled = true`)
+	return queryInt64(ctx, s.pool, `SELECT count(*) FROM languages WHERE is_enabled`)
 }
 
 func queryInt64(ctx context.Context, pool *pgxpool.Pool, sql string) (int64, error) {

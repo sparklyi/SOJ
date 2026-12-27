@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"time"
 
 	"SOJ/internal/envsubst"
 	"SOJ/internal/judgecore/sandbox"
@@ -182,32 +183,28 @@ func (c Config) validate(role Role) error {
 		{"judge.run_parallelism", int64(c.Judge.RunParallelism)},
 		{"judge.run_per_user", int64(c.Judge.RunPerUser)},
 		{"judge.run_stdin_max_bytes", int64(c.Judge.RunStdinMaxBytes)},
-		{"retention.run_batch", int64(c.Retention.RunBatch)},
 	} {
 		if check.value <= 0 {
 			errs = append(errs, fmt.Errorf("%s must be greater than zero", check.name))
 		}
 	}
-	if c.Retention.RunDays < 0 {
-		errs = append(errs, errors.New("retention.run_days must not be negative"))
-	}
 	for _, check := range []struct {
-		name  string
-		value int64
+		name    string
+		value   time.Duration
+		minimum time.Duration
 	}{
-		{"http.read_timeout", int64(c.HTTP.ReadTimeout)},
-		{"http.write_timeout", int64(c.HTTP.WriteTimeout)},
-		{"worker.shutdown_timeout", int64(c.Worker.ShutdownTimeout)},
-		{"worker.reconcile_interval", int64(c.Worker.ReconcileInterval)},
-		{"redis.block", int64(c.Redis.Block)},
-		{"judge.timeout", int64(c.Judge.Timeout)},
-		{"judge.cleanup_timeout", int64(c.Judge.CleanupTimeout)},
-		{"auth.access_token_ttl", int64(c.Auth.AccessTokenTTL)},
-		{"auth.refresh_token_ttl", int64(c.Auth.RefreshTokenTTL)},
-		{"retention.run_interval", int64(c.Retention.RunInterval)},
+		{"http.read_timeout", c.HTTP.ReadTimeout, time.Nanosecond},
+		{"http.write_timeout", c.HTTP.WriteTimeout, time.Nanosecond},
+		{"worker.shutdown_timeout", c.Worker.ShutdownTimeout, time.Nanosecond},
+		{"worker.reconcile_interval", c.Worker.ReconcileInterval, time.Nanosecond},
+		{"redis.block", c.Redis.Block, time.Millisecond},
+		{"judge.timeout", c.Judge.Timeout, time.Millisecond},
+		{"judge.run_result_ttl", c.Judge.RunResultTTL, time.Millisecond},
+		{"judge.cleanup_timeout", c.Judge.CleanupTimeout, time.Nanosecond},
+		{"auth.access_token_ttl", c.Auth.AccessTokenTTL, time.Second},
 	} {
-		if check.value <= 0 {
-			errs = append(errs, fmt.Errorf("%s must be greater than zero", check.name))
+		if check.value < check.minimum {
+			errs = append(errs, fmt.Errorf("%s must be at least %s", check.name, check.minimum))
 		}
 	}
 
@@ -218,6 +215,17 @@ func (c Config) validate(role Role) error {
 			sandbox.BackendFake, sandbox.BackendProcess, sandbox.BackendDocker, sandbox.BackendIsolate, c.Judge.SandboxBackend))
 	}
 
+	// The queues have distinct payloads. Also reserve their dead-letter
+	// names so a dead letter cannot be delivered as a new request.
+	streams := []string{c.Redis.Stream, c.Redis.RunStream, c.Redis.ResultStream}
+	names := make(map[string]bool)
+	for _, stream := range streams {
+		if strings.TrimSpace(stream) == "" || names[stream] || names[stream+":dead"] {
+			errs = append(errs, errors.New("redis.stream, redis.run_stream, redis.result_stream and dead-letter streams must be distinct and nonempty"))
+			break
+		}
+		names[stream], names[stream+":dead"] = true, true
+	}
 	switch c.Redis.AgentStreams {
 	case AgentStreamsAll, AgentStreamsSubmissions, AgentStreamsRuns:
 	default:

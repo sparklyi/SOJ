@@ -16,12 +16,9 @@ import (
 
 type memoryRepo struct {
 	users       map[int64]UserWithPassword
-	refresh     map[string]RefreshToken
-	createdHash string
-	revokedHash string
 	cursorCalls int
 	updateErr   error
-	lastEvent   *audit.Event
+	lastActorID int64
 }
 
 type memoryRoleStore struct {
@@ -45,14 +42,14 @@ func (r *memoryRoleStore) accessFor(userID int64) Access {
 	return Access{Roles: roles, Permissions: seededPermissions(roles...)}
 }
 
-func (r *memoryRoleStore) GrantRole(_ context.Context, userID int64, role auth.Role, grantedBy *int64, _ string) (RoleAssignment, error) {
+func (r *memoryRoleStore) GrantRole(_ context.Context, userID int64, role auth.Role, grantedBy int64, _ string) (RoleAssignment, error) {
 	for _, current := range r.roles[userID] {
 		if current == role {
 			return RoleAssignment{}, ErrConflict
 		}
 	}
 	r.roles[userID] = append(r.roles[userID], role)
-	return RoleAssignment{ID: int64(len(r.roles[userID])), UserID: userID, Role: role, GrantedBy: grantedBy}, nil
+	return RoleAssignment{ID: int64(len(r.roles[userID])), UserID: userID, Role: role, GrantedByUserID: &grantedBy}, nil
 }
 
 func (r *memoryRoleStore) RevokeRole(_ context.Context, userID int64, role auth.Role, _ int64, _ string) error {
@@ -69,11 +66,26 @@ func (r *memoryRoleStore) RevokeRole(_ context.Context, userID int64, role auth.
 	return ErrNotFound
 }
 
-func (r *memoryRepo) CreateUser(context.Context, string, string, string) (User, error) {
-	return User{}, nil
+func (r *memoryRepo) CreateUser(_ context.Context, email, hash, username string) (User, error) {
+	if r.users == nil {
+		r.users = make(map[int64]UserWithPassword)
+	}
+	for _, existing := range r.users {
+		if existing.Email == email {
+			return User{}, ErrConflict
+		}
+	}
+	user := User{ID: int64(len(r.users) + 1), Email: email, Username: username, Status: StatusActive}
+	r.users[user.ID] = UserWithPassword{User: user, PasswordHash: hash}
+	return user, nil
 }
 
-func (r *memoryRepo) GetUserByEmail(context.Context, string) (UserWithPassword, error) {
+func (r *memoryRepo) GetUserByEmail(_ context.Context, email string) (UserWithPassword, error) {
+	for _, user := range r.users {
+		if user.Email == email {
+			return user, nil
+		}
+	}
 	return UserWithPassword{}, ErrNotFound
 }
 
@@ -127,76 +139,76 @@ func (r *memoryRepo) ListUsersByCursor(_ context.Context, input ListUsersInput) 
 	return users, nil
 }
 
-func (r *memoryRepo) UpdateUser(_ context.Context, id int64, input UpdateUserInput, event *audit.Event) (User, error) {
+func (r *memoryRepo) UpdateUser(_ context.Context, id int64, input UpdateUserInput, actorID int64) (User, error) {
 	if r.updateErr != nil {
 		return User{}, r.updateErr
 	}
-	r.lastEvent = event
-	return User{ID: id, Status: StatusActive}, nil
+	r.lastActorID = actorID
+	user := r.users[id].User
+	if input.Username != nil {
+		user.Username = *input.Username
+	}
+	if input.Bio != nil {
+		user.Bio = *input.Bio
+	}
+	if input.Status != nil {
+		user.Status = *input.Status
+	}
+	return user, nil
 }
 
-func (r *memoryRepo) CreateRefreshToken(_ context.Context, userID int64, tokenHash string, meta TokenMetadata) error {
-	r.createdHash = tokenHash
-	r.refresh[tokenHash] = RefreshToken{
-		UserID:    userID,
-		TokenHash: tokenHash,
-		DeviceID:  meta.DeviceID,
-		ExpiresAt: meta.ExpiresAt,
+func TestRegisterAndLoginReturnAccessToken(t *testing.T) {
+	repo := &memoryRepo{}
+	manager := auth.NewJWTManager(t.Name(), 3*time.Minute)
+	roles := &memoryRoleStore{roles: map[int64][]auth.Role{1: {auth.RoleUser}}}
+	service := NewService(repo, manager, WithRoleStore(roles))
+	input := RegisterInput{Email: "  User@Example.test ", Username: "  昵称  ", Password: t.Name()}
+	response, err := service.Register(t.Context(), auth.Actor{}, input)
+	if err != nil || response.User.Email != "user@example.test" || response.User.Username != "昵称" || response.ExpiresIn != 180 {
+		t.Fatalf("unexpected registration result, err = %v", err)
 	}
-	return nil
+	if repo.users[1].PasswordHash == input.Password || !auth.VerifyPassword(repo.users[1].PasswordHash, input.Password) {
+		t.Fatal("registration did not store a password hash")
+	}
+	actor, err := manager.ParseAccessToken(response.AccessToken)
+	if err != nil || actor.UserID != response.User.ID {
+		t.Fatal("invalid registration JWT")
+	}
+	login := LoginInput{Email: input.Email, Password: input.Password}
+	response, err = service.Login(t.Context(), auth.Actor{}, login)
+	if err != nil || response.User.ID != actor.UserID || response.ExpiresIn != 180 {
+		t.Fatalf("unexpected login result, err = %v", err)
+	}
+	if _, err := manager.ParseAccessToken(response.AccessToken); err != nil {
+		t.Fatal("invalid login JWT")
+	}
+	for _, status := range []string{StatusDisabled, StatusDeleted, "unknown"} {
+		user := repo.users[1]
+		user.Status = status
+		repo.users[1] = user
+		if _, err := service.Login(t.Context(), auth.Actor{}, login); codeOfUserError(err) != "auth.invalid_credentials" {
+			t.Fatalf("login with status %s returned %v", status, err)
+		}
+		if _, err := service.Me(t.Context(), actor); codeOfUserError(err) != "unauthorized" {
+			t.Fatalf("me with status %s returned %v", status, err)
+		}
+	}
 }
 
-func (r *memoryRepo) GetRefreshToken(_ context.Context, tokenHash string) (RefreshToken, error) {
-	token, ok := r.refresh[tokenHash]
-	if !ok {
-		return RefreshToken{}, ErrNotFound
-	}
-	return token, nil
-}
-
-func (r *memoryRepo) RevokeRefreshToken(_ context.Context, tokenHash string) error {
-	r.revokedHash = tokenHash
-	token := r.refresh[tokenHash]
-	now := time.Now().UTC()
-	token.RevokedAt = &now
-	r.refresh[tokenHash] = token
-	return nil
-}
-
-func (r *memoryRepo) RevokeUserDeviceRefreshTokens(context.Context, int64, string) error {
-	return nil
-}
-
-func TestServiceRefreshRotatesRefreshTokenByHash(t *testing.T) {
-	now := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
-	plain, hash, err := auth.NewRefreshToken()
-	if err != nil {
-		t.Fatalf("NewRefreshToken() error = %v", err)
-	}
-	repo := &memoryRepo{
-		users: map[int64]UserWithPassword{
-			42: {User: User{ID: 42, Email: "user@example.com", Username: "user", Roles: []auth.Role{auth.RoleUser}, Status: StatusActive}},
-		},
-		refresh: map[string]RefreshToken{
-			hash: {UserID: 42, TokenHash: hash, DeviceID: "device-1", ExpiresAt: now.Add(time.Hour)},
-		},
-	}
-	service := NewService(repo, auth.NewJWTManager("secret", time.Minute), WithRoleStore(&memoryRoleStore{roles: map[int64][]auth.Role{42: {auth.RoleUser}}}), WithTokenTTLs(time.Minute, time.Hour), WithClock(func() time.Time {
-		return now
-	}))
-
-	session, err := service.Refresh(context.Background(), auth.Anonymous("req-1"), RefreshInput{RefreshToken: plain})
-	if err != nil {
-		t.Fatalf("Refresh() error = %v", err)
-	}
-	if repo.revokedHash != hash {
-		t.Fatalf("revoked hash = %q, want %q", repo.revokedHash, hash)
-	}
-	if repo.createdHash == "" || repo.createdHash == hash || repo.createdHash == session.RefreshToken {
-		t.Fatalf("created hash = %q, old hash = %q, plaintext = %q", repo.createdHash, hash, session.RefreshToken)
-	}
-	if got := auth.HashRefreshToken(session.RefreshToken); got != repo.createdHash {
-		t.Fatalf("new refresh hash = %q, want %q", got, repo.createdHash)
+func TestRegistrationValidation(t *testing.T) {
+	service := NewService(&memoryRepo{}, auth.NewJWTManager(t.Name(), time.Minute), WithRoleStore(&memoryRoleStore{}))
+	for _, input := range []RegisterInput{
+		{Email: "invalid", Username: "user", Password: t.Name()},
+		{Email: "Display <u@example.test>", Username: "user", Password: t.Name()},
+		{Email: strings.Repeat("a", 250) + "@example.test", Username: "user", Password: t.Name()},
+		{Email: "u@example.test", Username: "   ", Password: t.Name()},
+		{Email: "u@example.test", Username: strings.Repeat("名", 65), Password: t.Name()},
+		{Email: "u@example.test", Username: "user", Password: "short"},
+		{Email: "u@example.test", Username: "user", Password: strings.Repeat("a", 73)},
+	} {
+		if _, err := service.Register(t.Context(), auth.Actor{}, input); codeOfUserError(err) != "auth.invalid_register" {
+			t.Fatalf("invalid registration returned %v", err)
+		}
 	}
 }
 
@@ -208,7 +220,7 @@ func TestListUsersByCursorUsesSeekPagination(t *testing.T) {
 		1: {User: User{ID: 1, Username: "first", Roles: []auth.Role{auth.RoleUser}, Status: StatusActive, CreatedAt: createdAt.Add(-time.Minute)}},
 	}}
 	service := NewService(repo, auth.NewJWTManager("secret", time.Minute))
-	actor := auth.Actor{UserID: 99, Roles: []auth.Role{auth.RoleRoot}, Permissions: seededPermissions(auth.RoleRoot)}
+	actor := auth.Actor{UserID: 99, Permissions: []auth.Permission{authz.PermissionUserManage}}
 
 	first, err := service.ListUsersByCursor(t.Context(), actor, ListUsersInput{PageSize: 2})
 	if err != nil {
@@ -241,7 +253,7 @@ func TestServiceMeLoadsRolesAndPermissions(t *testing.T) {
 		42: {User: User{ID: 42, Email: "user@example.com", Username: "user", Status: StatusActive}},
 	}}
 	roles := &memoryRoleStore{roles: map[int64][]auth.Role{
-		42: {auth.RoleUser, auth.RoleAuthor},
+		42: {auth.RoleUser, "author"},
 	}}
 	service := NewService(repo, auth.NewJWTManager("secret", time.Minute), WithRoleStore(roles))
 
@@ -249,7 +261,7 @@ func TestServiceMeLoadsRolesAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Me() error = %v", err)
 	}
-	if len(got.Roles) != 2 || got.Roles[0] != auth.RoleUser || got.Roles[1] != auth.RoleAuthor {
+	if len(got.Roles) != 2 || got.Roles[0] != auth.RoleUser || got.Roles[1] != "author" {
 		t.Fatalf("roles = %v, want [user author]", got.Roles)
 	}
 	if len(got.Permissions) == 0 {
@@ -285,7 +297,7 @@ func TestServiceMeKeepsEmptyAccessAsJSONArrays(t *testing.T) {
 	}
 }
 
-func TestServiceGrantRoleRequiresRootAndWritesAssignment(t *testing.T) {
+func TestServiceGrantRoleRequiresPermissionAndWritesAssignment(t *testing.T) {
 	roles := &memoryRoleStore{roles: map[int64][]auth.Role{42: {auth.RoleUser}}}
 	service := NewService(&memoryRepo{}, auth.NewJWTManager("secret", time.Minute), WithRoleStore(roles))
 
@@ -296,11 +308,11 @@ func TestServiceGrantRoleRequiresRootAndWritesAssignment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("root GrantRole() error = %v", err)
 	}
-	if assignment.UserID != 42 || assignment.Role != auth.RoleAuthor {
+	if assignment.UserID != 42 || assignment.Role != "author" {
 		t.Fatalf("assignment = %+v, want user 42 author", assignment)
 	}
-	if _, err := service.GrantRole(context.Background(), auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleRoot}, Permissions: seededPermissions(auth.RoleRoot)}, 42, GrantRoleInput{Role: "contest_manager", Reason: "contest scope only"}); codeOfUserError(err) != "role.invalid_role" {
-		t.Fatalf("contest role grant error = %v, want role.invalid_role", err)
+	if _, err := service.GrantRole(context.Background(), auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleRoot}, Permissions: seededPermissions(auth.RoleRoot)}, 42, GrantRoleInput{Role: "invalid-role", Reason: "invalid syntax"}); codeOfUserError(err) != "role.invalid_role" {
+		t.Fatalf("invalid role grant error = %v, want role.invalid_role", err)
 	}
 }
 
@@ -313,7 +325,7 @@ func codeOfUserError(err error) string {
 }
 
 func TestServiceRevokeRoleProtectsBaseUserRole(t *testing.T) {
-	roles := &memoryRoleStore{roles: map[int64][]auth.Role{42: {auth.RoleUser, auth.RoleAuthor}}}
+	roles := &memoryRoleStore{roles: map[int64][]auth.Role{42: {auth.RoleUser, "author"}}}
 	service := NewService(&memoryRepo{}, auth.NewJWTManager("secret", time.Minute), WithRoleStore(roles))
 
 	err := service.RevokeRole(context.Background(), auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleRoot}, Permissions: seededPermissions(auth.RoleRoot)}, 42, "user", RevokeRoleInput{Reason: "remove access"})
@@ -328,36 +340,30 @@ func TestUpdateUserRejectsSelfDisable(t *testing.T) {
 	service := NewService(repo, auth.NewJWTManager("secret", time.Minute))
 	status := StatusDisabled
 
-	_, err := service.UpdateUser(context.Background(), auth.Actor{UserID: 42, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}, 42, UpdateUserInput{Status: &status})
+	_, err := service.UpdateUser(context.Background(), auth.Actor{UserID: 42, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}, 42, UpdateUserInput{Status: &status})
 	if code := codeOfUserError(err); code != "user.self_disable_forbidden" {
 		t.Fatalf("UpdateUser() error = %v, want user.self_disable_forbidden", err)
 	}
 }
 
-func TestUpdateUserAuditsStatusChange(t *testing.T) {
+func TestUpdateUserChecksInputAndPassesOperator(t *testing.T) {
 	repo := &memoryRepo{users: map[int64]UserWithPassword{42: {User: User{ID: 42, Status: StatusActive}}}}
-	service := NewService(repo, auth.NewJWTManager("secret", time.Minute))
-	status := StatusDisabled
-
-	if _, err := service.UpdateUser(context.Background(), auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}, 42, UpdateUserInput{Status: &status}); err != nil {
-		t.Fatalf("UpdateUser() error = %v", err)
+	service := NewService(repo, auth.NewJWTManager(t.Name(), time.Minute))
+	actor := auth.Actor{UserID: 7, Permissions: []auth.Permission{authz.PermissionUserManage}}
+	for _, name := range []string{" ", strings.Repeat("名", 65), "invalid\x00"} {
+		if _, err := service.UpdateUser(t.Context(), actor, 42, UpdateUserInput{Username: &name}); codeOfUserError(err) != "user.invalid_username" {
+			t.Fatalf("invalid username returned %v", err)
+		}
 	}
-	event := repo.lastEvent
-	if event == nil || event.Action != audit.ActionUserDisabled || event.ObjectType != audit.ObjectUser || event.ObjectID != 42 || event.ActorUserID != 7 {
-		t.Fatalf("audit event = %+v, want user.disabled on user 42 by 7", event)
+	bio := strings.Repeat("文", 501)
+	if _, err := service.UpdateUser(t.Context(), actor, 42, UpdateUserInput{Bio: &bio}); codeOfUserError(err) != "user.invalid_bio" {
+		t.Fatalf("invalid bio returned %v", err)
 	}
-}
-
-func TestUpdateUserSkipsAuditWhenStatusUnchanged(t *testing.T) {
-	repo := &memoryRepo{users: map[int64]UserWithPassword{42: {User: User{ID: 42, Status: StatusDisabled}}}}
-	service := NewService(repo, auth.NewJWTManager("secret", time.Minute))
-	status := StatusDisabled
-
-	if _, err := service.UpdateUser(context.Background(), auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}, 42, UpdateUserInput{Status: &status}); err != nil {
-		t.Fatalf("UpdateUser() error = %v", err)
-	}
-	if repo.lastEvent != nil {
-		t.Fatalf("audit event = %+v, want none for a no-op status change", repo.lastEvent)
+	name := "  " + strings.Repeat("名", 64) + " "
+	bio = strings.Repeat("文", 500)
+	updated, err := service.UpdateUser(t.Context(), actor, 42, UpdateUserInput{Username: &name, Bio: &bio})
+	if err != nil || updated.Username != strings.TrimSpace(name) || updated.Bio != bio || repo.lastActorID != actor.UserID {
+		t.Fatalf("valid profile edit failed, err = %v", err)
 	}
 }
 
@@ -369,7 +375,7 @@ func TestUpdateUserMapsLastRootConflict(t *testing.T) {
 	service := NewService(repo, auth.NewJWTManager("secret", time.Minute))
 	status := StatusDisabled
 
-	_, err := service.UpdateUser(context.Background(), auth.Actor{UserID: 7, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}, 42, UpdateUserInput{Status: &status})
+	_, err := service.UpdateUser(context.Background(), auth.Actor{UserID: 7, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}, 42, UpdateUserInput{Status: &status})
 	if code := codeOfUserError(err); code != "user.last_root" {
 		t.Fatalf("UpdateUser() error = %v, want user.last_root", err)
 	}
@@ -380,9 +386,10 @@ func TestStatusChangeEventActions(t *testing.T) {
 		"disabled":             statusChangeEvent(7, 42, StatusActive, StatusDisabled),
 		"enabled":              statusChangeEvent(7, 42, StatusDisabled, StatusActive),
 		"deleted":              statusChangeEvent(7, 42, StatusDisabled, StatusDeleted),
+		"restored":             statusChangeEvent(7, 42, StatusDeleted, StatusDisabled),
 		"unchanged is skipped": statusChangeEvent(7, 42, StatusActive, StatusActive),
 	}
-	if tests["disabled"].Action != audit.ActionUserDisabled || tests["enabled"].Action != audit.ActionUserEnabled || tests["deleted"].Action != audit.ActionUserDeleted {
+	if tests["disabled"].Action != audit.ActionUserDisabled || tests["enabled"].Action != audit.ActionUserEnabled || tests["deleted"].Action != audit.ActionUserDeleted || tests["restored"].Action != audit.ActionUserRestored {
 		t.Fatalf("status change actions = %+v", tests)
 	}
 	if tests["unchanged is skipped"] != nil {
@@ -395,17 +402,18 @@ func TestListUsersAttachesRolesAndPermissions(t *testing.T) {
 		1: {User: User{ID: 1, Username: "alice"}},
 		2: {User: User{ID: 2, Username: "bob"}},
 	}}
-	roles := &memoryRoleStore{roles: map[int64][]auth.Role{1: {auth.RoleUser, auth.RoleAuthor}}}
+	roles := &memoryRoleStore{roles: map[int64][]auth.Role{1: {auth.RoleUser, "author"}}}
 	service := NewService(repo, auth.NewJWTManager("secret", time.Minute), WithRoleStore(roles))
 
-	list, err := service.ListUsers(context.Background(), auth.Actor{UserID: 9, Roles: []auth.Role{auth.RoleRoot}, Permissions: seededPermissions(auth.RoleRoot)}, ListUsersInput{Page: 1, PageSize: 20})
+	manager := auth.Actor{UserID: 9, Permissions: []auth.Permission{authz.PermissionUserManage}}
+	list, err := service.ListUsers(t.Context(), manager, ListUsersInput{Page: 1, PageSize: 20})
 	if err != nil {
 		t.Fatalf("ListUsers() error = %v", err)
 	}
 	if len(list.Items) != 2 {
 		t.Fatalf("ListUsers() returned %d users, want 2", len(list.Items))
 	}
-	if !equalRoles(list.Items[0].Roles, []auth.Role{auth.RoleUser, auth.RoleAuthor}) {
+	if !equalRoles(list.Items[0].Roles, []auth.Role{auth.RoleUser, "author"}) {
 		t.Fatalf("alice roles = %v, want user+author", list.Items[0].Roles)
 	}
 	if len(list.Items[1].Roles) != 0 {

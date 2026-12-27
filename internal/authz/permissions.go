@@ -1,21 +1,9 @@
 package authz
 
 import (
+	"slices"
+
 	"SOJ/internal/auth"
-)
-
-type Role = auth.Role
-
-const (
-	RoleUser           = auth.RoleUser
-	RoleAuthor         = auth.RoleAuthor
-	RoleReviewer       = auth.RoleReviewer
-	RoleOperator       = auth.RoleOperator
-	RoleAdmin          = auth.RoleAdmin
-	RoleRoot           = auth.RoleRoot
-	RoleContestStaff   = auth.RoleContestStaff
-	RoleContestManager = auth.RoleContestManager
-	RoleContestJudge   = auth.RoleContestJudge
 )
 
 // Permission is the site permission code. It is an alias for auth.Permission so
@@ -47,9 +35,7 @@ const (
 	PermissionRoleGrant  Permission = "role.grant"
 	PermissionRoleRevoke Permission = "role.revoke"
 
-	// PermissionRolePermissionManage gates the phase-2 role permission matrix.
-	// It is full-access only: a role that could grant itself permissions would
-	// defeat the matrix.
+	// PermissionRolePermissionManage gates the role permission matrix.
 	PermissionRolePermissionManage Permission = "role.permission.manage"
 
 	// PermissionSystemManage gates language catalog administration. Audit reads
@@ -57,24 +43,6 @@ const (
 	// only consumer.
 	PermissionSystemManage Permission = "system.manage"
 )
-
-// fullAccessRoles hold every known permission. Admin and root are both
-// intentionally full-access: the difference between them is operational
-// (root is the break-glass account) rather than a difference in permission
-// set, so admin must not be described by a partial role_permissions row set.
-var fullAccessRoles = []Role{
-	RoleAdmin,
-	RoleRoot,
-}
-
-func IsFullAccessRole(role Role) bool {
-	for _, full := range fullAccessRoles {
-		if role == full {
-			return true
-		}
-	}
-	return false
-}
 
 var allPermissions = []Permission{
 	PermissionAuditRead,
@@ -103,8 +71,7 @@ func AllPermissions() []Permission {
 }
 
 // PermissionScope records whether a permission applies site-wide or only to a
-// contest scope. It is directory metadata consumed by the web gate matrix; the
-// backend itself does not enforce scope from this field.
+// contest. Both permission assignment and resolution enforce this scope.
 type PermissionScope string
 
 const (
@@ -118,7 +85,7 @@ const (
 type PermissionSpec struct {
 	Code      Permission
 	Scope     PermissionScope
-	Delegable bool   // false = admin/root only; the phase-2 matrix cannot grant it
+	Delegable bool   // false prevents changes through the role permission matrix
 	Consumer  string // real gate, must be non-empty
 }
 
@@ -139,16 +106,14 @@ var permissionConsumers = map[Permission]string{
 	PermissionProblemReview:        "problem.RBACProblemPolicy.CanViewReviewQueue/CanDecideReview/CanViewReviewEvents",
 	PermissionProblemSubmitReview:  "problem.RBACProblemPolicy.CanSubmitReview",
 	PermissionRoleGrant:            "user.Service.GrantRole",
-	PermissionRolePermissionManage: "user.RolePermissionService.Matrix/Replace",
+	PermissionRolePermissionManage: "user.Service.RolePermissionMatrix/ReplaceRolePermissions",
 	PermissionRoleRevoke:           "user.Service.RevokeRole",
 	PermissionSubmissionRejudge:    "problem.RBACProblemPolicy.CanRejudge + submission.RejudgeService",
 	PermissionSystemManage:         "submission.LanguageService (语言管理)",
 	PermissionUserManage:           "user.Service.ListUsers/ListUsersByCursor/UpdateUser",
 }
 
-// nonDelegablePermissions are the full-access-only permissions. They stay in the
-// directory so full-access roles carry them, but the phase-2 matrix must not
-// hand them to a scoped role.
+// These permissions can be provisioned explicitly in the database only.
 var nonDelegablePermissions = map[Permission]struct{}{
 	PermissionAuditRead:            {},
 	PermissionRoleGrant:            {},
@@ -178,13 +143,7 @@ func permissionScope(code Permission) PermissionScope {
 func Catalog() []PermissionSpec {
 	catalog := make([]PermissionSpec, 0, len(allPermissions))
 	for _, code := range allPermissions {
-		_, nonDelegable := nonDelegablePermissions[code]
-		catalog = append(catalog, PermissionSpec{
-			Code:      code,
-			Scope:     permissionScope(code),
-			Delegable: !nonDelegable,
-			Consumer:  permissionConsumers[code],
-		})
+		catalog = append(catalog, permissionSpec(code))
 	}
 	return catalog
 }
@@ -192,12 +151,17 @@ func Catalog() []PermissionSpec {
 // Lookup returns the directory entry for a permission code. The second result
 // is false when the code is not part of the directory.
 func Lookup(code Permission) (PermissionSpec, bool) {
-	for _, spec := range Catalog() {
-		if spec.Code == code {
-			return spec, true
-		}
+	if !slices.Contains(allPermissions, code) {
+		return PermissionSpec{}, false
 	}
-	return PermissionSpec{}, false
+	return permissionSpec(code), true
+}
+
+func permissionSpec(code Permission) PermissionSpec {
+	_, nonDelegable := nonDelegablePermissions[code]
+	return PermissionSpec{
+		Code: code, Scope: permissionScope(code), Delegable: !nonDelegable, Consumer: permissionConsumers[code],
+	}
 }
 
 // permissionCombos are the named permission combinations shared with SOJ-web

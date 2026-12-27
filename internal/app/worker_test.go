@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,55 +29,18 @@ func (q *statsQueue) Stats(context.Context) (queue.QueueStats, error) {
 	return q.stats, nil
 }
 
-// failingDispatchStore fails the first claim of submission tasks, which makes
-// DispatchPending return errDispatchSentinel before any publish happens.
-type failingDispatchStore struct{}
+type failingDispatcher struct{}
 
-func (failingDispatchStore) ClaimPendingJudgeTasks(context.Context, int32) ([]submission.JudgeTaskRecord, error) {
-	return nil, errDispatchSentinel
-}
-func (failingDispatchStore) ClaimPendingRunTasks(context.Context, int32) ([]submission.JudgeTaskRecord, error) {
-	return nil, errDispatchSentinel
-}
-func (failingDispatchStore) RetryJudgeTask(context.Context, int64, time.Time, string) (submission.JudgeTaskRecord, error) {
-	return submission.JudgeTaskRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) MarkJudgeTaskDispatched(context.Context, int64, string) (submission.JudgeTaskRecord, error) {
-	return submission.JudgeTaskRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) GetSubmission(context.Context, int64) (submission.SubmissionRecord, error) {
-	return submission.SubmissionRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) GetRun(context.Context, int64) (submission.RunRecord, error) {
-	return submission.RunRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) GetArtifact(context.Context, int64) (submission.ArtifactRecord, error) {
-	return submission.ArtifactRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) GetLanguage(context.Context, int64) (submission.LanguageRecord, error) {
-	return submission.LanguageRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) MarkSubmissionRunning(context.Context, int64) (submission.SubmissionRecord, error) {
-	return submission.SubmissionRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) MarkRunRunning(context.Context, int64) (submission.RunRecord, error) {
-	return submission.RunRecord{}, errDispatchSentinel
-}
-func (failingDispatchStore) EnsureJudgeAttempt(context.Context, submission.EnsureJudgeAttemptInput) (submission.JudgeAttemptRecord, error) {
-	return submission.JudgeAttemptRecord{}, errDispatchSentinel
+func (failingDispatcher) DispatchPending(context.Context, int32) (int, error) {
+	return 0, errDispatchSentinel
 }
 
 func TestDispatchLoopSamplesRequestAndRunQueuesSeparately(t *testing.T) {
 	requestQueue := &statsQueue{stats: queue.QueueStats{Depth: 7, Pending: 3, OldestPendingAge: 45 * time.Second}}
 	runQueue := &statsQueue{stats: queue.QueueStats{Depth: 11, Pending: 5, OldestPendingAge: 90 * time.Second}}
-	worker := submission.NewWorker(
-		submission.NewTaskDispatcher(submission.TaskDispatcherOptions{Store: failingDispatchStore{}}),
-		nil,
-		nil,
-	)
 	metrics := observability.NewMetrics("test")
 
-	err := runDispatchLoop(context.Background(), worker, requestQueue, runQueue, 16, time.Hour, metrics)
+	err := runDispatchLoop(t.Context(), failingDispatcher{}, requestQueue, runQueue, 16, time.Hour, metrics)
 	if !errors.Is(err, errDispatchSentinel) {
 		t.Fatalf("runDispatchLoop() error = %v, want %v", err, errDispatchSentinel)
 	}
@@ -115,8 +79,7 @@ func hasMetricLine(body, want string) bool {
 // by reconciler until that is released.
 func heldWorkerLoops(reconciler workerReconciler) func(context.Context, func(error)) error {
 	return func(ctx context.Context, onFirstExit func(error)) error {
-		worker := submission.NewWorker(submission.NewTaskDispatcher(submission.TaskDispatcherOptions{Store: failingDispatchStore{}}), nil, nil)
-		return runWorkerLoops(ctx, worker, nil, blockingQueue{}, blockingQueue{}, blockingQueue{}, reconciler, nil, nil, nil, 16, time.Hour, time.Hour, onFirstExit)
+		return runWorkerLoops(ctx, failingDispatcher{}, nil, blockingQueue{}, blockingQueue{}, blockingQueue{}, reconciler, nil, nil, 16, time.Hour, time.Hour, onFirstExit)
 	}
 }
 
@@ -220,6 +183,12 @@ type blockingQueue struct {
 	queue.TaskQueue
 }
 
+// ClaimStale reports no stale entries, because the result loop's reader claims
+// them before it consumes new messages.
+func (blockingQueue) ClaimStale(context.Context, time.Duration, int) ([]queue.Message, error) {
+	return nil, nil
+}
+
 func (blockingQueue) Consume(ctx context.Context, _ int, _ time.Duration) ([]queue.Message, error) {
 	<-ctx.Done()
 	return nil, ctx.Err()
@@ -232,44 +201,32 @@ type blockingReconciler struct {
 	release chan struct{}
 }
 
-func (r *blockingReconciler) ClaimStaleTasks(ctx context.Context, _ time.Duration, _ int) (int, error) {
+func (r *blockingReconciler) ResetStaleTasks(ctx context.Context, _ time.Duration) (int, error) {
 	<-ctx.Done()
 	close(r.acked)
 	<-r.release
 	return 0, ctx.Err()
 }
-func (*blockingReconciler) ResetStaleTasks(context.Context, time.Duration) (int, error) {
-	return 0, nil
-}
-func (*blockingReconciler) MarkStaleRuns(context.Context, time.Duration) (int, error) {
-	return 0, nil
-}
 
-// emptyDispatchStore has no pending work, so the dispatch loop just waits.
-type emptyDispatchStore struct {
-	failingDispatchStore
-}
+// idleDispatcher has no pending work, so the dispatch loop just waits.
+type idleDispatcher struct{}
 
-func (emptyDispatchStore) ClaimPendingJudgeTasks(context.Context, int32) ([]submission.JudgeTaskRecord, error) {
-	return nil, nil
-}
-func (emptyDispatchStore) ClaimPendingRunTasks(context.Context, int32) ([]submission.JudgeTaskRecord, error) {
-	return nil, nil
+func (idleDispatcher) DispatchPending(context.Context, int32) (int, error) {
+	return 0, nil
 }
 
 func TestWorkerLoopShutdown(t *testing.T) {
-	run := func(ctx context.Context, dispatcher *submission.TaskDispatcher, reconciler workerReconciler) <-chan error {
+	run := func(ctx context.Context, worker dispatchWorker, reconciler workerReconciler) <-chan error {
 		done := make(chan error, 1)
-		worker := submission.NewWorker(dispatcher, nil, nil)
 		go func() {
-			done <- runWorkerLoops(ctx, worker, nil, blockingQueue{}, blockingQueue{}, blockingQueue{}, reconciler, nil, nil, nil, 16, time.Hour, time.Hour, nil)
+			done <- runWorkerLoops(ctx, worker, nil, blockingQueue{}, blockingQueue{}, blockingQueue{}, reconciler, nil, nil, 16, time.Hour, time.Hour, nil)
 		}()
 		return done
 	}
 
 	t.Run("sentinel error waits for siblings", func(t *testing.T) {
 		reconciler := &blockingReconciler{acked: make(chan struct{}), release: make(chan struct{})}
-		done := run(context.Background(), submission.NewTaskDispatcher(submission.TaskDispatcherOptions{Store: failingDispatchStore{}}), reconciler)
+		done := run(context.Background(), failingDispatcher{}, reconciler)
 
 		select {
 		case err := <-done:
@@ -294,27 +251,10 @@ func TestWorkerLoopShutdown(t *testing.T) {
 		}
 	})
 
-	t.Run("omitted optional loop", func(t *testing.T) {
-		// A nil retention sweeper must not start a retention loop, so the
-		// dispatch sentinel is the only exit and it is returned unchanged.
-		reconciler := &blockingReconciler{acked: make(chan struct{}), release: make(chan struct{})}
-		close(reconciler.release)
-		done := run(context.Background(), submission.NewTaskDispatcher(submission.TaskDispatcherOptions{Store: failingDispatchStore{}}), reconciler)
-
-		select {
-		case err := <-done:
-			if !errors.Is(err, errDispatchSentinel) {
-				t.Fatalf("runWorkerLoops() error = %v, want %v", err, errDispatchSentinel)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("runWorkerLoops() did not return with nil retention")
-		}
-	})
-
 	t.Run("parent cancellation waits for siblings", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		reconciler := &blockingReconciler{acked: make(chan struct{}), release: make(chan struct{})}
-		done := run(ctx, submission.NewTaskDispatcher(submission.TaskDispatcherOptions{Store: emptyDispatchStore{}}), reconciler)
+		done := run(ctx, idleDispatcher{}, reconciler)
 
 		cancel()
 		select {
@@ -334,4 +274,61 @@ func TestWorkerLoopShutdown(t *testing.T) {
 			t.Fatal("runWorkerLoops() did not return after sibling was released")
 		}
 	})
+}
+
+type resultBatchQueue struct {
+	scriptedJudgeQueue
+	rejected []string
+}
+
+func (q *resultBatchQueue) Consume(context.Context, int, time.Duration) ([]queue.Message, error) {
+	if len(q.batches) == 0 {
+		return nil, context.Canceled
+	}
+	messages := q.batches[0]
+	q.batches = q.batches[1:]
+	return messages, nil
+}
+
+func (q *resultBatchQueue) DeadLetter(_ context.Context, msg queue.Message, reason string) error {
+	q.rejected = append(q.rejected, msg.ID)
+	return q.deadLetterErr
+}
+
+type resultBatchStore struct{ calls []string }
+
+func (s *resultBatchStore) CompleteJudgeAttemptResult(_ context.Context, in submission.CompleteJudgeAttemptResultInput) (bool, error) {
+	s.calls = append(s.calls, in.AttemptKey)
+	if in.AttemptKey == "3" {
+		return false, submission.ErrInvalidJudgeResult
+	}
+	return true, nil
+}
+
+func TestResultLoopIsolatesBrokenMessages(t *testing.T) {
+	valid := `{"event_id":"e","request_event_id":"r","attempt_id":"4","trace_id":"t","status":"accepted","result":{"verdict":"accepted"}}`
+	q := &resultBatchQueue{}
+	q.batches = [][]queue.Message{{
+		{ID: "1-0", Payload: []byte("{")},
+		{ID: "2-0", Payload: []byte(`{"status":"bogus"}`)},
+		{ID: "3-0", Payload: []byte(strings.Replace(valid, `"4"`, `"3"`, 1))},
+		{ID: "4-0", Payload: []byte(valid)},
+	}}
+	store := &resultBatchStore{}
+	err := runResultConsumerLoop(t.Context(), submission.NewResultConsumer(store), q, 4, time.Second, nil)
+	if !errors.Is(err, context.Canceled) || !slices.Equal(store.calls, []string{"3", "4"}) ||
+		!slices.Equal(q.rejected, []string{"1-0", "2-0", "3-0"}) ||
+		!slices.Equal(q.acked, []string{"1-0", "2-0", "3-0", "4-0"}) {
+		t.Fatalf("calls=%v rejected=%v acked=%v err=%v", store.calls, q.rejected, q.acked, err)
+	}
+}
+
+func TestResultLoopDoesNotAckIfDeadLetterFails(t *testing.T) {
+	q := &resultBatchQueue{}
+	q.batches = [][]queue.Message{{{ID: "1-0", Payload: []byte("{")}}}
+	q.deadLetterErr = errors.New("unavailable")
+	err := runResultConsumerLoop(t.Context(), submission.NewResultConsumer(&resultBatchStore{}), q, 1, time.Second, nil)
+	if !errors.Is(err, q.deadLetterErr) || len(q.acked) != 0 {
+		t.Fatalf("acked=%v err=%v", q.acked, err)
+	}
 }

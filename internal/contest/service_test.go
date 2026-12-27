@@ -3,6 +3,7 @@ package contest
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ func newContestService(repo *memoryRepository, now ...func() time.Time) *Service
 	if len(now) > 0 && now[0] != nil {
 		clock = now[0]
 	}
+	repo.now = clock
 	reader := NewContestReader(repo, clock)
 	return NewService(
 		reader,
@@ -39,23 +41,25 @@ func TestScoreboardUsesACMPenaltyAndTieRank(t *testing.T) {
 		FreezeAt:    start.Add(2 * time.Hour),
 	}
 	repo.problems[1] = []ContestProblem{
-		{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1},
-		{ContestID: 1, ProblemID: 102, Alias: "B", SortOrder: 2},
+		{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1},
+		{ContestID: 1, ProblemID: 102, Label: "B", DisplayOrder: 2},
 	}
 	repo.registrations[1] = []ContestRegistration{
-		{ID: 1, ContestID: 1, UserID: 20, DisplayName: "alice", Email: "alice@example.com", Status: RegistrationActive, AcceptedCount: 1, PenaltyMinutes: 30},
-		{ID: 2, ContestID: 1, UserID: 21, DisplayName: "bob", Email: "bob@example.com", Status: RegistrationActive, AcceptedCount: 1, PenaltyMinutes: 30},
-		{ID: 3, ContestID: 1, UserID: 22, DisplayName: "cara", Email: "cara@example.com", Status: RegistrationActive, AcceptedCount: 1, PenaltyMinutes: 35},
+		{ContestID: 1, UserID: 20, DisplayName: "alice", SolvedCount: 1, PenaltyMinutes: 30},
+		{ContestID: 1, UserID: 21, DisplayName: "bob", SolvedCount: 1, PenaltyMinutes: 30},
+		{ContestID: 1, UserID: 22, DisplayName: "cara", SolvedCount: 1, PenaltyMinutes: 35},
 	}
-	repo.results[1] = []ContestProblemResult{
-		{ContestID: 1, UserID: 20, ProblemID: 101, Status: CellAccepted, Attempts: 2, AcceptedAt: testTimePtr(start.Add(10 * time.Minute)), PenaltyMinutes: 30},
-		{ContestID: 1, UserID: 21, ProblemID: 101, Status: CellAccepted, Attempts: 1, AcceptedAt: testTimePtr(start.Add(30 * time.Minute)), PenaltyMinutes: 30},
-		{ContestID: 1, UserID: 22, ProblemID: 101, Status: CellAccepted, Attempts: 1, AcceptedAt: testTimePtr(start.Add(35 * time.Minute)), PenaltyMinutes: 35},
-		{ContestID: 1, UserID: 22, ProblemID: 102, Status: CellAttempted, Attempts: 2},
+	repo.submissions[1] = []testSubmission{
+		{ID: 1, UserID: 20, ProblemID: 101, Status: CellAttempted, SubmittedAt: start.Add(time.Minute)},
+		{ID: 2, UserID: 20, ProblemID: 101, Status: CellAccepted, SubmittedAt: start.Add(10 * time.Minute)},
+		{ID: 3, UserID: 21, ProblemID: 101, Status: CellAccepted, SubmittedAt: start.Add(30 * time.Minute)},
+		{ID: 4, UserID: 22, ProblemID: 101, Status: CellAccepted, SubmittedAt: start.Add(35 * time.Minute)},
+		{ID: 5, UserID: 22, ProblemID: 102, Status: CellAttempted, SubmittedAt: start.Add(time.Minute)},
+		{ID: 6, UserID: 22, ProblemID: 102, Status: CellAttempted, SubmittedAt: start.Add(2 * time.Minute)},
 	}
 	service := newContestService(repo, func() time.Time { return start.Add(90 * time.Minute) })
 
-	board, err := service.Scoreboard(context.Background(), auth.Actor{UserID: 30, Role: auth.RoleUser}, 1, ScoreboardQuery{View: ScoreboardViewLive, PageSize: 100})
+	board, err := service.Scoreboard(context.Background(), auth.Actor{UserID: 30, Roles: []auth.Role{auth.RoleUser}}, 1, ScoreboardQuery{View: ScoreboardViewLive, PageSize: 100})
 	if err != nil {
 		t.Fatalf("Scoreboard returned error: %v", err)
 	}
@@ -75,9 +79,9 @@ func TestScoreboardUsesACMPenaltyAndTieRank(t *testing.T) {
 
 func TestScoreboardSnapshotTieBreak(t *testing.T) {
 	rows := []ScoreboardRow{
-		{UserID: 30, DisplayName: "sam", AcceptedCount: 2, PenaltyMinutes: 60},
-		{UserID: 20, DisplayName: "sam", AcceptedCount: 2, PenaltyMinutes: 60},
-		{UserID: 10, DisplayName: "alex", AcceptedCount: 1, PenaltyMinutes: 30},
+		{UserID: 30, DisplayName: "sam", SolvedCount: 2, PenaltyMinutes: 60},
+		{UserID: 20, DisplayName: "sam", SolvedCount: 2, PenaltyMinutes: 60},
+		{UserID: 10, DisplayName: "alex", SolvedCount: 1, PenaltyMinutes: 30},
 	}
 	rankRows(rows)
 
@@ -107,28 +111,28 @@ func TestFrozenScoreboardHidesAttemptsAfterFreeze(t *testing.T) {
 		FreezeAt:    freeze,
 	}
 	repo.problems[1] = []ContestProblem{
-		{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1},
-		{ContestID: 1, ProblemID: 102, Alias: "B", SortOrder: 2},
+		{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1},
+		{ContestID: 1, ProblemID: 102, Label: "B", DisplayOrder: 2},
 	}
 	repo.registrations[1] = []ContestRegistration{
-		{ID: 1, ContestID: 1, UserID: 20, DisplayName: "alice", Email: "alice@example.com", Status: RegistrationActive},
+		{ContestID: 1, UserID: 20, DisplayName: "alice"},
 	}
-	repo.submissions[1] = []ContestSubmissionResult{
-		{ID: 1, ContestID: 1, UserID: 20, ProblemID: 101, Status: CellAccepted, SubmittedAt: start.Add(20 * time.Minute), JudgedAt: start.Add(21 * time.Minute)},
-		{ID: 2, ContestID: 1, UserID: 20, ProblemID: 102, Status: CellAttempted, SubmittedAt: freeze.Add(5 * time.Minute), JudgedAt: freeze.Add(6 * time.Minute)},
-		{ID: 3, ContestID: 1, UserID: 20, ProblemID: 102, Status: CellAccepted, SubmittedAt: freeze.Add(7 * time.Minute), JudgedAt: freeze.Add(8 * time.Minute)},
+	repo.submissions[1] = []testSubmission{
+		{ID: 1, UserID: 20, ProblemID: 101, Status: CellAccepted, SubmittedAt: start.Add(20 * time.Minute), JudgedAt: start.Add(21 * time.Minute)},
+		{ID: 2, UserID: 20, ProblemID: 102, Status: CellAttempted, SubmittedAt: freeze.Add(5 * time.Minute), JudgedAt: freeze.Add(6 * time.Minute)},
+		{ID: 3, UserID: 20, ProblemID: 102, Status: CellAccepted, SubmittedAt: freeze.Add(7 * time.Minute), JudgedAt: freeze.Add(8 * time.Minute)},
 	}
 	service := newContestService(repo, func() time.Time { return freeze.Add(30 * time.Minute) })
 	if _, err := service.GenerateDueScoreSnapshots(context.Background(), 10); err != nil {
 		t.Fatalf("GenerateDueScoreSnapshots returned error: %v", err)
 	}
 
-	board, err := service.Scoreboard(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, 1, ScoreboardQuery{View: ScoreboardViewFrozen, PageSize: 100})
+	board, err := service.Scoreboard(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, 1, ScoreboardQuery{View: ScoreboardViewFrozen, PageSize: 100})
 	if err != nil {
 		t.Fatalf("Scoreboard returned error: %v", err)
 	}
 	row := board.Rows[0]
-	if row.Cells[0].Status != CellAccepted || row.AcceptedCount != 1 {
+	if row.Cells[0].Status != CellAccepted || row.SolvedCount != 1 {
 		t.Fatalf("first cell/row = %+v", row)
 	}
 	if row.Cells[1].Status != CellFrozen || row.Cells[1].FrozenAttempts != 2 || row.Cells[1].AcceptedAt != nil {
@@ -152,7 +156,7 @@ func TestSubmissionResultVisibilityUsesContestFreezePolicy(t *testing.T) {
 		FreezeAt:    freeze,
 	}
 	service := newContestService(repo, func() time.Time { return freeze.Add(30 * time.Minute) })
-	contestant := auth.Actor{UserID: 20, Role: auth.RoleUser}
+	contestant := auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}
 
 	judgedBeforeFreeze := freeze.Add(-time.Minute)
 	visible, err := service.SubmissionResultVisibility(context.Background(), contestant, submission.ContestSubmissionVisibility{
@@ -201,7 +205,7 @@ func TestSubmissionResultVisibilityUsesContestFreezePolicy(t *testing.T) {
 		t.Fatalf("after-freeze policy = %+v", afterFreeze)
 	}
 
-	adminVisible, err := service.SubmissionResultVisibility(context.Background(), auth.Actor{UserID: 99, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}, submission.ContestSubmissionVisibility{
+	adminVisible, err := service.SubmissionResultVisibility(context.Background(), auth.Actor{UserID: 99, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}, submission.ContestSubmissionVisibility{
 		ID:          4,
 		UserID:      20,
 		ProblemID:   101,
@@ -256,10 +260,10 @@ func TestSubmissionResultVisibilitiesCachesContestAccessPerContest(t *testing.T)
 		EndAt:       start.Add(3 * time.Hour),
 		FreezeAt:    start.Add(2 * time.Hour),
 	}
-	repo.registrations[2] = []ContestRegistration{{ContestID: 2, UserID: 20, Status: RegistrationActive}}
+	repo.registrations[2] = []ContestRegistration{{ContestID: 2, UserID: 20}}
 	service := newContestService(repo, func() time.Time { return start.Add(time.Hour) })
 
-	visibilities, err := service.SubmissionResultVisibilities(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, []submission.ContestSubmissionVisibility{
+	visibilities, err := service.SubmissionResultVisibilities(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, []submission.ContestSubmissionVisibility{
 		{ID: 1, UserID: 20, ProblemID: 101, ContestID: 1, SubmittedAt: start.Add(time.Minute)},
 		{ID: 2, UserID: 20, ProblemID: 102, ContestID: 1, SubmittedAt: start.Add(2 * time.Minute)},
 		{ID: 3, UserID: 20, ProblemID: 101, ContestID: 2, SubmittedAt: start.Add(3 * time.Minute)},
@@ -281,33 +285,34 @@ func TestSubmissionResultVisibilitiesCachesContestAccessPerContest(t *testing.T)
 	}
 }
 
-func TestFinalScoreboardUsesGeneratedSnapshot(t *testing.T) {
+func TestFinalScoreboardUsesFinalizedLiveScores(t *testing.T) {
 	start := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
 	repo := newMemoryRepository()
 	repo.contests[1] = ContestRecord{
-		ID:            1,
-		OwnerUserID:   10,
-		Title:         "Final",
-		Visibility:    VisibilityPublic,
-		Status:        StatusEnded,
-		StartAt:       start,
-		EndAt:         start.Add(time.Hour),
-		FreezeAt:      start.Add(30 * time.Minute),
-		ScoreRevision: 3,
+		ID:          1,
+		OwnerUserID: 10,
+		Title:       "Final",
+		Visibility:  VisibilityPublic,
+		Status:      StatusPublished,
+		StartAt:     start,
+		EndAt:       start.Add(time.Hour),
+		FreezeAt:    start.Add(30 * time.Minute),
 	}
-	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
-	repo.registrations[1] = []ContestRegistration{{ID: 1, ContestID: 1, UserID: 20, DisplayName: "alice", Email: "alice@example.com", Status: RegistrationActive}}
-	repo.results[1] = []ContestProblemResult{{ContestID: 1, UserID: 20, ProblemID: 101, Status: CellAccepted, Attempts: 1, AcceptedAt: testTimePtr(start.Add(40 * time.Minute)), PenaltyMinutes: 40}}
+	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1}}
+	repo.registrations[1] = []ContestRegistration{{ContestID: 1, UserID: 20, DisplayName: "alice"}}
+	repo.registrations[1][0].SolvedCount = 1
+	repo.registrations[1][0].PenaltyMinutes = 40
+	repo.submissions[1] = []testSubmission{{ID: 1, UserID: 20, ProblemID: 101, Status: CellAccepted, SubmittedAt: start.Add(40 * time.Minute)}}
 	service := newContestService(repo, func() time.Time { return start.Add(2 * time.Hour) })
 	if _, err := service.GenerateDueScoreSnapshots(context.Background(), 10); err != nil {
 		t.Fatalf("GenerateDueScoreSnapshots returned error: %v", err)
 	}
 
-	board, err := service.Scoreboard(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, 1, ScoreboardQuery{View: ScoreboardViewFinal, PageSize: 100})
+	board, err := service.Scoreboard(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, 1, ScoreboardQuery{View: ScoreboardViewFinal, PageSize: 100})
 	if err != nil {
 		t.Fatalf("Scoreboard returned error: %v", err)
 	}
-	if board.View != ScoreboardViewFinal || board.Rows[0].AcceptedCount != 1 || board.Rows[0].PenaltyMinutes != 40 {
+	if board.View != ScoreboardViewFinal || board.Rows[0].SolvedCount != 1 || board.Rows[0].PenaltyMinutes != 40 {
 		t.Fatalf("board = %+v", board)
 	}
 	if board.Rows[0].Cells[0].Attempts != 0 {
@@ -322,24 +327,22 @@ func TestGenerateDueScoreSnapshotsCreatesFrozenAndFinalOnce(t *testing.T) {
 	now := end.Add(10 * time.Minute)
 	repo := newMemoryRepository()
 	repo.contests[1] = ContestRecord{
-		ID:            1,
-		OwnerUserID:   10,
-		Title:         "Snapshots",
-		Visibility:    VisibilityPublic,
-		Status:        StatusEnded,
-		StartAt:       start,
-		EndAt:         end,
-		FreezeAt:      freeze,
-		ScoreRevision: 3,
+		ID:          1,
+		OwnerUserID: 10,
+		Title:       "Snapshots",
+		Visibility:  VisibilityPublic,
+		Status:      StatusPublished,
+		StartAt:     start,
+		EndAt:       end,
+		FreezeAt:    freeze,
 	}
-	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
-	repo.registrations[1] = []ContestRegistration{{ID: 1, ContestID: 1, UserID: 20, DisplayName: "alice", Email: "alice@example.com", Status: RegistrationActive}}
-	repo.submissions[1] = []ContestSubmissionResult{
-		{ID: 1, ContestID: 1, UserID: 20, ProblemID: 101, Status: CellAccepted, SubmittedAt: freeze.Add(10 * time.Minute), JudgedAt: freeze.Add(11 * time.Minute)},
+	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1}}
+	repo.registrations[1] = []ContestRegistration{{ContestID: 1, UserID: 20, DisplayName: "alice"}}
+	repo.submissions[1] = []testSubmission{
+		{ID: 1, UserID: 20, ProblemID: 101, Status: CellAccepted, SubmittedAt: freeze.Add(10 * time.Minute), JudgedAt: freeze.Add(11 * time.Minute)},
 	}
-	repo.results[1] = []ContestProblemResult{
-		{ContestID: 1, UserID: 20, ProblemID: 101, Status: CellAccepted, Attempts: 1, AcceptedAt: testTimePtr(freeze.Add(10 * time.Minute)), PenaltyMinutes: 70},
-	}
+	repo.registrations[1][0].SolvedCount = 1
+	repo.registrations[1][0].PenaltyMinutes = 70
 	service := newContestService(repo, func() time.Time { return now })
 
 	created, err := service.GenerateDueScoreSnapshots(context.Background(), 10)
@@ -349,33 +352,24 @@ func TestGenerateDueScoreSnapshotsCreatesFrozenAndFinalOnce(t *testing.T) {
 	if created.Frozen != 1 || created.Final != 1 {
 		t.Fatalf("created = %+v, want one frozen and one final", created)
 	}
-	if len(repo.snapshots[1]) != 2 {
-		t.Fatalf("snapshot count = %d, want 2", len(repo.snapshots[1]))
+	if len(repo.frozen[1]) != 1 || repo.contests[1].FrozenStandingsPublishedAt == nil || repo.contests[1].StandingsFinalizedAt == nil {
+		t.Fatal("missing frozen rows or publication times")
 	}
-	frozen, err := repo.LatestScoreSnapshot(context.Background(), 1, ScoreboardViewFrozen)
-	if err != nil {
-		t.Fatalf("missing frozen snapshot: %v", err)
+	if cell := repo.frozen[1][0].Cells[0]; cell.Status != CellNone || cell.FrozenAttempts != 0 || cell.Alias != "" {
+		t.Fatalf("persisted non-public data: %+v", cell)
 	}
-	if frozen.SourceRevision != 3 {
-		t.Fatalf("frozen source revision = %d, want 3", frozen.SourceRevision)
+	frozen, err := service.Scoreboard(t.Context(), auth.Actor{UserID: 20}, 1, ScoreboardQuery{View: ScoreboardViewFrozen, PageSize: 1})
+	if err != nil || frozen.Rows[0].Cells[0].Status != CellFrozen || frozen.Rows[0].Cells[0].FrozenAttempts != 1 {
+		t.Fatalf("frozen board = %+v, err=%v", frozen, err)
 	}
-	if frozen.Board.Rows[0].Cells[0].Status != CellFrozen || frozen.Board.Rows[0].Cells[0].FrozenAttempts != 1 {
-		t.Fatalf("frozen cell = %+v, want hidden attempt", frozen.Board.Rows[0].Cells[0])
+	final, err := service.Scoreboard(t.Context(), auth.Actor{UserID: 20}, 1, ScoreboardQuery{PageSize: 1})
+	if err != nil || final.Rows[0].SolvedCount != 1 || final.Rows[0].PenaltyMinutes != 70 {
+		t.Fatalf("final board = %+v, err=%v", final, err)
 	}
-	final, err := repo.LatestScoreSnapshot(context.Background(), 1, ScoreboardViewFinal)
-	if err != nil {
-		t.Fatalf("missing final snapshot: %v", err)
-	}
-	if final.Board.Rows[0].AcceptedCount != 1 || final.Board.Rows[0].PenaltyMinutes != 70 {
-		t.Fatalf("final row = %+v, want accepted result", final.Board.Rows[0])
-	}
-
-	created, err = service.GenerateDueScoreSnapshots(context.Background(), 10)
-	if err != nil {
-		t.Fatalf("second GenerateDueScoreSnapshots returned error: %v", err)
-	}
-	if created.Frozen != 0 || created.Final != 0 || len(repo.snapshots[1]) != 2 {
-		t.Fatalf("second run created = %+v snapshots=%d, want no duplicates", created, len(repo.snapshots[1]))
+	now = now.Add(time.Minute)
+	created, err = service.GenerateDueScoreSnapshots(t.Context(), 10)
+	if err != nil || created != (ScoreSnapshotGenerationResult{}) || len(repo.frozen[1]) != 1 {
+		t.Fatalf("second run created = %+v err=%v, want no duplicates", created, err)
 	}
 }
 
@@ -392,17 +386,17 @@ func TestLiveScoreboardAfterFreezeRequiresOwnerOrAdmin(t *testing.T) {
 		EndAt:       start.Add(3 * time.Hour),
 		FreezeAt:    start.Add(time.Hour),
 	}
-	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
+	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1}}
 	service := newContestService(repo, func() time.Time { return start.Add(90 * time.Minute) })
 
-	_, err := service.Scoreboard(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, 1, ScoreboardQuery{View: ScoreboardViewLive, PageSize: 100})
+	_, err := service.Scoreboard(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, 1, ScoreboardQuery{View: ScoreboardViewLive, PageSize: 100})
 	if codeOf(err) != "contest.scoreboard_hidden" {
 		t.Fatalf("user live error = %v, want contest.scoreboard_hidden", err)
 	}
-	if _, err := service.Scoreboard(context.Background(), auth.Actor{UserID: 10, Role: auth.RoleUser}, 1, ScoreboardQuery{View: ScoreboardViewLive, PageSize: 100}); err != nil {
+	if _, err := service.Scoreboard(context.Background(), auth.Actor{UserID: 10, Roles: []auth.Role{auth.RoleUser}}, 1, ScoreboardQuery{View: ScoreboardViewLive, PageSize: 100}); err != nil {
 		t.Fatalf("owner live returned error: %v", err)
 	}
-	if _, err := service.Scoreboard(context.Background(), auth.Actor{UserID: 99, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}, 1, ScoreboardQuery{View: ScoreboardViewLive, PageSize: 100}); err != nil {
+	if _, err := service.Scoreboard(context.Background(), auth.Actor{UserID: 99, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}, 1, ScoreboardQuery{View: ScoreboardViewLive, PageSize: 100}); err != nil {
 		t.Fatalf("admin live returned error: %v", err)
 	}
 }
@@ -413,10 +407,10 @@ func TestListContestsAppliesVisibilityRules(t *testing.T) {
 	repo.contests[1] = ContestRecord{ID: 1, OwnerUserID: 10, Title: "Public", Visibility: VisibilityPublic, Status: StatusPublished, StartAt: start, EndAt: start.Add(time.Hour), FreezeAt: start.Add(30 * time.Minute)}
 	repo.contests[2] = ContestRecord{ID: 2, OwnerUserID: 10, Title: "Private", Visibility: VisibilityPrivate, Status: StatusPublished, StartAt: start, EndAt: start.Add(time.Hour), FreezeAt: start.Add(30 * time.Minute)}
 	repo.contests[3] = ContestRecord{ID: 3, OwnerUserID: 30, Title: "Registered", Visibility: VisibilityPrivate, Status: StatusPublished, StartAt: start, EndAt: start.Add(time.Hour), FreezeAt: start.Add(30 * time.Minute)}
-	repo.registrations[3] = []ContestRegistration{{ID: 1, ContestID: 3, UserID: 20, Status: RegistrationActive}}
+	repo.registrations[3] = []ContestRegistration{{ContestID: 3, UserID: 20}}
 	service := newContestService(repo)
 
-	plainUser, err := service.ListContests(context.Background(), auth.Actor{UserID: 40, Role: auth.RoleUser}, ListContestFilter{})
+	plainUser, err := service.ListContests(context.Background(), auth.Actor{UserID: 40, Roles: []auth.Role{auth.RoleUser}}, ListContestFilter{})
 	if err != nil {
 		t.Fatalf("plain user ListContests returned error: %v", err)
 	}
@@ -424,7 +418,7 @@ func TestListContestsAppliesVisibilityRules(t *testing.T) {
 		t.Fatalf("plain user list = %+v, want public contest only", plainUser)
 	}
 
-	registered, err := service.ListContests(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, ListContestFilter{})
+	registered, err := service.ListContests(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, ListContestFilter{})
 	if err != nil {
 		t.Fatalf("registered ListContests returned error: %v", err)
 	}
@@ -432,7 +426,7 @@ func TestListContestsAppliesVisibilityRules(t *testing.T) {
 		t.Fatalf("registered list = %+v, want public plus registered private", registered)
 	}
 
-	admin, err := service.ListContests(context.Background(), auth.Actor{UserID: 99, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}, ListContestFilter{})
+	admin, err := service.ListContests(context.Background(), auth.Actor{UserID: 99, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}, ListContestFilter{})
 	if err != nil {
 		t.Fatalf("admin ListContests returned error: %v", err)
 	}
@@ -448,7 +442,7 @@ func TestListContestsByCursorReturnsNextCursor(t *testing.T) {
 	repo.contests[1] = ContestRecord{ID: 1, Title: "First", Visibility: VisibilityPublic, Status: StatusPublished, StartAt: start.Add(-2 * time.Minute), EndAt: start, FreezeAt: start}
 	service := newContestService(repo)
 
-	viewer := auth.Actor{UserID: 30, Role: auth.RoleUser}
+	viewer := auth.Actor{UserID: 30, Roles: []auth.Role{auth.RoleUser}}
 	page, err := service.ListContestsByCursor(context.Background(), viewer, ListContestFilter{PageSize: 1})
 	if err != nil {
 		t.Fatalf("ListContestsByCursor returned error: %v", err)
@@ -505,10 +499,10 @@ func TestContestResponsesIncludeFrontendContractFields(t *testing.T) {
 	start := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
 	repo := newMemoryRepository()
 	repo.contests[1] = ContestRecord{ID: 1, OwnerUserID: 10, Title: "Public", Visibility: VisibilityPublic, Status: StatusPublished, StartAt: start, EndAt: start.Add(time.Hour), FreezeAt: start.Add(30 * time.Minute)}
-	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1, Title: "Two Sum"}}
-	repo.registrations[1] = []ContestRegistration{{ID: 1, ContestID: 1, UserID: 20, Status: RegistrationActive}}
-	service := newContestService(repo)
-	actor := auth.Actor{UserID: 20, Role: auth.RoleUser}
+	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1, Title: "Two Sum"}}
+	repo.registrations[1] = []ContestRegistration{{ContestID: 1, UserID: 20}}
+	service := newContestService(repo, func() time.Time { return start })
+	actor := auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}
 
 	list, err := service.ListContests(context.Background(), actor, ListContestFilter{})
 	if err != nil {
@@ -535,20 +529,25 @@ func TestContestResponsesIncludeFrontendContractFields(t *testing.T) {
 
 func TestAuthorizeContestRejudgeRequiresContestOperatorAndEndedContest(t *testing.T) {
 	repo := newMemoryRepository()
-	repo.contests[1] = ContestRecord{ID: 1, OwnerUserID: 10, Status: StatusEnded, Visibility: VisibilityPublic}
-	repo.contests[2] = ContestRecord{ID: 2, OwnerUserID: 10, Status: StatusRunning, Visibility: VisibilityPublic}
-	service := newContestService(repo)
+	now := time.Now()
+	repo.contests[1] = ContestRecord{ID: 1, OwnerUserID: 10, Status: StatusPublished, Visibility: VisibilityPublic, EndAt: now}
+	repo.contests[2] = ContestRecord{ID: 2, OwnerUserID: 10, Status: StatusPublished, Visibility: VisibilityPublic, EndAt: now.Add(time.Hour)}
+	service := newContestService(repo, func() time.Time { return now })
+	service.reader.roles = &contestRoleMemoryStore{roles: map[[2]int64][]auth.Role{{1, 30}: {"contest_judge"}}}
+	if err := service.ValidateContestRejudgeTarget(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
 
-	if err := service.AuthorizeContestRejudge(t.Context(), auth.Actor{UserID: 10, Role: auth.RoleUser}, 1); err != nil {
+	if err := service.AuthorizeContestRejudge(t.Context(), auth.Actor{UserID: 10, Roles: []auth.Role{auth.RoleUser}}, 1); err != nil {
 		t.Fatalf("owner authorization returned error: %v", err)
 	}
-	if err := service.AuthorizeContestRejudge(t.Context(), auth.Actor{UserID: 99, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}, 1); err != nil {
+	if err := service.AuthorizeContestRejudge(t.Context(), auth.Actor{UserID: 99, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}, 1); err != nil {
 		t.Fatalf("admin authorization returned error: %v", err)
 	}
-	if err := service.AuthorizeContestRejudge(t.Context(), auth.Actor{UserID: 30, Roles: []auth.Role{auth.RoleContestJudge}, Permissions: seededPermissions(auth.RoleContestJudge)}, 1); err != nil {
+	if err := service.AuthorizeContestRejudge(t.Context(), auth.Actor{UserID: 30, Roles: []auth.Role{"contest_judge"}, Permissions: seededPermissions("contest_judge")}, 1); err != nil {
 		t.Fatalf("contest judge authorization returned error: %v", err)
 	}
-	if codeOf(service.AuthorizeContestRejudge(t.Context(), auth.Actor{UserID: 20, Role: auth.RoleUser}, 1)) != "contest.not_allowed" {
+	if codeOf(service.AuthorizeContestRejudge(t.Context(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, 1)) != "contest.not_allowed" {
 		t.Fatalf("unrelated actor should be forbidden")
 	}
 	if codeOf(service.ValidateContestRejudgeTarget(t.Context(), 2)) != "rejudge.contest_not_ended" {
@@ -560,22 +559,22 @@ func TestContestCRUDRegistrationAndPermissions(t *testing.T) {
 	start := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
 	repo := newMemoryRepository()
 	service := newContestService(repo, func() time.Time { return start.Add(-time.Hour) })
-	owner := auth.Actor{UserID: 10, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}
+	owner := auth.Actor{UserID: 10, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}
 
 	_, err := service.CreateContest(context.Background(), owner, ContestInput{
-		Title:      "Bad aliases",
+		Title:      "Bad labels",
 		Visibility: VisibilityPublic,
 		Status:     StatusDraft,
 		StartAt:    start,
 		EndAt:      start.Add(time.Hour),
 		FreezeAt:   start.Add(30 * time.Minute),
 		Problems: []ContestProblemInput{
-			{ProblemID: 101, Alias: "A"},
-			{ProblemID: 102, Alias: "A"},
+			{ProblemID: 101, Label: "A"},
+			{ProblemID: 102, Label: "A"},
 		},
 	})
-	if codeOf(err) != "contest.problem_alias_conflict" {
-		t.Fatalf("duplicate alias error = %v", err)
+	if codeOf(err) != "contest.problem_label_conflict" {
+		t.Fatalf("duplicate label error = %v", err)
 	}
 
 	created, err := service.CreateContest(context.Background(), owner, ContestInput{
@@ -587,25 +586,25 @@ func TestContestCRUDRegistrationAndPermissions(t *testing.T) {
 		FreezeAt:   start.Add(30 * time.Minute),
 		InviteCode: "secret",
 		Problems: []ContestProblemInput{
-			{ProblemID: 101, Alias: "A"},
-			{ProblemID: 102, Alias: "B"},
+			{ProblemID: 101, Label: "A"},
+			{ProblemID: 102, Label: "B"},
 		},
 	})
 	if err != nil {
 		t.Fatalf("CreateContest returned error: %v", err)
 	}
 	if created.InviteCodeHash == "" || created.InviteCodeHash == "secret" {
-		t.Fatalf("invite hash = %q, want non-empty hash", created.InviteCodeHash)
+		t.Fatal("expected a hashed invite code")
 	}
-	if repo.problems[created.ID][1].SortOrder != 2 {
+	if repo.problems[created.ID][1].DisplayOrder != 2 {
 		t.Fatalf("problems = %+v", repo.problems[created.ID])
 	}
 
-	_, err = service.UpdateContest(context.Background(), auth.Actor{UserID: 11, Role: auth.RoleUser}, created.ID, ContestUpdateInput{Title: stringPtr("Nope")})
+	_, err = service.UpdateContest(context.Background(), auth.Actor{UserID: 11, Roles: []auth.Role{auth.RoleUser}}, created.ID, ContestUpdateInput{Title: stringPtr("Nope")})
 	if codeOf(err) != "contest.not_allowed" {
 		t.Fatalf("stranger update error = %v", err)
 	}
-	updated, err := service.UpdateContest(context.Background(), auth.Actor{UserID: 99, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}, created.ID, ContestUpdateInput{Title: stringPtr("Updated")})
+	updated, err := service.UpdateContest(context.Background(), auth.Actor{UserID: 99, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}, created.ID, ContestUpdateInput{Title: stringPtr("Updated")})
 	if err != nil {
 		t.Fatalf("admin UpdateContest returned error: %v", err)
 	}
@@ -613,29 +612,29 @@ func TestContestCRUDRegistrationAndPermissions(t *testing.T) {
 		t.Fatalf("updated title = %q", updated.Title)
 	}
 
-	_, err = service.Register(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, created.ID, RegistrationInput{
+	_, err = service.Register(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, created.ID, RegistrationInput{
 		DisplayName: "alice",
-		Email:       "alice@example.com",
-		InviteCode:  "wrong",
+
+		InviteCode: "wrong",
 	})
 	if codeOf(err) != "contest.invite_code_invalid" {
 		t.Fatalf("wrong invite error = %v", err)
 	}
-	registration, err := service.Register(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, created.ID, RegistrationInput{
+	registration, err := service.Register(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, created.ID, RegistrationInput{
 		DisplayName: "alice",
-		Email:       "alice@example.com",
-		InviteCode:  "secret",
+
+		InviteCode: "secret",
 	})
 	if err != nil {
 		t.Fatalf("Register returned error: %v", err)
 	}
-	if registration.UserID != 20 || registration.Status != RegistrationActive {
+	if registration.UserID != 20 || registration.ContestID != created.ID || registration.DisplayName != "alice" {
 		t.Fatalf("registration = %+v", registration)
 	}
-	_, err = service.Register(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, created.ID, RegistrationInput{
+	_, err = service.Register(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, created.ID, RegistrationInput{
 		DisplayName: "alice",
-		Email:       "alice@example.com",
-		InviteCode:  "secret",
+
+		InviteCode: "secret",
 	})
 	if codeOf(err) != "contest.registration_exists" {
 		t.Fatalf("duplicate registration error = %v", err)
@@ -643,8 +642,8 @@ func TestContestCRUDRegistrationAndPermissions(t *testing.T) {
 	if _, err := service.DeleteContest(context.Background(), owner, created.ID); err != nil {
 		t.Fatalf("DeleteContest returned error: %v", err)
 	}
-	if repo.contests[created.ID].Status != StatusArchived {
-		t.Fatalf("status = %s, want archived", repo.contests[created.ID].Status)
+	if repo.contests[created.ID].Status != StatusPublished || repo.contests[created.ID].DeletedAt == nil {
+		t.Fatal("soft delete must retain publication status")
 	}
 }
 
@@ -652,7 +651,7 @@ func TestUpdateContestTitleNormalization(t *testing.T) {
 	start := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
 	repo := newMemoryRepository()
 	service := newContestService(repo, func() time.Time { return start.Add(-time.Hour) })
-	owner := auth.Actor{UserID: 10, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}
+	owner := auth.Actor{UserID: 10, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}
 
 	created, err := service.CreateContest(context.Background(), owner, ContestInput{
 		Title:       "  Spring  Round  ",
@@ -703,7 +702,7 @@ func TestPrivateContestRequiresInviteCode(t *testing.T) {
 	start := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
 	repo := newMemoryRepository()
 	service := newContestService(repo)
-	owner := auth.Actor{UserID: 10, Roles: []auth.Role{auth.RoleAdmin}, Permissions: seededPermissions(auth.RoleAdmin)}
+	owner := auth.Actor{UserID: 10, Roles: []auth.Role{"admin"}, Permissions: seededPermissions("admin")}
 
 	_, err := service.CreateContest(context.Background(), owner, ContestInput{
 		Title:      "Locked",
@@ -733,8 +732,9 @@ func TestPrivateContestRequiresInviteCode(t *testing.T) {
 		t.Fatalf("private update error = %v, want contest.invite_code_required", err)
 	}
 
+	service = newContestService(repo, func() time.Time { return start.Add(-time.Hour) })
 	repo.contests[99] = ContestRecord{ID: 99, OwnerUserID: 10, Visibility: VisibilityPrivate, Status: StatusPublished, StartAt: start, EndAt: start.Add(time.Hour), FreezeAt: start.Add(30 * time.Minute)}
-	_, err = service.Register(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, 99, RegistrationInput{})
+	_, err = service.Register(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, 99, RegistrationInput{})
 	if codeOf(err) != "contest.invite_code_required" {
 		t.Fatalf("register without stored invite error = %v, want contest.invite_code_required", err)
 	}
@@ -744,24 +744,24 @@ func TestValidateSubmissionRequiresPublishedRegistrationAndWindow(t *testing.T) 
 	start := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
 	repo := newMemoryRepository()
 	repo.contests[1] = ContestRecord{ID: 1, OwnerUserID: 10, Visibility: VisibilityPrivate, Status: StatusPublished, StartAt: start, EndAt: start.Add(time.Hour), FreezeAt: start.Add(30 * time.Minute)}
-	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Alias: "A", SortOrder: 1}}
+	repo.problems[1] = []ContestProblem{{ContestID: 1, ProblemID: 101, Label: "A", DisplayOrder: 1}}
 	service := newContestService(repo, func() time.Time { return start.Add(10 * time.Minute) })
 
-	err := service.ValidateSubmission(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, 101, 1)
+	err := service.ValidateSubmission(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, 101, 1)
 	if codeOf(err) != "contest.registration_required" {
 		t.Fatalf("unregistered submit error = %v", err)
 	}
-	repo.registrations[1] = []ContestRegistration{{ID: 1, ContestID: 1, UserID: 20, DisplayName: "alice", Email: "alice@example.com", Status: RegistrationActive}}
-	if err := service.ValidateSubmission(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, 101, 1); err != nil {
+	repo.registrations[1] = []ContestRegistration{{ContestID: 1, UserID: 20, DisplayName: "alice"}}
+	if err := service.ValidateSubmission(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, 101, 1); err != nil {
 		t.Fatalf("registered submit returned error: %v", err)
 	}
-	err = service.ValidateSubmission(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, 102, 1)
+	err = service.ValidateSubmission(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, 102, 1)
 	if codeOf(err) != "contest.problem_not_found" {
 		t.Fatalf("outside problem error = %v", err)
 	}
 
 	service = newContestService(repo, func() time.Time { return start.Add(2 * time.Hour) })
-	err = service.ValidateSubmission(context.Background(), auth.Actor{UserID: 20, Role: auth.RoleUser}, 101, 1)
+	err = service.ValidateSubmission(context.Background(), auth.Actor{UserID: 20, Roles: []auth.Role{auth.RoleUser}}, 101, 1)
 	if codeOf(err) != "contest.ended" {
 		t.Fatalf("ended submit error = %v", err)
 	}
@@ -776,54 +776,54 @@ func TestContestProblems(t *testing.T) {
 		wantCode     string
 	}{
 		{
-			name: "padded aliases collide after trim",
+			name: "padded labels collide after trim",
 			inputs: []ContestProblemInput{
-				{ProblemID: 101, Alias: "  A  "},
-				{ProblemID: 102, Alias: "A"},
+				{ProblemID: 101, Label: "  A  "},
+				{ProblemID: 102, Label: "A"},
 			},
-			wantCode: "contest.problem_alias_conflict",
+			wantCode: "contest.problem_label_conflict",
 		},
 		{
-			name: "repeated IDs with different aliases",
+			name: "repeated IDs with different labels",
 			inputs: []ContestProblemInput{
-				{ProblemID: 101, Alias: "A"},
-				{ProblemID: 101, Alias: "B"},
+				{ProblemID: 101, Label: "A"},
+				{ProblemID: 101, Label: "B"},
 			},
 			wantCode: "contest.problem_conflict",
 		},
 		{
-			name: "whitespace-only alias",
+			name: "whitespace-only label",
 			inputs: []ContestProblemInput{
-				{ProblemID: 101, Alias: "   "},
+				{ProblemID: 101, Label: "   "},
 			},
 			wantCode: "request.invalid",
 		},
 		{
 			name: "nonpositive problem ID zero",
 			inputs: []ContestProblemInput{
-				{ProblemID: 0, Alias: "A"},
+				{ProblemID: 0, Label: "A"},
 			},
 			wantCode: "request.invalid",
 		},
 		{
 			name: "nonpositive problem ID negative",
 			inputs: []ContestProblemInput{
-				{ProblemID: -1, Alias: "A"},
+				{ProblemID: -1, Label: "A"},
 			},
 			wantCode: "request.invalid",
 		},
 		{
-			name:      "valid list with unsorted IDs preserves input order and trims aliases",
+			name:      "valid list with unsorted IDs preserves input order and trims labels",
 			contestID: 42,
 			inputs: []ContestProblemInput{
-				{ProblemID: 300, Alias: "  P1  "},
-				{ProblemID: 100, Alias: "P2"},
-				{ProblemID: 200, Alias: "\tP3 "},
+				{ProblemID: 300, Label: "  P1  "},
+				{ProblemID: 100, Label: "P2"},
+				{ProblemID: 200, Label: "\tP3 "},
 			},
 			wantProblems: []ContestProblem{
-				{ContestID: 42, ProblemID: 300, Alias: "P1", SortOrder: 1},
-				{ContestID: 42, ProblemID: 100, Alias: "P2", SortOrder: 2},
-				{ContestID: 42, ProblemID: 200, Alias: "P3", SortOrder: 3},
+				{ContestID: 42, ProblemID: 300, Label: "P1", DisplayOrder: 1},
+				{ContestID: 42, ProblemID: 100, Label: "P2", DisplayOrder: 2},
+				{ContestID: 42, ProblemID: 200, Label: "P3", DisplayOrder: 3},
 			},
 		},
 	}
@@ -867,5 +867,72 @@ func codeOf(err error) string {
 	return err.Error()
 }
 
-func testTimePtr(value time.Time) *time.Time { return &value }
-func stringPtr(value string) *string         { return &value }
+func stringPtr(value string) *string { return &value }
+
+func TestContestFieldLimitsAndLifecycle(t *testing.T) {
+	ctx := t.Context()
+	start := time.Date(2026, 7, 5, 10, 0, 0, 0, time.UTC)
+	now := start.Add(-time.Hour)
+	repo := newMemoryRepository()
+	service := newContestService(repo, func() time.Time { return now })
+	input := ContestInput{Title: strings.Repeat("赛", 255), Visibility: VisibilityPublic, Status: StatusPublished,
+		StartAt: start, FreezeAt: start.Add(time.Hour), EndAt: start.Add(2 * time.Hour),
+		Problems: []ContestProblemInput{{ProblemID: 1, Label: strings.Repeat("题", 16)}}}
+	admin := contestAdmin()
+	for _, tt := range []struct {
+		name string
+		edit func(*ContestInput)
+	}{
+		{"title over 255", func(c *ContestInput) { c.Title += "赛" }},
+		{"missing visibility", func(c *ContestInput) { c.Visibility = "" }},
+		{"running not stored", func(c *ContestInput) { c.Status = StatusRunning }},
+		{"ended not stored", func(c *ContestInput) { c.Status = StatusEnded }},
+		{"label over 16", func(c *ContestInput) {
+			c.Problems = []ContestProblemInput{{ProblemID: 1, Label: strings.Repeat("题", 17)}}
+		}},
+		{"start and end in same microsecond", func(c *ContestInput) { c.EndAt = start.Add(time.Nanosecond); c.FreezeAt = start }},
+		{"freeze before start", func(c *ContestInput) { c.FreezeAt = start.Add(-time.Second) }},
+		{"freeze after end", func(c *ContestInput) { c.FreezeAt = c.EndAt.Add(time.Second) }},
+		{"null in description", func(c *ContestInput) { c.Description = stringPtr("x\x00y") }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bad := input
+			tt.edit(&bad)
+			if _, err := service.CreateContest(t.Context(), admin, bad); codeOf(err) != "request.invalid" {
+				t.Fatalf("invalid create: %v", err)
+			}
+		})
+	}
+	contest, err := service.CreateContest(ctx, admin, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := auth.Actor{UserID: 2}
+	for _, name := range []string{"   ", strings.Repeat("名", 65), "bad\x00name"} {
+		if _, err := service.Register(ctx, user, contest.ID, RegistrationInput{DisplayName: name}); codeOf(err) != "request.invalid" {
+			t.Fatalf("invalid display name: %v", err)
+		}
+	}
+	if _, err := service.Register(ctx, user, contest.ID, RegistrationInput{DisplayName: strings.Repeat("名", 64)}); err != nil {
+		t.Fatal(err)
+	}
+	now = start
+	later := start.Add(time.Minute)
+	for _, change := range []ContestUpdateInput{{StartAt: &later}, {Status: stringPtr(StatusDraft)}, {Problems: &input.Problems}} {
+		if _, err := service.UpdateContest(ctx, admin, contest.ID, change); codeOf(err) != "contest.started" {
+			t.Fatalf("changed locked contest: %v", err)
+		}
+	}
+	now = input.FreezeAt
+	if _, err := service.UpdateContest(ctx, admin, contest.ID, ContestUpdateInput{FreezeAt: &later}); codeOf(err) != "contest.frozen" {
+		t.Fatalf("changed freeze: %v", err)
+	}
+	if _, err := service.UpdateContest(ctx, admin, contest.ID, ContestUpdateInput{EndAt: &start}); codeOf(err) != "request.invalid" {
+		t.Fatalf("invalid end: %v", err)
+	}
+	now = input.EndAt
+	extension := now.Add(time.Hour)
+	if _, err := service.UpdateContest(ctx, admin, contest.ID, ContestUpdateInput{EndAt: &extension}); codeOf(err) != "contest.ended" {
+		t.Fatalf("reopened ended contest: %v", err)
+	}
+}

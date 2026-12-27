@@ -3,6 +3,7 @@ package submission
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	judgeevents "SOJ/internal/judge/events"
 	"SOJ/internal/judgecore"
 	"SOJ/internal/language"
+	"SOJ/internal/problem"
 	"SOJ/internal/queue"
 
 	"go.opentelemetry.io/otel/propagation"
@@ -21,30 +23,20 @@ type ResultPublisher interface {
 }
 
 type FakeAsyncAgentOptions struct {
-	Judge judgeRunner
-	// Run executes self-runs. It is separate from Judge because the two are
-	// different operations; an agent must be able to do both, but a caller only
-	// ever exercises one.
-	Run             runExecutor
-	SourceStore     sourceReader
+	Judge           judgeRunner
 	ResultPublisher ResultPublisher
 	Now             func() time.Time
 }
 
 type FakeAsyncAgent struct {
 	judge           judgeRunner
-	run             runExecutor
-	sourceStore     sourceReader
 	resultPublisher ResultPublisher
 	now             func() time.Time
 }
 
-// CoreJudge is the judgecore operation set the agent needs: judge a submission
-// against testcases, or execute a self-run. Two methods, mirroring the two
-// request shapes, so neither can be served by the other by accident.
+// CoreJudge judges one submission against its pinned test cases.
 type CoreJudge interface {
 	Judge(ctx context.Context, request judgecore.Request) (judge.Result, error)
-	Run(ctx context.Context, request judgecore.RunRequest) (judge.Result, error)
 }
 
 type CoreAsyncAgentOptions struct {
@@ -52,7 +44,6 @@ type CoreAsyncAgentOptions struct {
 	// Languages resolves the event's slug to the profile the core executes. It is
 	// required: an agent that cannot name a language cannot run it.
 	Languages       *language.Catalog
-	SourceStore     sourceReader
 	TestcaseLoader  testcaseLoader
 	ResultPublisher ResultPublisher
 	Now             func() time.Time
@@ -61,7 +52,6 @@ type CoreAsyncAgentOptions struct {
 type CoreAsyncAgent struct {
 	core            CoreJudge
 	languages       *language.Catalog
-	sourceStore     sourceReader
 	testcaseLoader  testcaseLoader
 	resultPublisher ResultPublisher
 	now             func() time.Time
@@ -72,7 +62,7 @@ func NewFakeAsyncAgent(options FakeAsyncAgentOptions) *FakeAsyncAgent {
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
-	return &FakeAsyncAgent{judge: options.Judge, run: options.Run, sourceStore: options.SourceStore, resultPublisher: options.ResultPublisher, now: now}
+	return &FakeAsyncAgent{judge: options.Judge, resultPublisher: options.ResultPublisher, now: now}
 }
 
 func NewCoreAsyncAgent(options CoreAsyncAgentOptions) *CoreAsyncAgent {
@@ -80,46 +70,55 @@ func NewCoreAsyncAgent(options CoreAsyncAgentOptions) *CoreAsyncAgent {
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
-	return &CoreAsyncAgent{core: options.Core, languages: options.Languages, sourceStore: options.SourceStore, testcaseLoader: options.TestcaseLoader, resultPublisher: options.ResultPublisher, now: now}
+	return &CoreAsyncAgent{core: options.Core, languages: options.Languages, testcaseLoader: options.TestcaseLoader, resultPublisher: options.ResultPublisher, now: now}
+}
+
+// ErrInvalidJudgeRequest indicates a permanent protocol failure. A transport
+// error after execution must leave the request pending for redelivery.
+var ErrInvalidJudgeRequest = errors.New("invalid judge request")
+
+func decodeJudgeRequest(payload []byte) (judgeevents.RequestEvent, error) {
+	var request judgeevents.RequestEvent
+	if err := json.Unmarshal(payload, &request); err != nil {
+		return request, fmt.Errorf("%w: malformed JSON", ErrInvalidJudgeRequest)
+	}
+	if err := request.Validate(); err != nil {
+		return request, fmt.Errorf("%w: %w", ErrInvalidJudgeRequest, err)
+	}
+	if request.TestcaseSet.CaseCount > problem.MaxTestcaseCount {
+		return request, fmt.Errorf("%w: too many test cases", ErrInvalidJudgeRequest)
+	}
+	return request, nil
 }
 
 func (a *FakeAsyncAgent) ProcessRequestMessage(ctx context.Context, message queue.Message, requestQueue MessageAcker) error {
-	var request judgeevents.RequestEvent
-	if err := json.Unmarshal(message.Payload, &request); err != nil {
-		return err
-	}
-	if err := request.Validate(); err != nil {
+	request, err := decodeJudgeRequest(message.Payload)
+	if err != nil {
 		return err
 	}
 	ctx = contextWithTraceContext(ctx, request.TraceContext)
-	source, err := a.sourceStore.Get(ctx, request.SourceArtifact.StorageKey)
+	result, err := a.judge.Judge(ctx, judge.Request{
+		LanguageSlug: request.LanguageSlug,
+		Source:       []byte(request.SourceCode),
+		Timeout:      time.Duration(request.TimeoutMS) * time.Millisecond,
+	})
 	if err != nil {
-		return err
-	}
-	// A run executes source against stdin; a submission is judged against a
-	// testcase set. Two operations, not one with an empty set -- which is why the
-	// agent branches here rather than building zero cases and calling Judge.
-	var result judge.Result
-	if request.RunID != 0 {
-		if a.run == nil {
-			return fmt.Errorf("run engine is required to serve run requests")
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		result, err = a.run.Run(ctx, judge.RunRequest{
-			LanguageSlug: request.LanguageSlug,
-			Source:       source,
-			Stdin:        request.Stdin,
-			Timeout:      time.Duration(request.TimeoutMS) * time.Millisecond,
-			MemoryKB:     request.MemoryKB,
-		})
-	} else {
-		result, err = a.judge.Judge(ctx, judge.Request{
-			LanguageSlug: request.LanguageSlug,
-			Source:       source,
-			Timeout:      time.Duration(request.TimeoutMS) * time.Millisecond,
-		})
+		result = judge.Result{Verdict: judge.VerdictSystemError}
 	}
-	if err != nil {
-		return err
+	// The development engine only simulates a verdict. Give it the same
+	// evidence shape as the real core so the worker always checks coverage.
+	if len(result.Cases) == 0 {
+		switch result.Verdict {
+		case judge.VerdictCompileError, judge.VerdictCanceled, judge.VerdictSystemError:
+		default:
+			result.Cases = make([]judge.CaseResult, request.TestcaseSet.CaseCount)
+			for i := range result.Cases {
+				result.Cases[i] = judge.CaseResult{Index: i + 1, Verdict: result.Verdict}
+			}
+		}
 	}
 	if err := publishAsyncResult(ctx, a.resultPublisher, request, result, a.now); err != nil {
 		return err
@@ -128,43 +127,19 @@ func (a *FakeAsyncAgent) ProcessRequestMessage(ctx context.Context, message queu
 }
 
 func (a *CoreAsyncAgent) ProcessRequestMessage(ctx context.Context, message queue.Message, requestQueue MessageAcker) error {
-	var request judgeevents.RequestEvent
-	if err := json.Unmarshal(message.Payload, &request); err != nil {
-		return err
-	}
-	if err := request.Validate(); err != nil {
+	request, err := decodeJudgeRequest(message.Payload)
+	if err != nil {
 		return err
 	}
 	ctx = contextWithTraceContext(ctx, request.TraceContext)
-	profile, ok := a.languages.Lookup(request.LanguageSlug)
-	if !ok {
-		return fmt.Errorf("language %q is not configured", request.LanguageSlug)
-	}
-	source, err := a.sourceStore.Get(ctx, request.SourceArtifact.StorageKey)
+	result, err := a.judgeSubmission(ctx, request)
 	if err != nil {
-		return err
-	}
-	// See FakeAsyncAgent: a run and a submission are different operations, so the
-	// agent branches before it reaches judgecore.
-	var result judge.Result
-	if request.RunID != 0 {
-		result, err = a.core.Run(ctx, judgecore.RunRequest{
-			Language: profile,
-			Source:   source,
-			Stdin:    request.Stdin,
-			Timeout:  time.Duration(request.TimeoutMS) * time.Millisecond,
-			MemoryKB: request.MemoryKB,
-		})
-	} else {
-		result, err = a.judgeSubmission(ctx, request, source)
-	}
-	if err != nil {
-		return err
-	}
-	result.Manifest.TraceID = request.TraceID
-	if request.SubmissionID != 0 {
-		result.Manifest.TestcaseSetHash = request.TestcaseSet.ChecksumSHA256
-		attachTestcaseKeys(request, result.Cases)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// A broken archive or sandbox failure must finish this logical attempt.
+		// Internal errors may contain private inputs or storage details.
+		result = judge.Result{Verdict: judge.VerdictSystemError}
 	}
 	if err := publishAsyncResult(ctx, a.resultPublisher, request, result, a.now); err != nil {
 		return err
@@ -172,10 +147,7 @@ func (a *CoreAsyncAgent) ProcessRequestMessage(ctx context.Context, message queu
 	return requestQueue.Ack(ctx, message.ID)
 }
 
-// judgeSubmission loads the testcase set and judges against it. Kept separate so
-// the run path never reaches the loader: loading testcases for a run is the bug
-// this split prevents.
-func (a *CoreAsyncAgent) judgeSubmission(ctx context.Context, request judgeevents.RequestEvent, source []byte) (judge.Result, error) {
+func (a *CoreAsyncAgent) judgeSubmission(ctx context.Context, request judgeevents.RequestEvent) (judge.Result, error) {
 	if a.testcaseLoader == nil {
 		return judge.Result{}, fmt.Errorf("testcase loader is required")
 	}
@@ -199,30 +171,29 @@ func (a *CoreAsyncAgent) judgeSubmission(ctx context.Context, request judgeevent
 	}
 	return a.core.Judge(ctx, judgecore.Request{
 		Language: profile,
-		Source:   source,
+		Source:   []byte(request.SourceCode),
 		Cases:    cases,
 		Timeout:  time.Duration(request.TimeoutMS) * time.Millisecond,
 		MemoryKB: request.MemoryKB,
 	})
 }
 
-func attachTestcaseKeys(request judgeevents.RequestEvent, cases []judge.CaseResult) {
-	for i := range cases {
-		if cases[i].TestcaseKey != "" {
-			continue
-		}
-		index := cases[i].Index
-		if index == 0 {
-			index = i + 1
-		}
-		cases[i].TestcaseKey = fmt.Sprintf("testcase-set-%d/case-%d", request.TestcaseSet.ID, index)
-	}
-}
-
 func publishAsyncResult(ctx context.Context, publisher ResultPublisher, request judgeevents.RequestEvent, result judge.Result, now func() time.Time) error {
 	result, err := judgeevents.NormalizeResult(result)
 	if err != nil {
-		return err
+		result = judge.Result{Verdict: judge.VerdictSystemError}
+	}
+	// Formal judging can include hidden inputs, reference answers or runner
+	// paths in checker diagnostics. Only publish data the consumer needs.
+	result.Stdout, result.Stderr = "", ""
+	result.Manifest = judge.Manifest{LanguageRuntime: result.Manifest.LanguageRuntime}
+	if result.Verdict == judge.VerdictSystemError {
+		result.ErrorMessage = "judge execution failed"
+	} else {
+		result.ErrorMessage = ""
+	}
+	for i, c := range result.Cases {
+		result.Cases[i] = judge.CaseResult{Index: c.Index, Verdict: c.Verdict, TimeMS: c.TimeMS, MemoryKB: c.MemoryKB}
 	}
 	judgedAt := result.JudgedAt
 	if judgedAt.IsZero() {
@@ -248,36 +219,13 @@ type ResultConsumer struct {
 }
 
 type resultConsumerStore interface {
-	// CompleteJudgeAttemptResult reports whether the result was persisted. The
-	// subject -- submission or run -- follows from the attempt, so the consumer
-	// does not need to know which it is handling.
 	CompleteJudgeAttemptResult(ctx context.Context, input CompleteJudgeAttemptResultInput) (bool, error)
 }
 
 type CompleteJudgeAttemptResultInput struct {
-	EventID        string
-	RequestEventID string
-	AttemptKey     string
-	TraceID        string
-	Status         judge.Verdict
-	Result         judge.Result
-}
-
-type EnsureJudgeAttemptInput struct {
-	AttemptID string
-	// Exactly one of SubmissionID / RunID identifies the subject, mirroring the
-	// judge_attempts columns. A run also has no testcase set: executing source
-	// against stdin is the whole operation.
-	SubmissionID    *int64
-	RunID           *int64
-	TaskID          int64
-	LanguageID      int64
-	TestcaseSetID   int64
-	TestcaseSetHash string
-	ProtocolVersion string
-	JudgeEngine     string
-	TraceID         string
-	StartedAt       time.Time
+	AttemptKey string
+	TraceID    string
+	Result     judge.Result
 }
 
 func NewResultConsumer(store resultConsumerStore) *ResultConsumer {
@@ -287,33 +235,30 @@ func NewResultConsumer(store resultConsumerStore) *ResultConsumer {
 func (c *ResultConsumer) ProcessResultMessage(ctx context.Context, message queue.Message, resultQueue MessageAcker) error {
 	var event judgeevents.ResultEvent
 	if err := json.Unmarshal(message.Payload, &event); err != nil {
-		return err
+		return fmt.Errorf("%w: malformed JSON", ErrInvalidJudgeResult)
 	}
 	if err := event.Validate(); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrInvalidJudgeResult, err)
 	}
 	ctx = contextWithTraceContext(ctx, event.TraceContext)
 	result, err := judgeevents.NormalizeResult(event.Result)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrInvalidJudgeResult, err)
 	}
 	status, err := judgeevents.NormalizeVerdict(event.Status)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrInvalidJudgeResult, err)
 	}
-	if result.Verdict == "" {
-		result.Verdict = status
+	if result.Verdict != status {
+		return fmt.Errorf("%w: verdict does not match status", ErrInvalidJudgeResult)
 	}
 	if result.JudgedAt.IsZero() {
 		result.JudgedAt = event.JudgedAt
 	}
 	if _, err := c.store.CompleteJudgeAttemptResult(ctx, CompleteJudgeAttemptResultInput{
-		EventID:        event.EventID,
-		RequestEventID: event.RequestEventID,
-		AttemptKey:     event.AttemptID,
-		TraceID:        event.TraceID,
-		Status:         status,
-		Result:         result,
+		AttemptKey: event.AttemptID,
+		TraceID:    event.TraceID,
+		Result:     result,
 	}); err != nil {
 		return err
 	}

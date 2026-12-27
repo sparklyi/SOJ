@@ -30,13 +30,6 @@ services:
         done
         mc mb --ignore-existing local/soj
 
-  seed:
-    environment:
-      PGPASSWORD: ${SOJ_POSTGRES_PASSWORD:?SOJ_POSTGRES_PASSWORD is required}
-      # 由 seed 的 entrypoint 在容器「运行时」读取；基础文件里那条守卫必须写成 $$
-      # 才读得到这个值。改动后跑 scripts/ci/check-prod-compose.sh 验证渲染结果。
-      SOJ_SEED_FAKE_LANGUAGE: "false"
-
   migrate:
     environment:
       SOJ_DATABASE_DSN: ${SOJ_DATABASE_DSN:?SOJ_DATABASE_DSN is required}
@@ -56,8 +49,6 @@ services:
     environment:
       SOJ_ENV: prod
       SOJ_DATABASE_DSN: ${SOJ_DATABASE_DSN:?SOJ_DATABASE_DSN is required}
-      SOJ_STORAGE_ACCESS_KEY: ${SOJ_STORAGE_ACCESS_KEY:?SOJ_STORAGE_ACCESS_KEY is required}
-      SOJ_STORAGE_SECRET_KEY: ${SOJ_STORAGE_SECRET_KEY:?SOJ_STORAGE_SECRET_KEY is required}
     ports: !override
       - "127.0.0.1:8081:8081"
 

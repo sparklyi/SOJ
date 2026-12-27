@@ -15,6 +15,7 @@ import (
 
 	"SOJ/internal/config"
 	"SOJ/internal/httpapi"
+	"SOJ/internal/judge"
 	judgeevents "SOJ/internal/judge/events"
 	"SOJ/internal/judgecore"
 	"SOJ/internal/judgecore/sandbox"
@@ -65,10 +66,6 @@ func RunJudgeAgent(ctx context.Context, args []string, stdout, stderr io.Writer)
 	defer shutdownProcessTracing(ctx, cfg.Worker.ShutdownTimeout, logger, tracing)
 	metrics := observability.NewMetrics("soj-judge-agent")
 
-	objectStore, err := newJudgeAgentObjectStorage(cfg.Storage)
-	if err != nil {
-		return err
-	}
 	redisClient := redis.NewClient(&redis.Options{Addr: cfg.Redis.Addr})
 	defer func() {
 		_ = redisClient.Close()
@@ -82,21 +79,29 @@ func RunJudgeAgent(ctx context.Context, args []string, stdout, stderr io.Writer)
 	if len(requestQueues) == 0 {
 		return fmt.Errorf("redis.agent_streams=%q leaves the agent with no stream to consume", cfg.Redis.AgentStreams)
 	}
-	resultQueue := queue.NewRedisStreamQueue(redisClient, queue.RedisStreamConfig{
-		Stream:     cfg.Redis.ResultStream,
-		Group:      cfg.Redis.ResultGroup,
-		Consumer:   judgeAgentConsumerName(),
-		StartID:    "0",
-		MaxLen:     cfg.Redis.StreamMaxLen,
-		DeadMaxLen: cfg.Redis.DeadStreamMaxLen,
-	})
+	var resultQueue queue.TaskQueue
+	var objectStore storage.ObjectStorage
+	if agentStreams.submissions {
+		objectStore, err = newJudgeAgentObjectStorage(cfg.Storage)
+		if err != nil {
+			return err
+		}
+		resultQueue = queue.NewRedisStreamQueue(redisClient, queue.RedisStreamConfig{
+			Stream:     cfg.Redis.ResultStream,
+			Group:      cfg.Redis.ResultGroup,
+			Consumer:   judgeAgentConsumerName(),
+			StartID:    "0",
+			MaxLen:     cfg.Redis.StreamMaxLen,
+			DeadMaxLen: cfg.Redis.DeadStreamMaxLen,
+		})
+		if err := resultQueue.Ensure(ctx); err != nil {
+			return err
+		}
+	}
 	for _, stream := range requestQueues {
 		if err := stream.Queue.Ensure(ctx); err != nil {
 			return err
 		}
-	}
-	if err := resultQueue.Ensure(ctx); err != nil {
-		return err
 	}
 
 	languageSlots, err := parseJudgeAgentLanguageSlots(cfg.Judge.LanguageSlots)
@@ -105,7 +110,7 @@ func RunJudgeAgent(ctx context.Context, args []string, stdout, stderr io.Writer)
 	}
 	slotLimiter := newJudgeAgentSlotLimiter(cfg.Judge.Parallelism, languageSlots)
 
-	agent, sandboxReady, err := newJudgeAgentProcessor(ctx, sandboxBackend, cfg, catalog, objectStore, metrics, logger, queueResultPublisher{queue: resultQueue})
+	agent, runner, sandboxReady, err := newJudgeAgentProcessor(ctx, sandboxBackend, cfg, catalog, objectStore, metrics, logger, queueResultPublisher{queue: resultQueue})
 	if err != nil {
 		return err
 	}
@@ -133,7 +138,11 @@ func RunJudgeAgent(ctx context.Context, args []string, stdout, stderr io.Writer)
 	}()
 	for _, stream := range requestQueues {
 		go func(stream judgeRequestStream) {
-			errCh <- runJudgeAgentLoop(runCtx, agent, stream.Queue, cfg.Judge.MaxBatch, cfg.Redis.Block, slotLimiter, metrics)
+			processor := agent
+			if stream.Name == "runs" {
+				processor = submission.NewRunProcessor(redisClient, cfg.Redis.RunStream, runner)
+			}
+			errCh <- runJudgeAgentLoop(runCtx, processor, stream.Queue, cfg.Judge.MaxBatch, cfg.Redis.Block, slotLimiter, metrics)
 		}(stream)
 	}
 
@@ -161,6 +170,14 @@ func runJudgeAgentLoop(ctx context.Context, agent judgeRequestProcessor, request
 	defer wg.Wait()
 	errCh := make(chan error, 1)
 	recordJudgeAgentSlotMetrics(metrics, slots)
+	runs, isRun := agent.(*submission.RunProcessor)
+	// An interrupted run can only be reclaimed while its temporary key lives.
+	// Formal requests may execute many long cases, so allow a longer idle time.
+	idle := 30 * time.Minute
+	if isRun {
+		idle = 5 * time.Second
+	}
+	reader := streamReader{queue: requestQueue, idle: idle}
 	for {
 		select {
 		case err := <-errCh:
@@ -188,7 +205,7 @@ func runJudgeAgentLoop(ctx context.Context, agent judgeRequestProcessor, request
 			limit = available
 		}
 		consumeCtx, consumeSpan := observability.Tracer("SOJ/internal/app").Start(ctx, "judge_agent.request.consume", trace.WithAttributes(attribute.Int("soj.judge_agent.limit", limit)))
-		messages, err := requestQueue.Consume(consumeCtx, limit, block)
+		messages, err := reader.read(consumeCtx, limit, block)
 		consumeSpan.SetAttributes(attribute.Int("soj.judge_agent.messages", len(messages)))
 		if err != nil {
 			consumeSpan.SetStatus(codes.Error, "consume_error")
@@ -197,7 +214,15 @@ func runJudgeAgentLoop(ctx context.Context, agent judgeRequestProcessor, request
 		}
 		consumeSpan.End()
 		for _, message := range messages {
-			language := judgeAgentMessageLanguageKey(message)
+			var language string
+			if isRun {
+				language, err = runs.LanguageSlug(ctx, message.TaskID)
+				if err != nil {
+					return err
+				}
+			} else {
+				language = judgeAgentMessageLanguageKey(message)
+			}
 			acquireCtx, acquireSpan := observability.Tracer("SOJ/internal/app").Start(ctx, "judge_agent.slot.acquire", trace.WithAttributes(attribute.String("soj.language", language)))
 			release, err := slots.Acquire(acquireCtx, language)
 			if err != nil {
@@ -215,21 +240,43 @@ func runJudgeAgentLoop(ctx context.Context, agent judgeRequestProcessor, request
 					recordJudgeAgentSlotMetrics(metrics, slots)
 				}()
 				processCtx, span := observability.Tracer("SOJ/internal/app").Start(ctx, "judge_agent.request.process")
+				if stream, ok := requestQueue.(*queue.RedisStreamQueue); ok && !isRun {
+					refreshCtx, stop := context.WithCancel(processCtx)
+					defer stop()
+					go keepJudgeDelivery(refreshCtx, stream, message.ID, idle/3)
+				}
 				if err := agent.ProcessRequestMessage(processCtx, message, requestQueue); err != nil {
 					span.SetStatus(codes.Error, "process_error")
 					span.End()
-					if deadErr := requestQueue.DeadLetter(ctx, message, err.Error()); deadErr != nil {
-						sendJudgeAgentLoopError(errCh, deadErr)
-						return
-					}
-					if ackErr := requestQueue.Ack(ctx, message.ID); ackErr != nil {
-						sendJudgeAgentLoopError(errCh, ackErr)
-						return
+					// A failed publish or acknowledgement is retryable. Leave
+					// that delivery pending for the next consumer.
+					if errors.Is(err, submission.ErrInvalidJudgeRequest) && ctx.Err() == nil {
+						if err := discardInvalidMessage(ctx, requestQueue, message, "invalid judge request"); err != nil {
+							sendJudgeAgentLoopError(errCh, err)
+						}
 					}
 					return
 				}
 				span.End()
 			}(message)
+		}
+	}
+}
+
+// Formal judging runs all cases in sequence. A healthy execution may last
+// longer than the stale-claim interval. On a transient Redis error the next
+// tick retries, while a dead process stops refreshing automatically.
+func keepJudgeDelivery(ctx context.Context, stream *queue.RedisStreamQueue, id string, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if owned, err := stream.RefreshPending(ctx, id); err == nil && !owned {
+				return
+			}
 		}
 	}
 }
@@ -266,44 +313,41 @@ func sendJudgeAgentLoopError(errCh chan<- error, err error) {
 }
 
 func judgeAgentMessageLanguageKey(message queue.Message) string {
-	var request judgeevents.RequestEvent
+	var request struct {
+		LanguageSlug string `json:"language_slug"`
+	}
 	if err := json.Unmarshal(message.Payload, &request); err != nil {
 		return ""
 	}
 	return request.LanguageSlug
 }
 
-func newJudgeAgentProcessor(ctx context.Context, backend string, cfg config.Config, languages *language.Catalog, objectStore storage.ObjectStorage, metrics *observability.Metrics, logger *slog.Logger, publisher submission.ResultPublisher) (judgeRequestProcessor, observability.CheckFunc, error) {
-	sourceStore := submission.NewObjectSourceStore(objectStore)
+func newJudgeAgentProcessor(ctx context.Context, backend string, cfg config.Config, languages *language.Catalog, objectStore storage.ObjectStorage, metrics *observability.Metrics, logger *slog.Logger, publisher submission.ResultPublisher) (judgeRequestProcessor, judge.RunEngine, observability.CheckFunc, error) {
 	if backend == sandbox.BackendFake {
-		// One fake engine serves both capabilities; passing it twice keeps each
-		// field honest about which operation it is used for.
 		engine := fakeJudgeEngine(cfg.Judge.Endpoint)
 		return submission.NewFakeAsyncAgent(submission.FakeAsyncAgentOptions{
 			Judge:           engine,
-			Run:             engine,
-			SourceStore:     sourceStore,
 			ResultPublisher: publisher,
-		}), nil, nil
+		}), engine, nil, nil
 	}
 	runtimeSandbox, err := newJudgeAgentSandbox(backend, cfg.Agent.Runner, probeImage(languages), cfg.Judge.CleanupTimeout, metrics, logger)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// A sandbox that runs containers pulls the language images first: a pull
 	// inside a run would be killed by the run's own time limit, and the probe
 	// below must not race one either.
 	if preparer, ok := runtimeSandbox.(imagePreparer); ok {
 		if err := preparer.PrepareImages(ctx, languageImages(languages)); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	capabilities, err := runtimeSandbox.Probe(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := sandbox.ValidateProductionCapabilities(cfg.Env, capabilities); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	sandboxReady := func(ctx context.Context) error {
 		capabilities, err := runtimeSandbox.Probe(ctx)
@@ -312,14 +356,17 @@ func newJudgeAgentProcessor(ctx context.Context, backend string, cfg config.Conf
 		}
 		return sandbox.ValidateProductionCapabilities(cfg.Env, capabilities)
 	}
-	testcaseCache := submission.NewTestcaseCache(objectStore, submission.TestcaseCacheOptions{Metrics: metrics})
+	core := judgecore.New(judgecore.Options{Sandbox: runtimeSandbox, CleanupTimeout: cfg.Judge.CleanupTimeout})
+	runs := localRunEngine{core: core, languages: languages}
+	if objectStore == nil {
+		return nil, runs, sandboxReady, nil
+	}
 	return submission.NewCoreAsyncAgent(submission.CoreAsyncAgentOptions{
-		Core:            judgecore.New(judgecore.Options{Sandbox: runtimeSandbox, CleanupTimeout: cfg.Judge.CleanupTimeout}),
+		Core:            core,
 		Languages:       languages,
-		SourceStore:     sourceStore,
-		TestcaseLoader:  testcaseCache,
+		TestcaseLoader:  submission.NewTestcaseCache(objectStore, submission.TestcaseCacheOptions{Metrics: metrics}),
 		ResultPublisher: publisher,
-	}), sandboxReady, nil
+	}), runs, sandboxReady, nil
 }
 
 // imagePreparer is the optional capability of a sandbox that needs its runner

@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -246,7 +248,7 @@ func TestDockerRunArgsKeepsStdinOpenWhenProvided(t *testing.T) {
 		Image:   "soj-runner-go:test",
 		Stdin:   "1 1\n",
 		Command: []string{"/workspace/main"},
-	})
+	}, "cid")
 	if !contains(args, "--interactive") {
 		t.Fatalf("docker run args = %v, want --interactive for stdin", args)
 	}
@@ -323,6 +325,7 @@ func int32Ptr(value int32) *int32 {
 }
 
 type recordingSandboxObserver struct {
+	backendErrors           int
 	phases                  []recordedSandboxPhase
 	cleanupFailures         int
 	cleanupTimeouts         int
@@ -340,7 +343,9 @@ func (o *recordingSandboxObserver) ObserveSandboxPhase(backend, phase, result st
 	o.phases = append(o.phases, recordedSandboxPhase{backend: backend, phase: phase, result: result})
 }
 
-func (o *recordingSandboxObserver) RecordSandboxBackendError(backend, phase, class string) {}
+func (o *recordingSandboxObserver) RecordSandboxBackendError(backend, phase, class string) {
+	o.backendErrors++
+}
 
 func (o *recordingSandboxObserver) RecordSandboxCleanupFailure(backend, resource string) {
 	o.cleanupFailures++
@@ -350,4 +355,100 @@ func (o *recordingSandboxObserver) RecordSandboxCleanupFailure(backend, resource
 func (o *recordingSandboxObserver) RecordSandboxCleanupTimeout(backend, resource string) {
 	o.cleanupTimeouts++
 	o.cleanupTimeoutResources = append(o.cleanupTimeoutResources, resource)
+}
+
+func TestDockerSandboxBackendFailuresHaveNoVerdict(t *testing.T) {
+	daemonErr := errors.New("daemon unavailable")
+	for _, tc := range []struct {
+		name string
+		code *int32
+		err  error
+	}{
+		{"client error", nil, daemonErr},
+		{"daemon error", int32Ptr(125), daemonErr},
+		{"cannot invoke command", int32Ptr(126), errors.New("exit status 126")},
+		{"missing command", int32Ptr(127), errors.New("exit status 127")},
+		{"killed CLI", int32Ptr(-1), errors.New("signal: killed")},
+		{"canceled", int32Ptr(-1), context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &recordingDockerClient{
+				runOutput: commandOutput{stderr: "internal detail", exitCode: tc.code},
+				runErr:    tc.err,
+			}
+			observer := &recordingSandboxObserver{}
+			s := NewDockerSandbox(DockerSandboxOptions{Client: client, Observer: observer})
+			checkExecutionFailure(t, t.Context(), s, testGoProfile(), tc.err)
+			if !errors.Is(tc.err, context.Canceled) && observer.backendErrors != 2 {
+				t.Errorf("backend errors = %d, want 2", observer.backendErrors)
+			}
+		})
+	}
+}
+
+func TestDockerSandboxInvalidSpecHasNoVerdict(t *testing.T) {
+	client := &recordingDockerClient{}
+	s := NewDockerSandbox(DockerSandboxOptions{Client: client})
+	profile := testGoProfile()
+	profile.Image = ""
+	checkExecutionFailure(t, t.Context(), s, profile, nil)
+	if len(client.runs) != 0 {
+		t.Fatal("an invalid spec reached Docker")
+	}
+}
+
+func TestDockerCLIDistinguishesStartupAndProgramErrors(t *testing.T) {
+	// The CLI can exit 1 before creating a container. A program can emit
+	// identical text and return 1 too, so stderr cannot identify the source.
+	binary := filepath.Join(t.TempDir(), "docker")
+	const script = `#!/bin/sh
+case "$1" in
+    rm) exit 0 ;;
+    ps)
+        [ "$5" = id=container-id ] || exit 2
+        case "$SOJ_TEST_STATE" in
+            attach-failed) echo container-id ;;
+            unavailable) exit 1 ;;
+        esac
+        exit 0 ;;
+esac
+if [ "$2" = --cidfile ] && [ "$SOJ_TEST_STATE" != missing ]; then
+    printf 'container-id' > "$3"
+fi
+echo "daemon unavailable" >&2
+exit "$SOJ_TEST_EXIT"
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s := NewDockerSandbox(DockerSandboxOptions{Client: dockerCLIClient{binary: binary}})
+	profile := testGoProfile()
+	t.Setenv("SOJ_TEST_EXIT", "1")
+	for _, state := range []string{"missing", "attach-failed", "unavailable"} {
+		t.Run(state, func(t *testing.T) {
+			t.Setenv("SOJ_TEST_STATE", state)
+			checkExecutionFailure(t, t.Context(), s, profile, nil)
+		})
+	}
+
+	// A long startup diagnostic must not count against the program's budget,
+	// even when the daemon created the container before rejecting the command.
+	for _, state := range []string{"missing", "removed"} {
+		t.Setenv("SOJ_TEST_STATE", state)
+		t.Setenv("SOJ_TEST_EXIT", "126")
+		run, err := s.Run(t.Context(), Workspace{}, profile, RunRequest{Limits: Limits{OutputLimitBytes: 8}})
+		if err == nil || run != (RunResult{}) {
+			t.Errorf("state=%s: Run = %+v, %v; want only a startup error", state, run, err)
+		}
+	}
+	t.Setenv("SOJ_TEST_EXIT", "1")
+	t.Setenv("SOJ_TEST_STATE", "removed")
+	compiled, err := s.Compile(t.Context(), Workspace{}, profile)
+	if err != nil || compiled.Verdict != judge.VerdictCompileError || compiled.Output != "daemon unavailable\n" {
+		t.Errorf("Compile = %+v, %v; want CE with compiler output", compiled, err)
+	}
+	run, err := s.Run(t.Context(), Workspace{}, profile, RunRequest{})
+	if err != nil || run.Verdict != judge.VerdictRuntimeError || run.Stderr != "daemon unavailable\n" || run.ExitCode == nil || *run.ExitCode != 1 {
+		t.Errorf("Run = %+v, %v; want RE with program stderr and exit code 1", run, err)
+	}
 }

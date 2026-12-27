@@ -7,18 +7,12 @@ import (
 	"SOJ/internal/auth"
 )
 
-func TestFullAccessRolesBehaveAsPermitted(t *testing.T) {
-	for _, role := range []Role{RoleAdmin, RoleRoot} {
-		if !IsFullAccessRole(role) {
-			t.Fatalf("IsFullAccessRole(%s) = false, want true", role)
-		}
-		// Full access is now an expansion done by the resolver, not a property
-		// of the Subject. A Subject carrying the whole directory authorizes
-		// every permission.
-		subject := NewSubject(auth.Actor{UserID: 5, Roles: []auth.Role{role}, Permissions: AllPermissions()})
+func TestRoleNamesNeverGrantPermissions(t *testing.T) {
+	for _, role := range []auth.Role{"admin", auth.RoleRoot, "custom"} {
+		subject := NewSubject(auth.Actor{UserID: 5, Roles: []auth.Role{role}, Permissions: []Permission{PermissionAuditRead}})
 		for _, permission := range AllPermissions() {
-			if err := Authorize(subject, permission); err != nil {
-				t.Fatalf("Authorize(%s, %s) error = %v", role, permission, err)
+			if got := Authorize(subject, permission) == nil; got != (permission == PermissionAuditRead) {
+				t.Fatalf("Authorize(%s, %s) allowed = %t", role, permission, got)
 			}
 		}
 	}
@@ -27,7 +21,7 @@ func TestFullAccessRolesBehaveAsPermitted(t *testing.T) {
 func TestAuthorizeRequiresAuthenticatedSubjectAndPermission(t *testing.T) {
 	author := NewSubject(auth.Actor{
 		UserID:      7,
-		Roles:       []auth.Role{auth.RoleAuthor},
+		Roles:       []auth.Role{"author"},
 		Permissions: []Permission{PermissionProblemCreate},
 	})
 	if err := Authorize(author, PermissionProblemCreate); err != nil {
@@ -46,8 +40,7 @@ func TestNewSubjectCopiesActorPermissionsWithoutRederiving(t *testing.T) {
 	// denied. This is the fail-closed contract the resolver relies on.
 	subject := NewSubject(auth.Actor{
 		UserID: 7,
-		Role:   auth.RoleUser,
-		Roles:  []auth.Role{auth.RoleAuthor},
+		Roles:  []auth.Role{"author"},
 	})
 	if subject.Has(PermissionProblemCreate) {
 		t.Fatalf("subject without resolved permissions granted %s", PermissionProblemCreate)
