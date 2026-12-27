@@ -1,14 +1,14 @@
 <h1 align="center">
-  <a href="https://github.com/sparklyi/SOJ"><img src="docs/images/sundial.svg" width="164" alt="SOJ"></a><br>
+  <a href="https://github.com/sparklyi/SOJ"><picture><img src="https://raw.githubusercontent.com/sparklyi/SOJ/main/docs/images/sundial.svg" width="164" height="131" alt="SOJ"></picture></a><br>
   Sundial Online&nbsp;Judge
 </h1>
 
 <p align="center">SOJ 是一个自托管在线评测系统，支持出题、练习和编程比赛。</p>
 
 <p align="center">
-  <a href="https://github.com/sparklyi/SOJ/releases/latest"><img src="https://img.shields.io/github/v/release/sparklyi/SOJ?color=F36B27&amp;label=release" alt="最新版本"></a>
+  <a href="https://github.com/sparklyi/SOJ/releases/latest"><img src="https://raw.githubusercontent.com/sparklyi/SOJ/main/docs/images/release.svg" alt="最新版本"></a>
   <a href="https://github.com/sparklyi/SOJ/actions/workflows/ci.yml"><img src="https://github.com/sparklyi/SOJ/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT"></a>
+  <a href="LICENSE"><img src="https://raw.githubusercontent.com/sparklyi/SOJ/main/docs/images/license.svg" alt="MIT"></a>
 </p>
 
 <p align="center">
@@ -20,8 +20,8 @@
 </p>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-zh-CN-dark.webp">
-  <img src="docs/images/workspace-zh-CN-light.webp" alt="在 SOJ 中用 C++17 解答「最大子段和」，查看题目、代码和通过的评测结果">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/sparklyi/SOJ/main/docs/images/workspace-zh-CN-dark.webp">
+  <img src="https://raw.githubusercontent.com/sparklyi/SOJ/main/docs/images/workspace-zh-CN-light.webp" alt="在 SOJ 中用 C++17 解答「最大子段和」，查看题目、代码和通过的评测结果">
 </picture>
 
 ## 架构
