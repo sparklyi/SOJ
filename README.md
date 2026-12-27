@@ -1,24 +1,33 @@
-# Sundial Online Judge
+<h1 align="center">
+  <a href="https://github.com/sparklyi/SOJ"><img src="docs/images/sundial.svg" width="164" alt="SOJ"></a><br>
+  Sundial Online&nbsp;Judge
+</h1>
 
-[![Go](https://img.shields.io/badge/Go-1.26.0-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![CI](https://github.com/sparklyi/SOJ/actions/workflows/ci.yml/badge.svg)](https://github.com/sparklyi/SOJ/actions/workflows/ci.yml)
+<p align="center">SOJ is a self-hosted online judge for practice and programming contests.</p>
 
-English | [简体中文](README.zh-CN.md)
+<p align="center">
+  <a href="https://github.com/sparklyi/SOJ/releases/latest"><img src="https://img.shields.io/github/v/release/sparklyi/SOJ?color=F36B27&amp;label=release" alt="Latest release"></a>
+  <a href="https://github.com/sparklyi/SOJ/actions/workflows/ci.yml"><img src="https://github.com/sparklyi/SOJ/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT"></a>
+</p>
 
-**Live demo: <http://43.172.84.99/>**
+<p align="center">
+  <a href="http://43.172.84.99/en">Demo</a> ·
+  <a href="#getting-started">Setup</a> ·
+  <a href="#documentation">Docs</a> ·
+  <a href="https://github.com/sparklyi/SOJ/issues">Issues</a> ·
+  <a href="README.zh-CN.md">中文</a>
+</p>
 
-SOJ (Sundial Online Judge) is a self-hosted online judge for problem authoring, contests, and
-automatic judging.
-
-When you submit, the API returns right away. A background process compiles and runs the code in an
-isolated sandbox and writes the verdict back to the database, so slow or crashed judging never
-blocks the request or loses the submission.
-
-This repository is the Go backend. The Next.js frontend lives in
-[SOJ-web](https://github.com/sparklyi/SOJ-web).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-dark.webp">
+  <img src="docs/images/workspace-light.webp" alt="Maximum Subarray in SOJ, with the problem statement, C++17 solution, and accepted verdict">
+</picture>
 
 ## Architecture
+
+This repository contains the Go backend. The API saves each submission and returns immediately.
+A separate judge agent compiles and runs the code in a sandbox.
 
 ![SOJ backend architecture](docs/architecture.svg)
 
@@ -69,7 +78,7 @@ Resetting deletes local PostgreSQL, Redis, and MinIO data.
 | MinIO console | `http://localhost:9001` |
 | Prometheus | `http://localhost:9090` |
 
-To run the processes directly, install Go 1.26.0 or later, as specified in `go.mod`.
+To run the processes directly, install [Go 1.26.0](https://go.dev/) or later, as specified in `go.mod`.
 
 ```bash
 go run ./cmd/soj-migrate up
@@ -78,7 +87,7 @@ go run ./cmd/soj-worker
 go run ./cmd/soj-judge-agent
 ```
 
-The frontend is a separate repository:
+Start the Next.js frontend from its own repository.
 
 ```bash
 git clone https://github.com/sparklyi/SOJ-web.git && cd SOJ-web
@@ -98,8 +107,8 @@ npm ci && cp .env.example .env.local && npm run dev   # http://localhost:3000
 
 ## Contributing
 
-Bug reports and pull requests are welcome. Issues labelled `good first issue` are a good place to
-start; the frontend lives in [SOJ-web](https://github.com/sparklyi/SOJ-web).
+[Bug reports](https://github.com/sparklyi/SOJ/issues) and pull requests are welcome.
+New contributors can start with issues labeled `good first issue`.
 
 Fork the repository and clone your fork:
 

@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 672" fill="none">
+  <style>
+    :root { --line:#626267; --glow:#d6d3ce; --node:#242426 }
+    @media (prefers-color-scheme:dark) { :root { --line:#adadb0; --glow:#3a3735; --node:#f1efed } }
+    :root {--tangents:#48484a;--hot:#ff7b32;--body:#48484c;--core:#141417}
+    @media (prefers-color-scheme:dark) { :root {--tangents:#c7c1bb;--hot:#ff9e53;--body:#bababe;--core:#59595f} }
+    @media (prefers-reduced-motion:no-preference){
+      .breathe{animation:turn 12s cubic-bezier(.49,0,.51,1) alternate infinite; transform-origin:50px 50px}
+      @keyframes turn{from{transform:rotate(-3deg)}to{transform:rotate(10deg)}}
+      .flow {animation:travel 9s linear infinite}
+      @keyframes travel{to{stroke-dashoffset:-280}}
+      .halo {transform-origin:50px 50px;animation:heat 3s ease-in-out alternate infinite}
+      @keyframes heat{to{transform:scale(1.12);opacity:.18}}
+    }
+  </style>
+  <defs>
+    <radialGradient id="haze"><stop stop-color="var(--glow)" stop-opacity=".4"/><stop offset="1" stop-color="var(--glow)" stop-opacity="0"/></radialGradient>
+    <radialGradient id="gold" cx=".3" cy=".18" r=".84"><stop stop-color="#ffe2a0"/><stop offset=".52" stop-color="#ff893b"/><stop offset="1" stop-color="#ff490b"/></radialGradient>
+    <radialGradient id="flare"><stop stop-color="#ffce58" stop-opacity=".58"/><stop offset="1" stop-color="#ffab2b" stop-opacity="0"/></radialGradient>
+    <linearGradient id="wings" x1=".03" y1=".72" x2=".95" y2=".26">
+      <stop stop-color="#dedede"/><stop offset=".27" stop-color="var(--body)"/><stop offset=".66" stop-color="var(--core)"/><stop offset=".94" stop-color="#636367"/><stop offset="1" stop-color="#cfcece"/>
+    </linearGradient>
+    <linearGradient id="tint" x1=".04" y1=".6" x2="1" y2=".18">
+      <stop stop-color="#ffffff"/><stop offset=".23" stop-color="#c8c8c9"/><stop offset=".56" stop-color="#39393c"/><stop offset=".79" stop-color="#a8a7a9"/><stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <linearGradient id="inner" x1=".05" y1=".1" x2=".69" y2="1">
+      <stop stop-color="#737376"/><stop offset=".43" stop-color="var(--core)"/><stop offset=".74" stop-color="var(--body)"/><stop offset="1" stop-color="#e4e2e0"/>
+    </linearGradient>
+    <path id="wind" d="M8 67C-5 22 60 -17 87 21C43 -2 11 60 52 66C25 70 17 55 19 37Z"/>
+    <clipPath id="cut"><use href="#wind"/></clipPath>
+    <g id="twist">
+      <use href="#wind" fill="url(#wings)"/>
+      <g clip-path="url(#cut)">
+        <path d="M19 37C21 17 64 4 87 21C43 -2 11 60 52 66C25 70 17 55 19 37Z" fill="url(#inner)"/>
+        <g stroke="url(#tint)" stroke-width=".14" opacity=".92">
+          <path d="M8 67C-5 22 60 -17 87 21"/>
+          <path d="M8.46 65.75C-3.71 21.58 60.29 -16.21 87 21"/>
+          <path d="M8.92 64.5C-2.42 21.17 60.58 -15.42 87 21"/>
+          <path d="M9.38 63.25C-1.13 20.75 60.88 -14.63 87 21"/>
+          <path d="M9.83 62C0.17 20.33 61.17 -13.83 87 21"/>
+          <path d="M10.29 60.75C1.46 19.92 61.46 -13.04 87 21"/>
+          <path d="M10.75 59.5C2.75 19.5 61.75 -12.25 87 21"/>
+          <path d="M11.21 58.25C4.04 19.08 62.04 -11.46 87 21"/>
+          <path d="M11.67 57C5.33 18.67 62.33 -10.67 87 21"/>
+          <path d="M12.13 55.75C6.63 18.25 62.63 -9.88 87 21"/>
+          <path d="M12.58 54.5C7.92 17.83 62.92 -9.08 87 21"/>
+          <path d="M13.04 53.25C9.21 17.42 63.21 -8.29 87 21"/>
+          <path d="M13.5 52C10.5 17 63.5 -7.5 87 21"/>
+          <path d="M13.96 50.75C11.79 16.58 63.79 -6.71 87 21"/>
+          <path d="M14.42 49.5C13.08 16.17 64.08 -5.92 87 21"/>
+          <path d="M14.88 48.25C14.38 15.75 64.38 -5.13 87 21"/>
+          <path d="M15.33 47C15.67 15.33 64.67 -4.33 87 21"/>
+          <path d="M15.79 45.75C16.96 14.92 64.96 -3.54 87 21"/>
+          <path d="M16.25 44.5C18.25 14.5 65.25 -2.75 87 21"/>
+          <path d="M16.71 43.25C19.54 14.08 65.54 -1.96 87 21"/>
+          <path d="M17.17 42C20.83 13.67 65.83 -1.17 87 21"/>
+          <path d="M17.63 40.75C22.13 13.25 66.13 -0.38 87 21"/>
+          <path d="M18.08 39.5C23.42 12.83 66.42 0.42 87 21"/>
+          <path d="M18.54 38.25C24.71 12.42 66.71 1.21 87 21"/>
+        </g>
+        <g stroke="url(#tint)" stroke-width=".095" opacity=".8">
+          <path d="M87 21C65 9.5 46.25 21 38.75 35.38C31.25 49.75 35 67 52 66"/>
+          <path d="M87 21C65.14 9.41 45.55 20.72 38.07 35.43C30.76 49.93 34.66 67.1 52 66"/>
+          <path d="M87 21C65.28 9.33 44.85 20.45 37.39 35.49C30.27 50.11 34.31 67.21 52 66"/>
+          <path d="M87 21C65.41 9.24 44.16 20.17 36.71 35.54C29.78 50.29 33.97 67.31 52 66"/>
+          <path d="M87 21C65.55 9.16 43.46 19.9 36.03 35.6C29.28 50.47 33.62 67.41 52 66"/>
+          <path d="M87 21C65.69 9.07 42.76 19.62 35.34 35.66C28.79 50.66 33.28 67.52 52 66"/>
+          <path d="M87 21C65.83 8.98 42.06 19.34 34.66 35.71C28.3 50.84 32.93 67.62 52 66"/>
+          <path d="M87 21C65.97 8.9 41.36 19.07 33.98 35.77C27.81 51.02 32.59 67.72 52 66"/>
+          <path d="M87 21C66.1 8.81 40.66 18.79 33.3 35.82C27.32 51.2 32.24 67.83 52 66"/>
+          <path d="M87 21C66.24 8.72 39.97 18.52 32.62 35.88C26.83 51.38 31.9 67.93 52 66"/>
+          <path d="M87 21C66.38 8.64 39.27 18.24 31.94 35.94C26.34 51.56 31.55 68.03 52 66"/>
+          <path d="M87 21C66.52 8.55 38.57 17.97 31.26 35.99C25.84 51.74 31.21 68.14 52 66"/>
+          <path d="M87 21C66.66 8.47 37.87 17.69 30.58 36.05C25.35 51.92 30.86 68.24 52 66"/>
+          <path d="M87 21C66.79 8.38 37.17 17.41 29.9 36.1C24.86 52.1 30.52 68.34 52 66"/>
+          <path d="M87 21C66.93 8.29 36.47 17.14 29.22 36.16C24.37 52.28 30.17 68.45 52 66"/>
+          <path d="M87 21C67.07 8.21 35.78 16.86 28.53 36.22C23.88 52.47 29.83 68.55 52 66"/>
+          <path d="M87 21C67.21 8.12 35.08 16.59 27.85 36.27C23.39 52.65 29.48 68.66 52 66"/>
+          <path d="M87 21C67.34 8.03 34.38 16.31 27.17 36.33C22.9 52.83 29.14 68.76 52 66"/>
+          <path d="M87 21C67.48 7.95 33.68 16.03 26.49 36.38C22.41 53.01 28.79 68.86 52 66"/>
+          <path d="M87 21C67.62 7.86 32.98 15.76 25.81 36.44C21.91 53.19 28.45 68.97 52 66"/>
+          <path d="M87 21C67.76 7.78 32.28 15.48 25.13 36.5C21.42 53.37 28.1 69.07 52 66"/>
+          <path d="M87 21C67.9 7.69 31.59 15.21 24.45 36.55C20.93 53.55 27.76 69.17 52 66"/>
+          <path d="M87 21C68.03 7.6 30.89 14.93 23.77 36.61C20.44 53.73 27.41 69.28 52 66"/>
+          <path d="M87 21C68.17 7.52 30.19 14.66 23.09 36.66C19.95 53.91 27.07 69.38 52 66"/>
+          <path d="M87 21C68.31 7.43 29.49 14.38 22.41 36.72C19.46 54.09 26.72 69.48 52 66"/>
+          <path d="M87 21C68.45 7.34 28.79 14.1 21.72 36.78C18.97 54.28 26.38 69.59 52 66"/>
+          <path d="M87 21C68.59 7.26 28.09 13.83 21.04 36.83C18.47 54.46 26.03 69.69 52 66"/>
+          <path d="M87 21C68.72 7.17 27.4 13.55 20.36 36.89C17.98 54.64 25.69 69.79 52 66"/>
+          <path d="M87 21C68.86 7.09 26.7 13.28 19.68 36.94C17.49 54.82 25.34 69.9 52 66"/>
+        </g>
+      </g>
+      <use href="#wind" stroke="url(#tint)" stroke-width=".28"/>
+      <use href="#wind" class="flow" stroke="#d8ffff" stroke-width=".39" stroke-dasharray="9 131"/>
+    </g>
+    <g id="paths">
+      <path d="M-9 70C8 14 56 -4 84 10M-7 78C-1 43 57 -10 94 23M3 85C-5 53 39 4 90 19" stroke-dasharray=".57 .93"/>
+      <path d="M-7 63C19 8 64 -4 87 21M-15 80C-2 46 52 -15 97 19"/>
+    </g>
+  </defs>
+  <ellipse cx="420" cy="330" rx="366" ry="321" fill="url(#haze)"/>
+  <g transform="translate(115 19) scale(6.10)">
+    <g transform="rotate(-8 50 50)">
+      <circle cx="50" cy="50" r="48" stroke="var(--line)" stroke-width=".16" stroke-dasharray=".3 .96" opacity=".7"/>
+      <g stroke="var(--tangents)" stroke-width=".13" opacity=".58">
+        <use href="#paths"/><use href="#paths" transform="rotate(180 50 50)"/>
+      </g>
+      <g fill="var(--node)"><circle cx="87" cy="21" r=".85"/><circle cx="13" cy="79" r=".85"/></g>
+      <circle cx="50" cy="50" r="21" fill="url(#flare)"/>
+      <g class="breathe">
+        <use href="#twist"/>
+        <use href="#twist" transform="rotate(180 50 50)"/>
+      </g>
+      <circle class="halo" cx="50" cy="50" r="11" stroke="var(--hot)" stroke-width=".2"/>
+      <circle cx="50" cy="50" r="9" fill="url(#gold)"/>
+    </g>
+  </g>
+</svg>

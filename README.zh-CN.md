@@ -1,21 +1,32 @@
-# Sundial Online Judge
+<h1 align="center">
+  <a href="https://github.com/sparklyi/SOJ"><img src="docs/images/sundial.svg" width="164" alt="SOJ"></a><br>
+  Sundial Online&nbsp;Judge
+</h1>
 
-[![Go](https://img.shields.io/badge/Go-1.26.0-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![CI](https://github.com/sparklyi/SOJ/actions/workflows/ci.yml/badge.svg)](https://github.com/sparklyi/SOJ/actions/workflows/ci.yml)
+<p align="center">SOJ 是一个自托管在线评测系统，支持出题、练习和编程比赛。</p>
 
-[English](README.md) | 简体中文
+<p align="center">
+  <a href="https://github.com/sparklyi/SOJ/releases/latest"><img src="https://img.shields.io/github/v/release/sparklyi/SOJ?color=F36B27&amp;label=release" alt="最新版本"></a>
+  <a href="https://github.com/sparklyi/SOJ/actions/workflows/ci.yml"><img src="https://github.com/sparklyi/SOJ/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="MIT"></a>
+</p>
 
-**在线体验：<http://43.172.84.99/>**
+<p align="center">
+  <a href="http://43.172.84.99/zh-CN">在线体验</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#文档">文档</a> ·
+  <a href="https://github.com/sparklyi/SOJ/issues">反馈</a> ·
+  <a href="README.md">EN</a>
+</p>
 
-SOJ（Sundial Online Judge）是一个可以自己部署的在线评测系统，用来出题、办比赛和自动判题。
-
-提交之后接口立刻返回，后台在隔离沙箱里编译运行代码，再把判定结果写回数据库。评测慢或者失败都
-不会卡住接口，提交也不会丢。
-
-本仓库是 Go 后端，前端在单独仓库 [SOJ-web](https://github.com/sparklyi/SOJ-web)，用 Next.js 写的。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/workspace-zh-CN-dark.webp">
+  <img src="docs/images/workspace-zh-CN-light.webp" alt="在 SOJ 中用 C++17 解答「最大子段和」，查看题目、代码和通过的评测结果">
+</picture>
 
 ## 架构
+
+本仓库包含 SOJ 的 Go 后端。API 保存提交后立即返回，评测服务在沙箱中异步运行代码。
 
 ![SOJ 架构](docs/architecture.zh-CN.svg)
 
@@ -60,7 +71,7 @@ make up
 | MinIO 控制台 | `http://localhost:9001` |
 | Prometheus | `http://localhost:9090` |
 
-直接运行进程需要安装 Go 1.26.0 或更新版本，最低版本由 `go.mod` 指定。
+直接运行进程需要安装 [Go 1.26.0](https://go.dev/) 或更新版本，最低版本由 `go.mod` 指定。
 
 ```bash
 go run ./cmd/soj-migrate up
@@ -69,7 +80,7 @@ go run ./cmd/soj-worker
 go run ./cmd/soj-judge-agent
 ```
 
-前端在单独仓库：
+单独启动 Next.js 前端。
 
 ```bash
 git clone https://github.com/sparklyi/SOJ-web.git && cd SOJ-web
@@ -89,8 +100,7 @@ npm ci && cp .env.example .env.local && npm run dev   # http://localhost:3000
 
 ## 参与开发
 
-欢迎提 issue 和 pull request。可以从 `good first issue` 标签的 issue 入手；前端在
-[SOJ-web](https://github.com/sparklyi/SOJ-web)。
+欢迎[反馈问题](https://github.com/sparklyi/SOJ/issues)或提交 Pull Request。初次参与可以从带有 `good first issue` 标签的问题入手。
 
 先 fork 仓库，再 clone 你自己的 fork：
 
