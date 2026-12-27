@@ -18,6 +18,10 @@ import (
 // refPattern matches ${NAME} and ${NAME:-default}.
 var refPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(:-([^}]*))?\}`)
 
+// refAtStart matches a reference only at the start of its input, so the lexer
+// does not scan the rest of the line for every $ in a plain scalar.
+var refAtStart = regexp.MustCompile(`^` + refPattern.String())
+
 // Expand replaces ${NAME} and ${NAME:-default} with environment values.
 //
 // A reference without a default must resolve to a non-empty value; anything
@@ -87,7 +91,7 @@ func splitComment(line string, state *yamlLexState) (code, comment string) {
 	code, comment = line, ""
 	for i := 0; i < len(line); i++ {
 		if line[i] == '$' {
-			if match := refPattern.FindStringIndex(line[i:]); match != nil && match[0] == 0 {
+			if match := refAtStart.FindStringIndex(line[i:]); match != nil {
 				i += match[1] - 1
 				continue
 			}
@@ -115,6 +119,10 @@ func splitComment(line string, state *yamlLexState) (code, comment string) {
 			code, comment = line[:i], line[i:]
 			i = len(line)
 		}
+	}
+	// A header inside an open quote is quoted text, not a block scalar.
+	if state.quote != 0 {
+		return code, comment
 	}
 	if indent, explicit, ok := blockScalarHeader(code); ok {
 		state.blockScalar = true
@@ -257,7 +265,7 @@ func startsQuotedScalar(line string, i, flowDepth int) bool {
 		case ',':
 			return flowDepth > 0
 		case '[', '{':
-			return true
+			return startsFlowCollection(line, i-1, flowDepth)
 		case ':':
 			return flowDepth > 0
 		default:
@@ -274,7 +282,7 @@ func startsQuotedScalar(line string, i, flowDepth int) bool {
 	case ',':
 		return flowDepth > 0
 	case '[', '{':
-		return true
+		return startsFlowCollection(line, i, flowDepth)
 	case ':':
 		return isBlank(line, i+1)
 	case '-':
@@ -306,7 +314,7 @@ func startsQuotedScalar(line string, i, flowDepth int) bool {
 		case ',':
 			return flowDepth > 0
 		case '[', '{':
-			return true
+			return startsFlowCollection(line, i, flowDepth)
 		case ':':
 			return isBlank(line, i+1)
 		case '-':

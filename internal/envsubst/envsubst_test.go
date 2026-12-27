@@ -330,3 +330,29 @@ func TestExpandExpandsExplicitBlockScalarContent(t *testing.T) {
 		t.Fatalf("Expand() = %q, want %q", expanded, want)
 	}
 }
+
+func TestExpandPreservesCommentAfterBracketAndApostropheInPlainScalar(t *testing.T) {
+	t.Setenv("SOJ_TEST_MISSING_BRACKET_QUOTE", "")
+
+	input := "name: a['b\n# ${SOJ_TEST_MISSING_BRACKET_QUOTE}\n"
+	expanded, err := Expand(input)
+	if err != nil {
+		t.Fatalf("Expand() error = %v, comment after plain-scalar bracket must stay a comment", err)
+	}
+	if expanded != input {
+		t.Fatalf("Expand() = %q, want %q", expanded, input)
+	}
+}
+
+func TestExpandPreservesCommentAfterBlockHeaderTextInsideQuote(t *testing.T) {
+	t.Setenv("SOJ_TEST_MISSING_HEADER_QUOTE", "")
+
+	input := "name: \"example: |\n  end\"\n# ${SOJ_TEST_MISSING_HEADER_QUOTE}\n"
+	expanded, err := Expand(input)
+	if err != nil {
+		t.Fatalf("Expand() error = %v, block header inside an open quote must not start a block scalar", err)
+	}
+	if expanded != input {
+		t.Fatalf("Expand() = %q, want %q", expanded, input)
+	}
+}
