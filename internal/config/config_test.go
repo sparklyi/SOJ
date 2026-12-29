@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -108,6 +109,41 @@ worker:
 	}
 	if cfg.Judge.MaxBatch != cfg.Redis.BatchSize {
 		t.Fatalf("Judge.MaxBatch = %d, want redis.batch_size %d", cfg.Judge.MaxBatch, cfg.Redis.BatchSize)
+	}
+}
+
+func TestLoadLanguageDirectoryPaths(t *testing.T) {
+	workDir := t.TempDir()
+	configDir := t.TempDir()
+	t.Chdir(workDir)
+
+	file := filepath.Join(configDir, "config.yaml")
+	relative := filepath.Join("definitions", "languages")
+	absolute := filepath.Join(workDir, "shared", "languages")
+	tests := []struct {
+		name string
+		dir  string
+		want string
+	}{
+		{"relative", relative, filepath.Join(configDir, relative)},
+		{"absolute", absolute, absolute},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			contents := "languages_dir: " + strconv.Quote(test.dir) + "\n"
+			if err := os.WriteFile(file, []byte(contents), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			cfg, err := Load(Options{Role: RoleJudgeAgent, File: file})
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.LanguagesDir != test.want {
+				t.Errorf("LanguagesDir = %q, want %q", cfg.LanguagesDir, test.want)
+			}
+		})
 	}
 }
 
