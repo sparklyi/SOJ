@@ -67,7 +67,7 @@ jobs:
       - name: Lint
         # .golangci.yml enables govet, so this covers `go vet ./...` too; keep
         # the analyzers there instead of adding a separate vet step.
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: v2.11.4
 
